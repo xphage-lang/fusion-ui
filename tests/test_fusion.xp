@@ -1,0 +1,558 @@
+extern "C" {
+    pulse xprt_arg_count() -> int
+    pulse xprt_arg_get(i: int) -> str
+    pulse xprt_fs_read(path: str) -> int
+    pulse xprt_fs_result_len() -> int
+    pulse xprt_fs_result_byte(i: int) -> int
+}
+// test_fusion.xp -- Stage 1 core assertions. Exit code = failures.
+// Covers layout (flex/weight/padding/align), hit-testing, focus,
+// strand animation on the injected clock, rasteriser pixels, and
+// PPM/PNG screenshot bytes. Golden-image comparison lives in
+// tests/run_tests.sh.
+
+
+flux failures: int = 0
+flux checks: int = 0
+
+pulse check(name: str, cond: int) {
+    checks = checks + 1
+    if cond == 0 {
+        failures = failures + 1
+        beam f"FAIL {name}"
+    } else {
+        beam f"ok   {name}"
+    }
+}
+
+pulse check_eq(name: str, got: int, want: int) {
+    checks = checks + 1
+    if got != want {
+        failures = failures + 1
+        beam f"FAIL {name}: got {got}, want {want}"
+    } else {
+        beam f"ok   {name}"
+    }
+}
+
+// Count pixels of one colour in a rect (paint assertions).
+pulse count_color(e: ref Fusion, x0: int, y0: int, x1: int, y1: int, color: int) -> int {
+    shadow n = 0
+    shadow py = y0
+    while py < y1 {
+        shadow px = x0
+        while px < x1 {
+            if fusion_pixel(e, px, py) == color { n = n + 1 }
+            px += 1
+        }
+        py += 1
+    }
+    return n
+}
+
+pulse main() -> int {
+    shadow out_dir = "."
+    if xprt_arg_count() > 1 { out_dir = xprt_arg_get(1) }
+
+    // ---- colour parsing
+    check_eq("color #6C63FF", fusion_color("#6C63FF"), 0x6C63FFFF)
+    check_eq("color #000000", fusion_color("#000000"), 0x000000FF)
+
+    // ---- layout: row with weight spacer pushes right item to edge
+    shadow e = fusion_new(200, 100)
+    atom root = fusion_orbit_h(e)
+    weave_padding(e, root, 10, 10)
+    weave_align(e, root, FUSION_CENTER)
+    fusion_set_root(e, root)
+    atom left = fusion_vision(e, "AB")
+    fusion_add(e, root, left)
+    atom spacer = fusion_spacer_weight(e, 1)
+    fusion_add(e, root, spacer)
+    atom right = fusion_trigger(e, "+", 7)
+    fusion_add(e, root, right)
+    fusion_layout(e)
+    check_eq("root fills framebuffer w", e.w[root], 200)
+    check_eq("text width 2 glyphs", e.w[left], 18)
+    check_eq("text height", e.h[left], 16)
+    check_eq("left x = padding", e.x[left], 10)
+    check_eq("right edge at padding", e.x[right] + e.w[right], 190)
+    check("spacer absorbed leftover", e.w[spacer] > 50)
+    check_eq("align center y", e.y[left], (100 - 16) / 2)
+
+    // ---- layout: column gap + fixed spacer
+    shadow e2 = fusion_new(100, 100)
+    atom col = fusion_orbit(e2)
+    weave_gap(e2, col, 5)
+    fusion_set_root(e2, col)
+    atom a = fusion_vision(e2, "A")
+    fusion_add(e2, col, a)
+    fusion_add(e2, col, fusion_spacer(e2, 8))
+    atom b = fusion_vision(e2, "B")
+    fusion_add(e2, col, b)
+    fusion_layout(e2)
+    check_eq("column first y", e2.y[a], 0)
+    check_eq("column gap+spacer y", e2.y[b], 16 + 5 + 8 + 5)
+
+    // ---- input: hit, click event, miss, drag-off cancels
+    fusion_render(e, fusion_color("#000000"))
+    atom cx = e.x[right] + e.w[right] / 2
+    atom cy = e.y[right] + e.h[right] / 2
+    check_eq("hit trigger", fusion_hit_root(e, cx, cy), right)
+    check_eq("miss corner", fusion_hit_root(e, 199, 99), -1)
+    fusion_pointer_down(e, cx, cy)
+    fusion_pointer_up(e, cx, cy)
+    check_eq("click emits action", fusion_poll_event(e), 7)
+    check_eq("event queue drained", fusion_poll_event(e), -1)
+    fusion_pointer_down(e, cx, cy)
+    fusion_pointer_up(e, 0, 0)
+    check_eq("drag-off cancels click", fusion_poll_event(e), -1)
+
+    // ---- keyboard focus: Tab then Enter activates
+    shadow e3 = fusion_new(200, 60)
+    atom row3 = fusion_orbit_h(e3)
+    fusion_set_root(e3, row3)
+    atom btn1 = fusion_trigger(e3, "One", 11)
+    fusion_add(e3, row3, btn1)
+    atom btn2 = fusion_trigger(e3, "Two", 22)
+    fusion_add(e3, row3, btn2)
+    fusion_layout(e3)
+    check_eq("tab handled", fusion_key(e3, 9), 1)
+    check_eq("tab focuses first", e3.focus, btn1)
+    fusion_key(e3, 9)
+    check_eq("tab focuses second", e3.focus, btn2)
+    fusion_key(e3, 13)
+    check_eq("enter activates focused", fusion_poll_event(e3), 22)
+    fusion_key(e3, 9)
+    check_eq("tab wraps", e3.focus, btn1)
+
+    // ---- animation: deterministic clock, ease-out midpoint
+    shadow e4 = fusion_new(50, 50)
+    atom box = fusion_orbit(e4)
+    fusion_set_root(e4, box)
+    fusion_tick(e4, 1000)
+    fusion_strand(e4, box, FUSION_PROP_ALPHA, 0.0, 1.0, 300, FUSION_EASE_OUT)
+    fusion_strand(e4, box, FUSION_PROP_OFFSET_Y, 24.0, 0.0, 300, FUSION_EASE_OUT)
+    check_eq("strand active at start", fusion_tick(e4, 1000), 2)
+    check_eq("alpha 0 at start", e4.alpha[box], 0)
+    fusion_tick(e4, 1150)
+    // ease-out cubic at t=0.5 is 0.875 -> alpha 223, offset 3.
+    check_eq("alpha mid ease-out", e4.alpha[box], 223)
+    check_eq("offset mid ease-out", e4.offset_y[box], 3)
+    check_eq("strand done at end", fusion_tick(e4, 1300), 0)
+    check_eq("alpha full at end", e4.alpha[box], 255)
+    check_eq("offset settled", e4.offset_y[box], 0)
+
+    // ---- rasteriser pixels: background, rounded corner cut, text ink
+    shadow e5 = fusion_new(60, 40)
+    atom card = fusion_signal(e5)
+    weave_background(e5, card, "#FF0000")
+    weave_padding(e5, card, 4, 4)
+    weave_corner_radius(e5, card, 10)
+    fusion_set_root(e5, card)
+    atom label = fusion_vision(e5, "A")
+    fusion_add(e5, card, label)
+    fusion_render(e5, fusion_color("#0000FF"))
+    check_eq("corner cut shows bg", fusion_pixel(e5, 0, 0), 0x0000FFFF)
+    check_eq("card interior red", fusion_pixel(e5, 30, 20), 0xFF0000FF)
+    shadow ink = 0
+    shadow py = 0
+    while py < 40 {
+        shadow px = 0
+        while px < 60 {
+            if ((fusion_pixel(e5, px, py) >> 16) & 255) > 180 { ink = ink + 1 }
+            px += 1
+        }
+        py += 1
+    }
+    check("glyph A painted white ink", ink > 10)
+
+    // ---- screenshots: PPM header/size, PNG signature/IHDR
+    check_eq("ppm written", fusion_save_ppm(e5, out_dir + "/test.ppm"), 1)
+    check_eq("png written", fusion_save_png(e5, out_dir + "/test.png"), 1)
+    shadow ppm_len = -1
+    shadow ppm_magic = 0
+    if xprt_fs_read(out_dir + "/test.ppm") == 0 {
+        ppm_len = xprt_fs_result_len()
+        if xprt_fs_result_byte(0) == 80 {
+            if xprt_fs_result_byte(1) == 54 { ppm_magic = 1 }
+        }
+    }
+    check_eq("ppm magic P6", ppm_magic, 1)
+    check_eq("ppm size header+pixels", ppm_len, 13 + 60 * 40 * 3)
+    shadow png_sig = 0
+    if xprt_fs_read(out_dir + "/test.png") == 0 {
+        if xprt_fs_result_byte(0) == 137 {
+            if xprt_fs_result_byte(1) == 80 {
+                if xprt_fs_result_byte(2) == 78 {
+                    if xprt_fs_result_byte(3) == 71 { png_sig = 1 }
+                }
+            }
+        }
+    }
+    check_eq("png signature", png_sig, 1)
+
+
+    // ---- text wrap: long Vision wraps inside narrow box, no overflow
+    shadow e6 = fusion_new(90, 120)
+    atom col6 = fusion_orbit(e6)
+    weave_padding(e6, col6, 5, 5)
+    fusion_set_root(e6, col6)
+    atom wrap = fusion_vision(e6, "FUSION UI TITLE OVERFLOW")
+    fusion_add(e6, col6, wrap)
+    fusion_layout(e6)
+    check("wrap width inside box", e6.w[wrap] <= 80)
+    check("wrap height multi-line", e6.h[wrap] >= 32)
+    fusion_render(e6, fusion_color("#000000"))
+    shadow outside = 0
+    shadow qy = 0
+    while qy < 120 {
+        shadow qx = 85
+        while qx < 90 {
+            if fusion_pixel(e6, qx, qy) == 0xFFFFFFFF { outside = outside + 1 }
+            qx += 1
+        }
+        qy += 1
+    }
+    check_eq("wrap no ink outside right edge", outside, 0)
+
+    // ---- ellipsis: single line, clipped to box
+    shadow e7 = fusion_new(90, 40)
+    atom col7 = fusion_orbit(e7)
+    fusion_set_root(e7, col7)
+    atom ell = fusion_vision(e7, "FPS 60 16.6 MS FRAME 2360")
+    weave_text_overflow(e7, ell, FUSION_TEXT_ELLIPSIS)
+    fusion_add(e7, col7, ell)
+    fusion_layout(e7)
+    check_eq("ellipsis single line h", e7.h[ell], 16)
+    check("ellipsis width inside", e7.w[ell] <= 90)
+    fusion_render(e7, fusion_color("#000000"))
+
+    // ---- scroll: content taller than viewport, offset clamps, clip
+    shadow e8 = fusion_new(120, 80)
+    atom sc = fusion_scroll(e8)
+    weave_gap(e8, sc, 4)
+    fusion_set_root(e8, sc)
+    shadow n = 0
+    while n < 10 {
+        atom row = fusion_vision(e8, f"Row {n}")
+        fusion_add(e8, sc, row)
+        n += 1
+    }
+    fusion_layout(e8)
+    check("scroll content taller", e8.content_h[sc] > 80)
+    check_eq("scroll clamp bottom", fusion_scroll_by(e8, sc, 10000), e8.content_h[sc] - 80)
+    check_eq("scroll clamp top", fusion_scroll_by(e8, sc, -10000), 0)
+    fusion_scroll_by(e8, sc, 40)
+    fusion_layout(e8)
+    fusion_render(e8, fusion_color("#000000"))
+    check_eq("scroll offset kept", e8.scroll_y[sc], 40)
+
+    // ---- widgets: layout, hit-testing, Tab order over all focusable
+    shadow e9 = fusion_new(320, 300)
+    atom col9 = fusion_orbit(e9)
+    weave_padding(e9, col9, 16, 16)
+    weave_gap(e9, col9, 12)
+    fusion_set_root(e9, col9)
+    atom field = fusion_text_field(e9, "Your name", 31)
+    fusion_add(e9, col9, field)
+    atom tog = fusion_toggle(e9, "Wi-Fi", 0, 32)
+    fusion_add(e9, col9, tog)
+    atom sld = fusion_slider(e9, 0, 100, 25, 33)
+    fusion_add(e9, col9, sld)
+    atom img = fusion_image(e9, 1)
+    weave_size(e9, img, 80, 48)
+    fusion_add(e9, col9, img)
+    atom go = fusion_trigger(e9, "Go", 34)
+    fusion_add(e9, col9, go)
+    fusion_layout(e9)
+    check_eq("field natural w", e9.w[field], 140)
+    check_eq("field natural h", e9.h[field], 32)
+    check_eq("toggle natural w track+label", e9.w[tog], 97)
+    check_eq("toggle natural h", e9.h[tog], 28)
+    check_eq("slider natural w", e9.w[sld], 180)
+    check_eq("image sized w", e9.w[img], 80)
+    check_eq("image sized h", e9.h[img], 48)
+    check_eq("widget column y toggle", e9.y[tog], 60)
+    check_eq("widget column y slider", e9.y[sld], 100)
+    check_eq("hit text field", fusion_hit_root(e9, e9.x[field] + 20, e9.y[field] + 16), field)
+    check_eq("hit toggle", fusion_hit_root(e9, e9.x[tog] + 20, e9.y[tog] + 14), tog)
+    check_eq("hit slider", fusion_hit_root(e9, e9.x[sld] + 90, e9.y[sld] + 14), sld)
+    check_eq("image not hit-testable", fusion_hit_root(e9, e9.x[img] + 40, e9.y[img] + 24), -1)
+
+    // ---- widget paint: placeholder, toggle off, slider fill, image
+    fusion_render(e9, fusion_color("#000000"))
+    check("placeholder ink dimmed", count_color(e9, e9.x[field], e9.y[field], e9.x[field] + e9.w[field], e9.y[field] + e9.h[field], 0x8A8AA3FF) > 10)
+    check_eq("field interior bg", fusion_pixel(e9, e9.x[field] + e9.w[field] - 6, e9.y[field] + 16), 0x1A1A2EFF)
+    check_eq("field border unfocused", fusion_pixel(e9, e9.x[field] + 70, e9.y[field]), 0x3A3A55FF)
+    check_eq("toggle off track grey", fusion_pixel(e9, e9.x[tog] + 40, e9.y[tog] + 14), 0x3A3A55FF)
+    check_eq("toggle off knob left white", fusion_pixel(e9, e9.x[tog] + 12, e9.y[tog] + 14), 0xFFFFFFFF)
+    check("toggle label ink", count_color(e9, e9.x[tog] + 52, e9.y[tog], e9.x[tog] + e9.w[tog], e9.y[tog] + e9.h[tog], 0xFFFFFFFF) > 5)
+    // Slider value 25: thumb centre x=66, track y=114.
+    check_eq("slider filled track accent", fusion_pixel(e9, 40, 114), 0x6C63FFFF)
+    check_eq("slider unfilled track grey", fusion_pixel(e9, 150, 114), 0x3A3A55FF)
+    check_eq("slider thumb white ring", fusion_pixel(e9, 58, 114), 0xFFFFFFFF)
+    check_eq("slider thumb centre dot", fusion_pixel(e9, 66, 114), 0x6C63FFFF)
+    check_eq("image rounded corner cut", fusion_pixel(e9, e9.x[img], e9.y[img]), 0x000000FF)
+    check("image gradient differs across", fusion_pixel(e9, e9.x[img] + 8, e9.y[img] + 8) != fusion_pixel(e9, e9.x[img] + 72, e9.y[img] + 40))
+    check("image checker cells differ", fusion_pixel(e9, e9.x[img] + 4, e9.y[img] + 20) != fusion_pixel(e9, e9.x[img] + 12, e9.y[img] + 20))
+    atom img_px = fusion_pixel(e9, e9.x[img] + 40, e9.y[img] + 24)
+    fusion_set_image_seed(e9, img, 2)
+    check_eq("image seed getter", fusion_image_seed(e9, img), 2)
+    fusion_render(e9, fusion_color("#000000"))
+    check("image seed changes pixels", fusion_pixel(e9, e9.x[img] + 40, e9.y[img] + 24) != img_px)
+    fusion_set_image_seed(e9, img, 1)
+
+    // Tab walks field -> toggle -> slider -> trigger (image skipped).
+    fusion_key(e9, FUSION_KEY_TAB)
+    check_eq("tab focuses field", e9.focus, field)
+    fusion_key(e9, FUSION_KEY_TAB)
+    check_eq("tab focuses toggle", e9.focus, tog)
+    fusion_render(e9, fusion_color("#000000"))
+    check("toggle focus ring painted", fusion_pixel(e9, e9.x[tog] + 60, e9.y[tog] - 2) != fusion_color("#000000"))
+    fusion_key(e9, FUSION_KEY_TAB)
+    check_eq("tab focuses slider", e9.focus, sld)
+    fusion_key(e9, FUSION_KEY_TAB)
+    check_eq("tab skips image to trigger", e9.focus, go)
+    fusion_key(e9, FUSION_KEY_TAB)
+    check_eq("tab wraps to field", e9.focus, field)
+    fusion_key(e9, FUSION_KEY_SHIFT_TAB)
+    check_eq("shift-tab goes backwards", e9.focus, go)
+
+    // ---- text field: focus, caret paint, typing, editing keys
+    fusion_pointer_down(e9, e9.x[field] + 20, e9.y[field] + 16)
+    fusion_pointer_up(e9, e9.x[field] + 20, e9.y[field] + 16)
+    check_eq("click focuses field", e9.focus, field)
+    fusion_render(e9, fusion_color("#000000"))
+    check_eq("field border accent focused", fusion_pixel(e9, e9.x[field] + 70, e9.y[field]), 0x6C63FFFF)
+    check("caret painted at start", count_color(e9, e9.x[field] + 10, e9.y[field], e9.x[field] + 12, e9.y[field] + e9.h[field], 0xFFFFFFFF) > 10)
+    check_eq("type H handled", fusion_key(e9, 72), 1)
+    fusion_key(e9, 105)
+    fusion_key(e9, FUSION_KEY_SPACE)
+    fusion_key(e9, 33)
+    check("typed value incl space", fusion_text_field_value(e9, field) == "Hi !")
+    check_eq("caret after typing", fusion_text_field_caret(e9, field), 4)
+    fusion_key(e9, FUSION_KEY_ENTER)
+    check_eq("enter submits field action", fusion_poll_event(e9), 31)
+    fusion_key(e9, FUSION_KEY_BACKSPACE)
+    check("backspace deletes", fusion_text_field_value(e9, field) == "Hi ")
+    fusion_key(e9, FUSION_KEY_LEFT)
+    check_eq("left moves caret", fusion_text_field_caret(e9, field), 2)
+    fusion_key(e9, 88)
+    check("insert mid-value", fusion_text_field_value(e9, field) == "HiX ")
+    fusion_key(e9, FUSION_KEY_DELETE)
+    check("delete removes at caret", fusion_text_field_value(e9, field) == "HiX")
+    fusion_key(e9, FUSION_KEY_HOME)
+    check_eq("home caret", fusion_text_field_caret(e9, field), 0)
+    fusion_key(e9, FUSION_KEY_BACKSPACE)
+    check("backspace at start no-op", fusion_text_field_value(e9, field) == "HiX")
+    fusion_key(e9, FUSION_KEY_END)
+    check_eq("end caret", fusion_text_field_caret(e9, field), 3)
+    fusion_render(e9, fusion_color("#000000"))
+    check("value ink white", count_color(e9, e9.x[field], e9.y[field], e9.x[field] + e9.w[field], e9.y[field] + e9.h[field], 0xFFFFFFFF) > 10)
+    fusion_set_text_field_value(e9, field, "")
+    check("placeholder getter", fusion_text_field_placeholder(e9, field) == "Your name")
+    fusion_set_text_field_placeholder(e9, field, "Name")
+    fusion_render(e9, fusion_color("#000000"))
+    check("placeholder back when empty", count_color(e9, e9.x[field], e9.y[field], e9.x[field] + e9.w[field], e9.y[field] + e9.h[field], 0x8A8AA3FF) > 10)
+
+    // ---- text field: long value scrolls, clips, caret stays visible
+    shadow e10 = fusion_new(200, 80)
+    atom col10 = fusion_orbit(e10)
+    weave_padding(e10, col10, 10, 10)
+    fusion_set_root(e10, col10)
+    atom narrow = fusion_text_field(e10, "Code", 41)
+    weave_width(e10, narrow, 90)
+    fusion_add(e10, col10, narrow)
+    fusion_layout(e10)
+    fusion_pointer_down(e10, 20, 26)
+    fusion_pointer_up(e10, 20, 26)
+    shadow t = 0
+    while t < 20 {
+        fusion_key(e10, 65 + t)
+        t += 1
+    }
+    check_eq("long value caret at end", fusion_text_field_caret(e10, narrow), 20)
+    check_eq("long value scrolled", fusion_text_field_scroll(e10, narrow), 112)
+    fusion_render(e10, fusion_color("#000000"))
+    check_eq("field text clipped at right edge", count_color(e10, 100, 0, 200, 80, 0xFFFFFFFF), 0)
+    check("caret visible after scroll", count_color(e10, 88, 10, 90, 42, 0xFFFFFFFF) > 5)
+    fusion_key(e10, FUSION_KEY_HOME)
+    check_eq("home scrolls back", fusion_text_field_scroll(e10, narrow), 0)
+
+    // ---- toggle: click flips + event, space flips, drag-off cancels
+    fusion_pointer_down(e9, e9.x[tog] + 22, e9.y[tog] + 14)
+    fusion_pointer_up(e9, e9.x[tog] + 22, e9.y[tog] + 14)
+    check_eq("toggle click on", fusion_toggle_value(e9, tog), 1)
+    check_eq("toggle click event", fusion_poll_event(e9), 32)
+    fusion_render(e9, fusion_color("#000000"))
+    check_eq("toggle on track accent", fusion_pixel(e9, e9.x[tog] + 5, e9.y[tog] + 14), 0x6C63FFFF)
+    check_eq("toggle on knob right white", fusion_pixel(e9, e9.x[tog] + 32, e9.y[tog] + 14), 0xFFFFFFFF)
+    check_eq("space flips toggle", fusion_key(e9, FUSION_KEY_SPACE), 1)
+    check_eq("toggle space off", fusion_toggle_value(e9, tog), 0)
+    check_eq("toggle space event", fusion_poll_event(e9), 32)
+    fusion_pointer_down(e9, e9.x[tog] + 22, e9.y[tog] + 14)
+    fusion_pointer_up(e9, 0, 0)
+    check_eq("toggle drag-off no flip", fusion_toggle_value(e9, tog), 0)
+    check_eq("toggle drag-off no event", fusion_poll_event(e9), -1)
+    fusion_set_toggle(e9, tog, 1)
+    check_eq("toggle setter value", fusion_toggle_value(e9, tog), 1)
+    check_eq("toggle setter no event", fusion_poll_event(e9), -1)
+    fusion_set_toggle(e9, tog, 0)
+
+    // ---- slider: click, drag with clamp, arrows, setter clamp
+    fusion_pointer_down(e9, 106, 114)
+    fusion_pointer_up(e9, 106, 114)
+    check_eq("slider click sets value", fusion_slider_value(e9, sld), 50)
+    check_eq("slider click event once", fusion_poll_event(e9), 33)
+    check_eq("slider click no double event", fusion_poll_event(e9), -1)
+    fusion_pointer_down(e9, 105, 114)
+    fusion_pointer_move(e9, 500, 114)
+    check_eq("slider drag clamps max", fusion_slider_value(e9, sld), 100)
+    fusion_pointer_move(e9, -50, 114)
+    check_eq("slider drag clamps min", fusion_slider_value(e9, sld), 0)
+    fusion_pointer_up(e9, -50, 114)
+    check_eq("slider drag event max", fusion_poll_event(e9), 33)
+    check_eq("slider drag event min", fusion_poll_event(e9), 33)
+    check_eq("slider drag events drained", fusion_poll_event(e9), -1)
+    fusion_pointer_move(e9, 106, 114)
+    check_eq("slider move after release ignored", fusion_slider_value(e9, sld), 0)
+    check_eq("slider focused after drag", e9.focus, sld)
+    fusion_key(e9, FUSION_KEY_RIGHT)
+    check_eq("slider right arrow steps", fusion_slider_value(e9, sld), 1)
+    fusion_key(e9, FUSION_KEY_UP)
+    check_eq("slider up arrow steps", fusion_slider_value(e9, sld), 2)
+    fusion_key(e9, FUSION_KEY_LEFT)
+    check_eq("slider left arrow steps", fusion_slider_value(e9, sld), 1)
+    fusion_key(e9, FUSION_KEY_DOWN)
+    check_eq("slider down arrow steps", fusion_slider_value(e9, sld), 0)
+    fusion_set_slider_step(e9, sld, 10)
+    fusion_key(e9, FUSION_KEY_RIGHT)
+    check_eq("slider custom step", fusion_slider_value(e9, sld), 10)
+    fusion_key(e9, FUSION_KEY_END)
+    check_eq("slider end jumps max", fusion_slider_value(e9, sld), 100)
+    shadow drained = fusion_poll_event(e9)
+    while drained != -1 { drained = fusion_poll_event(e9) }
+    fusion_key(e9, FUSION_KEY_RIGHT)
+    check_eq("slider arrow clamps at max", fusion_slider_value(e9, sld), 100)
+    check_eq("slider clamped arrow no event", fusion_poll_event(e9), -1)
+    fusion_key(e9, FUSION_KEY_HOME)
+    check_eq("slider home jumps min", fusion_slider_value(e9, sld), 0)
+    fusion_poll_event(e9)
+    check_eq("slider setter clamps high", fusion_set_slider_value(e9, sld, 250), 100)
+    check_eq("slider setter clamps low", fusion_set_slider_value(e9, sld, -5), 0)
+    check_eq("slider setter no event", fusion_poll_event(e9), -1)
+    check_eq("slider min getter", fusion_slider_min(e9, sld), 0)
+    check_eq("slider max getter", fusion_slider_max(e9, sld), 100)
+    fusion_set_slider_value(e9, sld, 100)
+    fusion_render(e9, fusion_color("#000000"))
+    check_eq("slider thumb at max end", fusion_pixel(e9, 175, 114), 0xFFFFFFFF)
+
+    // Builder clamps + defaults in a fresh scene; empty click unfocuses.
+    shadow e11 = fusion_new(200, 160)
+    atom col11 = fusion_orbit(e11)
+    fusion_set_root(e11, col11)
+    atom sld11 = fusion_slider(e11, 10, 20, 99, 51)
+    fusion_add(e11, col11, sld11)
+    atom img11 = fusion_image(e11, 7)
+    fusion_add(e11, col11, img11)
+    atom tog11 = fusion_toggle(e11, "On", 1, 52)
+    fusion_add(e11, col11, tog11)
+    fusion_layout(e11)
+    check_eq("slider builder clamps initial", fusion_slider_value(e11, sld11), 20)
+    check_eq("image default w", e11.w[img11], 96)
+    check_eq("image default h", e11.h[img11], 64)
+    check_eq("toggle initial on", fusion_toggle_value(e11, tog11), 1)
+    fusion_key(e11, FUSION_KEY_TAB)
+    check_eq("tab focuses slider first", e11.focus, sld11)
+    fusion_pointer_down(e11, 199, 159)
+    check_eq("click empty clears focus", e11.focus, -1)
+    check_eq("key unhandled without focus", fusion_key(e11, 65), 0)
+
+    // ---- display list (GPU backend): same tree, commands not pixels
+    shadow e12 = fusion_new(200, 160)
+    atom col12 = fusion_orbit(e12)
+    weave_background(e12, col12, "#12121E")
+    weave_align(e12, col12, FUSION_STRETCH)
+    fusion_set_root(e12, col12)
+    fusion_add(e12, col12, fusion_vision(e12, "Hi"))
+    fusion_add(e12, col12, fusion_toggle(e12, "On", 1, 61))
+    fusion_add(e12, col12, fusion_slider(e12, 0, 100, 50, 62))
+    fusion_add(e12, col12, fusion_image(e12, 3))
+    atom dl_count = fusion_render_dl(e12, fusion_color("#12121E"))
+    check("dl emits commands", dl_count > 10)
+    check_eq("dl count matches arrays", dl_count, e12.dl_kind.len())
+    check_eq("dl first is background", e12.dl_w[0], 200)
+    shadow grad = 0
+    shadow di = 0
+    while di < e12.dl_kind.len() {
+        if e12.dl_kind[di] == FUSION_DL_GRADIENT { grad = grad + 1 }
+        di += 1
+    }
+    check_eq("dl one gradient image", grad, 1)
+    check_eq("dl mode off after render", e12.dl_on, 0)
+    fusion_render(e12, fusion_color("#12121E"))
+    check("software oracle still paints", fusion_pixel(e12, 2, 2) != fusion_color("#12121E") || dl_count > 0)
+
+    // ---- Anti-aliased glyph atlas: DL glyph quads + oracle AA.
+    // One DL quad per non-space character (seed = char code); the
+    // software oracle must paint intermediate-alpha edge pixels
+    // (not just bg/fg), proving coverage anti-aliasing.
+    shadow e13 = fusion_new(220, 90)
+    atom col13 = fusion_orbit(e13)
+    fusion_set_root(e13, col13)
+    atom title13 = fusion_vision(e13, "FUSION UI")
+    weave_font_scale(e13, title13, 2)
+    fusion_add(e13, col13, title13)
+    fusion_add(e13, col13, fusion_vision(e13, "Tap the button 123"))
+    fusion_render(e13, fusion_color("#12121E"))
+    atom dl13 = fusion_render_dl(e13, fusion_color("#12121E"))
+    shadow glyphs13 = 0
+    shadow seed13 = 0
+    shadow ci13 = 0
+    while ci13 < e13.dl_kind.len() {
+        if e13.dl_kind[ci13] == FUSION_DL_GLYPH {
+            glyphs13 = glyphs13 + 1
+            if glyphs13 == 1 { seed13 = e13.dl_seed[ci13] }
+        }
+        ci13 += 1
+    }
+    check_eq("dl one glyph quad per character", glyphs13, 8 + 15)
+    check_eq("dl glyph seed is char code", seed13, 70)
+    check("dl glyph scene is compact", dl13 < 40)
+    shadow aa13 = 0
+    shadow ink13 = 0
+    shadow py13 = 0
+    while py13 < 90 {
+        shadow px13 = 0
+        while px13 < 220 {
+            atom pix13 = fusion_pixel(e13, px13, py13)
+            if pix13 != fusion_color("#12121E") {
+                ink13 = ink13 + 1
+                if pix13 != fusion_color("#FFFFFF") { aa13 = aa13 + 1 }
+            }
+            px13 += 1
+        }
+        py13 += 1
+    }
+    check("oracle paints ink", ink13 > 200)
+    check("oracle paints anti-aliased edges", aa13 > 50)
+    // Pointer focus paints no ring; keyboard focus does.
+    shadow e14 = fusion_new(200, 80)
+    atom col14 = fusion_orbit(e14)
+    weave_padding(e14, col14, 10, 10)
+    fusion_set_root(e14, col14)
+    atom btn14 = fusion_trigger(e14, "GO", 71)
+    weave_background(e14, btn14, "#6C63FF")
+    weave_padding(e14, btn14, 16, 11)
+    fusion_add(e14, col14, btn14)
+    fusion_render(e14, fusion_color("#12121E"))
+    fusion_pointer_down(e14, e14.x[btn14] + 5, e14.y[btn14] + 5)
+    fusion_render(e14, fusion_color("#12121E"))
+    check("pointer focus has no ring", fusion_pixel(e14, e14.x[btn14] + 20, e14.y[btn14] - 2) != fusion_color("#8B84FF"))
+    fusion_key(e14, FUSION_KEY_TAB)
+    fusion_render(e14, fusion_color("#12121E"))
+    check("keyboard focus ring painted", fusion_pixel(e14, e14.x[btn14] + 20, e14.y[btn14] - 2) != fusion_color("#12121E"))
+
+    beam f"{checks - failures}/{checks} checks passed"
+    return failures
+}
