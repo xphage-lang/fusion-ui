@@ -43,6 +43,11 @@ python3 "$ROOT/tools/xui_compile.py" "$ROOT/examples/widgets.xui" -o "$WORK/widg
 "$WORK/a.out" "$WORK/out"
 test -s "$WORK/out/widgets.png"
 
+echo "== .xui professional screen (compiler-native lowering) =="
+(cd "$WORK" && "$BIN" build "$ROOT/examples/pro.xui" "$@")
+(cd "$WORK" && ./a.out "$WORK/out")
+test -s "$WORK/out/pro.png"
+
 echo "== counter demo + golden screenshot =="
 (cd "$WORK" && "$BIN" build "$ROOT/examples/counter.xp" "$@")
 "$WORK/a.out" "$WORK/out"
