@@ -367,3 +367,881 @@ pulse fusion_image_decoded(e: mut_ref Fusion) -> int {
     e.value_i[id] = -2
     return id
 }
+
+// ============================================================ professional set
+// Stage A builders: checkbox/radio/progress/chip/avatar/badge/
+// divider, app bar, tabs/bottom navigation, search field, lazy
+// virtualised list, dialog/bottom-sheet/menu/toast overlays.
+// Colours bind to theme roles where a mode switch should follow.
+
+pulse weave_theme_role(e: mut_ref Fusion, id: int, role: int) -> int {
+    e.theme_role[id] = role
+    if role != FUSION_THEME_NONE {
+        e.bg[id] = fusion_theme_color(e, role)
+        if role == FUSION_THEME_PRIMARY {
+            e.fg[id] = e.th_on_primary
+        } else {
+            e.fg[id] = e.th_text
+        }
+    }
+    return id
+}
+
+// Disabled widgets paint dimmed, take no focus and emit nothing.
+pulse weave_disabled(e: mut_ref Fusion, id: int, disabled: int) -> int {
+    e.disabled[id] = 0
+    if disabled != 0 { e.disabled[id] = 1 }
+    return id
+}
+
+// Fractional font size in px (12 caption .. 36 display): stored
+// per-mille of the 16px cell, so 14px body text measures and
+// paints at 14px, not the integer font_scale steps. Also keeps
+// font_scale in step for legacy geometry (caret, slider).
+pulse weave_font_size(e: mut_ref Fusion, id: int, px: int) -> int {
+    atom clamped = fusion_clamp(px, 8, 96)
+    e.font_milli[id] = clamped * 1000 / 16
+    e.font_scale[id] = fusion_max((clamped + 8) / 16, 1)
+    return id
+}
+
+pulse weave_font_weight(e: mut_ref Fusion, id: int, weight: int) -> int {
+    e.font_weight[id] = fusion_clamp(weight, 100, 900)
+    return id
+}
+
+pulse weave_letter_spacing(e: mut_ref Fusion, id: int, px: int) -> int {
+    e.letter_spacing[id] = fusion_clamp(px, 0, 16)
+    return id
+}
+
+// Typography token in one call: size + weight + spacing, the
+// Material-style scale (caption/body/subtitle/title/headline).
+pulse weave_typography(e: mut_ref Fusion, id: int, px: int, weight: int) -> int {
+    weave_font_size(e, id, px)
+    weave_font_weight(e, id, weight)
+    if px >= 28 { weave_letter_spacing(e, id, 0) }
+    return id
+}
+
+// Checkbox with label: click / Space / Enter flips, emits action.
+pulse fusion_checkbox(e: mut_ref Fusion, label: str, initial: int, action: int) -> int {
+    atom id = fusion_node(e, FUSION_CHECKBOX, label)
+    e.action[id] = action
+    if initial != 0 { e.value_i[id] = 1 }
+    e.pad_y[id] = 4
+    e.radius[id] = 6
+    e.fg[id] = e.th_text
+    return id
+}
+
+pulse fusion_checkbox_value(e: ref Fusion, id: int) -> int { return e.value_i[id] }
+
+pulse fusion_set_checkbox(e: mut_ref Fusion, id: int, value: int) {
+    e.value_i[id] = 0
+    if value != 0 { e.value_i[id] = 1 }
+}
+
+// Radio in a group: selecting one clears every other radio with
+// the same group id in the arena (one group = one value).
+pulse fusion_radio(e: mut_ref Fusion, label: str, group: int, initial: int, action: int) -> int {
+    atom id = fusion_node(e, FUSION_RADIO, label)
+    e.action[id] = action
+    e.min_i[id] = group
+    e.pad_y[id] = 4
+    e.radius[id] = 12
+    e.fg[id] = e.th_text
+    if initial != 0 { fusion_radio_select(e, id) }
+    return id
+}
+
+pulse fusion_radio_select(e: mut_ref Fusion, id: int) {
+    shadow i = 0
+    while i < e.kind.len() {
+        if e.kind[i] == FUSION_RADIO {
+            if e.min_i[i] == e.min_i[id] { e.value_i[i] = 0 }
+        }
+        i += 1
+    }
+    e.value_i[id] = 1
+}
+
+pulse fusion_radio_value(e: ref Fusion, id: int) -> int { return e.value_i[id] }
+
+// Progress bar over [min, max]; value -1 = indeterminate (the
+// segment sweeps on the injected clock). Not focusable.
+pulse fusion_progress(e: mut_ref Fusion, min_v: int, max_v: int, value: int) -> int {
+    atom id = fusion_node(e, FUSION_PROGRESS, "")
+    e.min_i[id] = min_v
+    e.max_i[id] = max_v
+    if value < 0 {
+        e.value_i[id] = -1
+    } else {
+        e.value_i[id] = fusion_clamp(value, min_v, max_v)
+    }
+    e.radius[id] = 4
+    return id
+}
+
+pulse fusion_set_progress(e: mut_ref Fusion, id: int, value: int) -> int {
+    if value < 0 {
+        e.value_i[id] = -1
+    } else {
+        e.value_i[id] = fusion_clamp(value, e.min_i[id], e.max_i[id])
+    }
+    return e.value_i[id]
+}
+
+// Circular progress is the same node with a square box; paint
+// switches to a ring when height >= 40 (see render).
+pulse fusion_progress_ring(e: mut_ref Fusion, value: int) -> int {
+    atom id = fusion_progress(e, 0, 100, value)
+    e.fixed_w[id] = 48
+    e.fixed_h[id] = 48
+    return id
+}
+
+// Selectable chip (filter/tag): click toggles selected state.
+pulse fusion_chip(e: mut_ref Fusion, label: str, selected: int, action: int) -> int {
+    atom id = fusion_node(e, FUSION_CHIP, label)
+    e.action[id] = action
+    if selected != 0 { e.value_i[id] = 1 }
+    e.pad_x[id] = 14
+    e.pad_y[id] = 7
+    e.radius[id] = 16
+    weave_theme_role(e, id, FUSION_THEME_SURFACE)
+    return id
+}
+
+pulse fusion_chip_selected(e: ref Fusion, id: int) -> int { return e.value_i[id] }
+
+// Avatar: initials on a seeded/theme circle (image avatars use
+// fusion_image_decoded with a round corner radius instead).
+pulse fusion_avatar(e: mut_ref Fusion, initials: str, size: int) -> int {
+    atom id = fusion_node(e, FUSION_AVATAR, initials)
+    e.fixed_w[id] = fusion_max(size, 24)
+    e.fixed_h[id] = fusion_max(size, 24)
+    e.radius[id] = fusion_max(size, 24) / 2
+    weave_theme_role(e, id, FUSION_THEME_PRIMARY)
+    weave_font_size(e, id, fusion_max(size, 24) * 2 / 5)
+    weave_font_weight(e, id, FUSION_WEIGHT_SEMIBOLD)
+    return id
+}
+
+// Badge: small count pill ("3", "99+"); empty text hides it in
+// layout (zero size), the notification-dot pattern.
+pulse fusion_badge(e: mut_ref Fusion, text: str) -> int {
+    atom id = fusion_node(e, FUSION_BADGE, text)
+    e.pad_x[id] = 8
+    e.pad_y[id] = 3
+    e.radius[id] = 11
+    weave_theme_role(e, id, FUSION_THEME_ERROR)
+    weave_font_size(e, id, FUSION_FONT_CAPTION)
+    weave_font_weight(e, id, FUSION_WEIGHT_SEMIBOLD)
+    return id
+}
+
+pulse fusion_divider(e: mut_ref Fusion) -> int {
+    atom id = fusion_node(e, FUSION_DIVIDER, "")
+    e.fixed_h[id] = 1
+    e.fill_w[id] = 1
+    weave_theme_role(e, id, FUSION_THEME_BORDER)
+    return id
+}
+
+// Search field: text field with search placeholder semantics and
+// a clear affordance flag (value_i=1 paints the x when non-empty;
+// clicking it clears, handled in input).
+pulse fusion_search_field(e: mut_ref Fusion, placeholder: str, action: int) -> int {
+    atom id = fusion_text_field(e, placeholder, action)
+    e.value_i[id] = 1
+    weave_theme_role(e, id, FUSION_THEME_SURFACE)
+    e.radius[id] = 24
+    return id
+}
+
+// App bar: surface row with a title; the app adds action
+// Triggers as children after the returned bar (Spacer weight
+// pushes them right). Title node id via fusion_app_bar_title.
+pulse fusion_app_bar(e: mut_ref Fusion, title: str) -> int {
+    atom bar = fusion_orbit_h(e)
+    e.pad_x[bar] = 16
+    e.pad_y[bar] = 12
+    e.gap[bar] = 12
+    e.align[bar] = FUSION_CENTER
+    weave_theme_role(e, bar, FUSION_THEME_SURFACE)
+    e.fill_w[bar] = 1
+    atom label = fusion_vision(e, title)
+    weave_typography(e, label, FUSION_FONT_TITLE, FUSION_WEIGHT_SEMIBOLD)
+    e.fg[label] = e.th_text
+    fusion_add(e, bar, label)
+    e.value_i[bar] = label
+    return bar
+}
+
+pulse fusion_app_bar_title(e: ref Fusion, bar: int) -> int { return e.value_i[bar] }
+
+// Tabs / bottom navigation: one row of equal-weight items; the
+// selected item carries the primary colour + indicator. Labels
+// are added with fusion_tabs_add; selection emits per-item action
+// ids (base_action + index) and fusion_tabs_select moves it.
+pulse fusion_tabs(e: mut_ref Fusion, base_action: int) -> int {
+    atom bar = fusion_orbit_h(e)
+    e.pad_x[bar] = 8
+    e.pad_y[bar] = 6
+    e.gap[bar] = 4
+    e.align[bar] = FUSION_STRETCH
+    e.action[bar] = base_action
+    e.value_i[bar] = 0
+    e.fill_w[bar] = 1
+    weave_theme_role(e, bar, FUSION_THEME_SURFACE)
+    return bar
+}
+
+pulse fusion_tabs_add(e: mut_ref Fusion, bar: int, label: str) -> int {
+    shadow index = 0
+    shadow child = e.first_child[bar]
+    while child != -1 {
+        index += 1
+        child = e.next_sibling[child]
+    }
+    atom item = fusion_trigger(e, label, e.action[bar] + index)
+    e.weight[item] = 1
+    e.radius[item] = 12
+    if index == e.value_i[bar] {
+        weave_theme_role(e, item, FUSION_THEME_PRIMARY)
+    } else {
+        e.bg[item] = -1
+        e.fg[item] = e.th_muted
+    }
+    fusion_add(e, bar, item)
+    return item
+}
+
+pulse fusion_tabs_select(e: mut_ref Fusion, bar: int, index: int) -> int {
+    e.value_i[bar] = index
+    shadow i = 0
+    shadow child = e.first_child[bar]
+    while child != -1 {
+        if i == index {
+            weave_theme_role(e, child, FUSION_THEME_PRIMARY)
+        } else {
+            e.theme_role[child] = FUSION_THEME_NONE
+            e.bg[child] = -1
+            e.fg[child] = e.th_muted
+        }
+        i += 1
+        child = e.next_sibling[child]
+    }
+    return index
+}
+
+pulse fusion_tabs_selected(e: ref Fusion, bar: int) -> int { return e.value_i[bar] }
+
+// Lazy virtualised list: rows live in the item arena, only the
+// visible window (+1 overscan row) paints and hit-tests. Row
+// tap queues action + row index; Up/Down/Page keys move the
+// selection and scroll it into view; pull-to-refresh is the
+// app's absorb on action-1 when scrolled past the top edge
+// (fusion_lazy_pull). Sticky header = a Vision above the list.
+pulse fusion_lazy_list(e: mut_ref Fusion, row_h: int, action: int) -> int {
+    atom id = fusion_node(e, FUSION_LAZY_LIST, "")
+    e.action[id] = action
+    e.step_i[id] = fusion_max(row_h, 24)
+    e.value_i[id] = -1
+    e.fill_w[id] = 1
+    e.weight[id] = 1
+    weave_theme_role(e, id, FUSION_THEME_BACKGROUND)
+    e.fg[id] = e.th_text
+    return id
+}
+
+pulse fusion_lazy_add(e: mut_ref Fusion, list: int, label: str, sub: str) -> int {
+    e.list_owner.push(list)
+    e.list_label.push(label)
+    e.list_sub.push(sub)
+    return fusion_lazy_count(e, list) - 1
+}
+
+pulse fusion_lazy_count(e: ref Fusion, list: int) -> int {
+    shadow n = 0
+    shadow i = 0
+    while i < e.list_owner.len() {
+        if e.list_owner[i] == list { n += 1 }
+        i += 1
+    }
+    return n
+}
+
+// Label/subtitle of row index ("" out of range).
+pulse fusion_lazy_label(e: ref Fusion, list: int, index: int) -> str {
+    shadow n = 0
+    shadow i = 0
+    while i < e.list_owner.len() {
+        if e.list_owner[i] == list {
+            if n == index { return e.list_label[i] }
+            n += 1
+        }
+        i += 1
+    }
+    return ""
+}
+
+pulse fusion_lazy_sub(e: ref Fusion, list: int, index: int) -> str {
+    shadow n = 0
+    shadow i = 0
+    while i < e.list_owner.len() {
+        if e.list_owner[i] == list {
+            if n == index { return e.list_sub[i] }
+            n += 1
+        }
+        i += 1
+    }
+    return ""
+}
+
+// First/last visible row for the current scroll offset: the
+// virtualisation window paint and tests assert on.
+pulse fusion_lazy_first_visible(e: ref Fusion, list: int) -> int {
+    if e.step_i[list] <= 0 { return 0 }
+    return fusion_clamp(e.scroll_y[list] / e.step_i[list], 0,
+        fusion_max(fusion_lazy_count(e, list) - 1, 0))
+}
+
+pulse fusion_lazy_visible_count(e: ref Fusion, list: int) -> int {
+    if e.step_i[list] <= 0 { return 0 }
+    shadow rows = e.h[list] / e.step_i[list] + 2
+    atom total = fusion_lazy_count(e, list)
+    atom first = fusion_lazy_first_visible(e, list)
+    if first + rows > total { rows = total - first }
+    if rows < 0 { rows = 0 }
+    return rows
+}
+
+pulse fusion_lazy_scroll_to(e: mut_ref Fusion, list: int, index: int) -> int {
+    atom total = fusion_lazy_count(e, list)
+    atom clamped = fusion_clamp(index, 0, fusion_max(total - 1, 0))
+    shadow max_scroll = total * e.step_i[list] - e.h[list]
+    if max_scroll < 0 { max_scroll = 0 }
+    e.scroll_y[list] = fusion_clamp(clamped * e.step_i[list], 0, max_scroll)
+    return e.scroll_y[list]
+}
+
+pulse fusion_lazy_select(e: mut_ref Fusion, list: int, index: int) -> int {
+    atom total = fusion_lazy_count(e, list)
+    e.value_i[list] = fusion_clamp(index, 0, fusion_max(total - 1, 0))
+    // Keep the selection inside the visible window.
+    atom first = fusion_lazy_first_visible(e, list)
+    atom rows = fusion_max(e.h[list] / fusion_max(e.step_i[list], 1), 1)
+    if e.value_i[list] < first {
+        fusion_lazy_scroll_to(e, list, e.value_i[list])
+    }
+    if e.value_i[list] >= first + rows {
+        fusion_lazy_scroll_to(e, list, e.value_i[list] - rows + 1)
+    }
+    return e.value_i[list]
+}
+
+pulse fusion_lazy_selected(e: ref Fusion, list: int) -> int { return e.value_i[list] }
+
+// Pull-to-refresh: dragging/scrolling above the top by >= 48px
+// queues action-1 once and snaps back. Returns 1 when fired.
+pulse fusion_lazy_pull(e: mut_ref Fusion, list: int, dy: int) -> int {
+    if e.scroll_y[list] > 0 {
+        e.scroll_y[list] = fusion_max(e.scroll_y[list] + dy, 0)
+        return 0
+    }
+    if dy <= -48 {
+        if e.action[list] > 0 { e.events.push(e.action[list] - 1) }
+        return 1
+    }
+    return 0
+}
+
+// Overlay container: scrim + panel; children are the dialog /
+// sheet / menu content. dismissible=1 lets scrim tap + Escape
+// close it (modal dialogs pass 0). Show/dismiss via
+// fusion_overlay_show/dismiss; fusion_dialog etc. build+show.
+pulse fusion_overlay(e: mut_ref Fusion, mode: int, dismissible: int) -> int {
+    atom id = fusion_node(e, FUSION_OVERLAY, "")
+    e.value_i[id] = mode
+    e.min_i[id] = dismissible
+    e.pad_x[id] = 20
+    e.pad_y[id] = 20
+    e.gap[id] = 12
+    e.radius[id] = 20
+    weave_theme_role(e, id, FUSION_THEME_SURFACE)
+    return id
+}
+
+pulse fusion_dialog(e: mut_ref Fusion, title: str, body: str) -> int {
+    atom box = fusion_overlay(e, FUSION_OVERLAY_DIALOG, 1)
+    atom heading = fusion_vision(e, title)
+    weave_typography(e, heading, FUSION_FONT_TITLE, FUSION_WEIGHT_SEMIBOLD)
+    e.fg[heading] = e.th_text
+    fusion_add(e, box, heading)
+    if body.len() > 0 {
+        atom text = fusion_vision(e, body)
+        weave_font_size(e, text, FUSION_FONT_BODY)
+        e.fg[text] = e.th_muted
+        fusion_add(e, box, text)
+    }
+    fusion_overlay_show(e, box)
+    return box
+}
+
+pulse fusion_bottom_sheet(e: mut_ref Fusion) -> int {
+    atom box = fusion_overlay(e, FUSION_OVERLAY_SHEET, 1)
+    fusion_overlay_show(e, box)
+    return box
+}
+
+// Menu: overlay column of Trigger items (actions base+index);
+// selecting is the app's absorb, which dismisses the overlay.
+pulse fusion_menu(e: mut_ref Fusion, base_action: int) -> int {
+    atom box = fusion_overlay(e, FUSION_OVERLAY_MENU, 1)
+    e.action[box] = base_action
+    e.pad_x[box] = 8
+    e.pad_y[box] = 8
+    e.gap[box] = 2
+    fusion_overlay_show(e, box)
+    return box
+}
+
+pulse fusion_menu_add(e: mut_ref Fusion, menu: int, label: str) -> int {
+    shadow index = 0
+    shadow child = e.first_child[menu]
+    while child != -1 {
+        index += 1
+        child = e.next_sibling[child]
+    }
+    atom item = fusion_trigger(e, label, e.action[menu] + index)
+    e.bg[item] = -1
+    e.fg[item] = e.th_text
+    e.fill_w[item] = 1
+    fusion_add(e, menu, item)
+    return item
+}
+
+// Toast/snackbar: non-modal bottom pill, auto-expires on
+// the frame tick (fusion_tick) after duration_ms. Optional action Trigger child
+// is added by the app; the toast itself takes no focus trap
+// beyond its own action.
+pulse fusion_toast(e: mut_ref Fusion, text: str, duration_ms: int) -> int {
+    atom box = fusion_overlay(e, FUSION_OVERLAY_TOAST, 1)
+    e.pad_x[box] = 16
+    e.pad_y[box] = 12
+    e.radius[box] = 14
+    e.theme_role[box] = FUSION_THEME_NONE
+    e.bg[box] = fusion_color("#23233A")
+    atom label = fusion_vision(e, text)
+    weave_font_size(e, label, FUSION_FONT_BODY)
+    e.fg[label] = fusion_color("#FFFFFF")
+    fusion_add(e, box, label)
+    e.toast_until_ms = e.now_ms + fusion_max(duration_ms, 500)
+    fusion_overlay_show(e, box)
+    return box
+}
+
+// Alpha + elevation weaves (.xui .alpha()/.elevation()/.shadow()).
+pulse weave_alpha(e: mut_ref Fusion, id: int, alpha: int) -> int {
+    e.alpha[id] = fusion_clamp(alpha, 0, 255)
+    return id
+}
+
+// Elevation level 0..5 -> SDF shadow preset (Material-ish ramp).
+pulse weave_elevation(e: mut_ref Fusion, id: int, level: int) -> int {
+    atom lv = fusion_clamp(level, 0, 5)
+    if lv == 0 { return weave_shadow(e, id, 0, 0, 0, 0) }
+    return weave_shadow(e, id, 0, lv, lv * 4, 40 + lv * 20)
+}
+
+// ============================================================ P0/P1 depth
+// Text-field depth, icon glyphs, multi-asset images, async data
+// state, date/time/colour pickers, drag-reorder, transitions.
+
+pulse weave_keyboard_type(e: mut_ref Fusion, id: int, kb: int) -> int {
+    e.kb_type[id] = fusion_clamp(kb, 0, 5)
+    return id
+}
+
+pulse weave_multiline(e: mut_ref Fusion, id: int, multiline: int) -> int {
+    e.multiline[id] = 0
+    if multiline != 0 {
+        e.multiline[id] = 1
+        if e.fixed_h[id] < 0 { e.fixed_h[id] = 96 }
+    }
+    return id
+}
+
+// Validation error state: red border + message (a11y label
+// carries it for screen readers). Empty message clears.
+pulse fusion_set_error(e: mut_ref Fusion, id: int, message: str) {
+    if message.len() == 0 {
+        e.error_i[id] = 0
+        e.err_text[id] = ""
+    } else {
+        e.error_i[id] = 1
+        e.err_text[id] = message
+        e.a11y_label[id] = message
+    }
+}
+
+pulse fusion_field_error(e: ref Fusion, id: int) -> str { return e.err_text[id] }
+
+// Basic validators apps wire to absorb handlers.
+pulse fusion_validate_email(text: str) -> int {
+    shadow at = -1
+    shadow dot = -1
+    shadow i = 0
+    while i < text.len() {
+        atom c = cast(text.byte_at(i), int)
+        if c == 64 { at = i }
+        if c == 46 { dot = i }
+        if c == 32 { return 0 }
+        i += 1
+    }
+    if at <= 0 { return 0 }
+    if dot <= at + 1 { return 0 }
+    if dot >= text.len() - 1 { return 0 }
+    return 1
+}
+
+pulse fusion_validate_number(text: str) -> int {
+    if text.len() == 0 { return 0 }
+    shadow i = 0
+    while i < text.len() {
+        atom c = cast(text.byte_at(i), int)
+        if c < 48 { return 0 }
+        if c > 57 { return 0 }
+        i += 1
+    }
+    return 1
+}
+
+// Icon glyph (vector shapes painted by render, no icon font):
+// search, home, star, heart, check, close, menu, back, plus,
+// settings, bell, user. Unknown names paint a hollow square.
+pulse fusion_icon(e: mut_ref Fusion, name: str, size: int) -> int {
+    atom id = fusion_node(e, FUSION_ICON, name)
+    e.fixed_w[id] = fusion_max(size, 16)
+    e.fixed_h[id] = fusion_max(size, 16)
+    e.fg[id] = e.th_text
+    return id
+}
+
+// Multiple decoded assets: decode once into the cache arena,
+// reference by asset id from any number of image nodes.
+pulse fusion_image_asset_add(e: mut_ref Fusion, bytes: str) -> int {
+    atom ok = fusion_image_decode(e, bytes)
+    if ok == 0 { return -1 }
+    shadow asset = 0
+    while asset < e.asset_w.len() { asset += 1 }
+    e.asset_w.push(e.img_w)
+    e.asset_h.push(e.img_h)
+    e.asset_off.push(e.asset_pixels.len())
+    shadow i = 0
+    while i < e.img_pixels.len() {
+        e.asset_pixels.push(e.img_pixels[i])
+        i += 1
+    }
+    return asset
+}
+
+pulse fusion_image_asset(e: mut_ref Fusion, asset: int) -> int {
+    atom id = fusion_node(e, FUSION_IMAGE, "")
+    e.value_i[id] = 1000 + asset
+    e.fixed_w[id] = 96
+    e.fixed_h[id] = 64
+    e.radius[id] = 8
+    return id
+}
+
+pulse fusion_asset_count(e: ref Fusion) -> int {
+    shadow n = 0
+    while n < e.asset_w.len() { n += 1 }
+    return n
+}
+
+// Async data state container: loading (indeterminate PulseBar),
+// error (message + retry Trigger), empty (message), ready
+// (app content). fusion_async_set switches which child shows
+// by rebuilding the container's child list around kept nodes.
+pulse fusion_async(e: mut_ref Fusion, retry_action: int) -> int {
+    atom box = fusion_orbit(e)
+    e.gap[box] = 12
+    e.align[box] = FUSION_CENTER
+    e.action[box] = retry_action
+    e.value_i[box] = FUSION_ASYNC_LOADING
+    atom bar = fusion_progress(e, 0, 100, -1)
+    weave_fill_width(e, bar)
+    fusion_add(e, box, bar)
+    e.min_i[box] = bar
+    return box
+}
+
+pulse fusion_async_set(e: mut_ref Fusion, box: int, state: int, message: str) {
+    e.value_i[box] = state
+    // Detach current children (nodes stay in the arena).
+    shadow child = e.first_child[box]
+    while child != -1 {
+        shadow next = e.next_sibling[child]
+        e.parent[child] = -1
+        e.next_sibling[child] = -1
+        child = next
+    }
+    e.first_child[box] = -1
+    e.last_child[box] = -1
+    if state == FUSION_ASYNC_LOADING {
+        fusion_add(e, box, e.min_i[box])
+        return
+    }
+    if state == FUSION_ASYNC_READY {
+        if e.max_i[box] > 0 { fusion_add(e, box, e.max_i[box]) }
+        return
+    }
+    atom label = fusion_vision(e, message)
+    weave_font_size(e, label, FUSION_FONT_BODY)
+    if state == FUSION_ASYNC_ERROR {
+        e.fg[label] = e.th_error
+    } else {
+        e.fg[label] = e.th_muted
+    }
+    fusion_add(e, box, label)
+    if state == FUSION_ASYNC_ERROR {
+        atom retry = fusion_trigger(e, "Retry", e.action[box])
+        fusion_add(e, box, retry)
+    }
+}
+
+// Register the ready-state content node for an async container.
+pulse fusion_async_content(e: mut_ref Fusion, box: int, content: int) {
+    e.max_i[box] = content
+    if e.value_i[box] == FUSION_ASYNC_READY {
+        fusion_async_set(e, box, FUSION_ASYNC_READY, "")
+    }
+}
+
+pulse fusion_async_state(e: ref Fusion, box: int) -> int { return e.value_i[box] }
+
+// Date picker overlay: value encoded YYYYMMDD in the overlay
+// node; steppers adjust day/month/year with real month lengths
+// and leap years. Confirm emits action, cancel action+1.
+pulse fusion_days_in_month(year: int, month: int) -> int {
+    if month == 2 {
+        if year % 4 == 0 {
+            if year % 100 != 0 { return 29 }
+            if year % 400 == 0 { return 29 }
+        }
+        return 28
+    }
+    if month == 4 { return 30 }
+    if month == 6 { return 30 }
+    if month == 9 { return 30 }
+    if month == 11 { return 30 }
+    return 31
+}
+
+pulse fusion_date_picker(e: mut_ref Fusion, year: int, month: int, day: int, action: int) -> int {
+    atom box = fusion_overlay(e, FUSION_OVERLAY_DIALOG, 1)
+    e.action[box] = action
+    e.value_i[box] = year * 10000 + month * 100 + day
+    atom heading = fusion_vision(e, "Pick a date")
+    weave_typography(e, heading, FUSION_FONT_TITLE, FUSION_WEIGHT_SEMIBOLD)
+    e.fg[heading] = e.th_text
+    fusion_add(e, box, heading)
+    atom shown = fusion_vision(e, f"{year}-{month}-{day}")
+    e.min_i[box] = shown
+    weave_typography(e, shown, FUSION_FONT_HEADLINE, FUSION_WEIGHT_BOLD)
+    e.fg[shown] = e.th_text
+    fusion_add(e, box, shown)
+    atom row = fusion_orbit_h(e)
+    e.gap[row] = 8
+    fusion_add(e, row, fusion_trigger(e, "Day+", action + 10))
+    fusion_add(e, row, fusion_trigger(e, "Month+", action + 11))
+    fusion_add(e, row, fusion_trigger(e, "Year+", action + 12))
+    fusion_add(e, box, row)
+    atom actions = fusion_orbit_h(e)
+    e.gap[actions] = 8
+    fusion_add(e, actions, fusion_trigger(e, "Cancel", action + 1))
+    fusion_add(e, actions, fusion_trigger(e, "OK", action))
+    fusion_add(e, box, actions)
+    fusion_overlay_show(e, box)
+    return box
+}
+
+// field 0=day 1=month 2=year; wraps within real calendar rules.
+pulse fusion_date_adjust(e: mut_ref Fusion, box: int, field: int, delta: int) -> int {
+    shadow year = e.value_i[box] / 10000
+    shadow month = (e.value_i[box] / 100) % 100
+    shadow day = e.value_i[box] % 100
+    if field == 0 { day = day + delta }
+    if field == 1 { month = month + delta }
+    if field == 2 { year = year + delta }
+    while month > 12 { month = month - 12
+        year = year + 1 }
+    while month < 1 { month = month + 12
+        year = year - 1 }
+    shadow dim = fusion_days_in_month(year, month)
+    while day > dim { day = day - dim
+        month = month + 1
+        if month > 12 { month = 1
+            year = year + 1 }
+        dim = fusion_days_in_month(year, month) }
+    while day < 1 { month = month - 1
+        if month < 1 { month = 12
+            year = year - 1 }
+        day = day + fusion_days_in_month(year, month) }
+    e.value_i[box] = year * 10000 + month * 100 + day
+    if e.min_i[box] > 0 {
+        fusion_set_text(e, e.min_i[box], f"{year}-{month}-{day}")
+    }
+    return e.value_i[box]
+}
+
+pulse fusion_date_value(e: ref Fusion, box: int) -> int { return e.value_i[box] }
+
+// Time picker overlay: value HHMM, hour/minute steppers wrap.
+pulse fusion_time_picker(e: mut_ref Fusion, hour: int, minute: int, action: int) -> int {
+    atom box = fusion_overlay(e, FUSION_OVERLAY_DIALOG, 1)
+    e.action[box] = action
+    e.value_i[box] = fusion_clamp(hour, 0, 23) * 100 + fusion_clamp(minute, 0, 59)
+    atom heading = fusion_vision(e, "Pick a time")
+    weave_typography(e, heading, FUSION_FONT_TITLE, FUSION_WEIGHT_SEMIBOLD)
+    e.fg[heading] = e.th_text
+    fusion_add(e, box, heading)
+    atom shown = fusion_vision(e, f"{hour}:{minute}")
+    e.min_i[box] = shown
+    weave_typography(e, shown, FUSION_FONT_HEADLINE, FUSION_WEIGHT_BOLD)
+    e.fg[shown] = e.th_text
+    fusion_add(e, box, shown)
+    atom row = fusion_orbit_h(e)
+    e.gap[row] = 8
+    fusion_add(e, row, fusion_trigger(e, "Hour+", action + 10))
+    fusion_add(e, row, fusion_trigger(e, "Min+", action + 11))
+    fusion_add(e, box, row)
+    atom actions = fusion_orbit_h(e)
+    e.gap[actions] = 8
+    fusion_add(e, actions, fusion_trigger(e, "Cancel", action + 1))
+    fusion_add(e, actions, fusion_trigger(e, "OK", action))
+    fusion_add(e, box, actions)
+    fusion_overlay_show(e, box)
+    return box
+}
+
+pulse fusion_time_adjust(e: mut_ref Fusion, box: int, field: int, delta: int) -> int {
+    shadow hour = e.value_i[box] / 100
+    shadow minute = e.value_i[box] % 100
+    if field == 0 { hour = (hour + delta) % 24 }
+    if field == 1 { minute = (minute + delta) % 60 }
+    if hour < 0 { hour = hour + 24 }
+    if minute < 0 { minute = minute + 60 }
+    e.value_i[box] = hour * 100 + minute
+    if e.min_i[box] > 0 {
+        fusion_set_text(e, e.min_i[box], f"{hour}:{minute}")
+    }
+    return e.value_i[box]
+}
+
+// Colour picker overlay: hue slider + live swatch; value is
+// the packed colour, confirm emits action.
+pulse fusion_color_picker(e: mut_ref Fusion, hue: int, action: int) -> int {
+    atom box = fusion_overlay(e, FUSION_OVERLAY_DIALOG, 1)
+    e.action[box] = action
+    atom heading = fusion_vision(e, "Pick a colour")
+    weave_typography(e, heading, FUSION_FONT_TITLE, FUSION_WEIGHT_SEMIBOLD)
+    e.fg[heading] = e.th_text
+    fusion_add(e, box, heading)
+    atom swatch = fusion_signal(e)
+    weave_size(e, swatch, 120, 64)
+    e.min_i[box] = swatch
+    fusion_add(e, box, swatch)
+    atom slider = fusion_slider(e, 0, 359, fusion_clamp(hue, 0, 359), action + 10)
+    weave_fill_width(e, slider)
+    e.max_i[box] = slider
+    fusion_add(e, box, slider)
+    atom actions = fusion_orbit_h(e)
+    e.gap[actions] = 8
+    fusion_add(e, actions, fusion_trigger(e, "Cancel", action + 1))
+    fusion_add(e, actions, fusion_trigger(e, "OK", action))
+    fusion_add(e, box, actions)
+    fusion_color_picker_sync(e, box)
+    fusion_overlay_show(e, box)
+    return box
+}
+
+pulse fusion_color_picker_sync(e: mut_ref Fusion, box: int) -> int {
+    atom hue = fusion_slider_value(e, e.max_i[box])
+    atom color = fusion_hsv_color(hue, 220, 255)
+    e.bg[e.min_i[box]] = color
+    e.value_i[box] = color
+    return color
+}
+
+pulse fusion_color_picker_value(e: ref Fusion, box: int) -> int { return e.value_i[box] }
+
+// Drag-reorder a lazy list: move row from -> to in the arena.
+pulse fusion_lazy_move(e: mut_ref Fusion, list: int, from: int, to: int) -> int {
+    atom total = fusion_lazy_count(e, list)
+    if from < 0 { return 0 }
+    if from >= total { return 0 }
+    atom target = fusion_clamp(to, 0, total - 1)
+    if from == target { return 1 }
+    shadow labels: Vec<str> = spawn Vec<str> { }
+    shadow subs: Vec<str> = spawn Vec<str> { }
+    shadow i = 0
+    while i < total {
+        labels.push(fusion_lazy_label(e, list, i))
+        subs.push(fusion_lazy_sub(e, list, i))
+        i += 1
+    }
+    atom moved_label = labels[from]
+    atom moved_sub = subs[from]
+    shadow out_labels: Vec<str> = spawn Vec<str> { }
+    shadow out_subs: Vec<str> = spawn Vec<str> { }
+    shadow j = 0
+    while j < total {
+        if j != from {
+            if out_labels.len() == target {
+                out_labels.push(moved_label)
+                out_subs.push(moved_sub)
+            }
+            out_labels.push(labels[j])
+            out_subs.push(subs[j])
+        }
+        j += 1
+    }
+    if out_labels.len() < total {
+        out_labels.push(moved_label)
+        out_subs.push(moved_sub)
+    }
+    shadow n = 0
+    shadow k = 0
+    while k < e.list_owner.len() {
+        if e.list_owner[k] == list {
+            e.list_label[k] = out_labels[n]
+            e.list_sub[k] = out_subs[n]
+            n += 1
+        }
+        k += 1
+    }
+    e.value_i[list] = target
+    return 1
+}
+
+// Page transition: push with a slide-in strand on the new root.
+// Shared-element (hero) approximation: the target node scales
+// from 0.6 to 1.0 while fading in (strand props).
+pulse fusion_nav_push_animated(e: mut_ref Fusion, root: int, route: str, param: str) -> int {
+    atom depth = fusion_nav_push(e, root, route, param)
+    e.offset_x[root] = e.fb_w
+    fusion_strand(e, root, FUSION_PROP_OFFSET_X, e.fb_w, 0, 280, FUSION_EASE_OUT)
+    return depth
+}
+
+pulse fusion_hero(e: mut_ref Fusion, id: int) {
+    e.alpha[id] = 0
+    weave_scale(e, id, 600)
+    fusion_strand(e, id, FUSION_PROP_ALPHA, 0, 255, 320, FUSION_EASE_OUT)
+    fusion_strand(e, id, FUSION_PROP_SCALE, 600, 1000, 320, FUSION_EASE_OUT)
+}
