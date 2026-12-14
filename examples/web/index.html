@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fusion UI — WebAssembly demo</title>
+<style>
+  body { margin: 0; background: #0b0b12; color: #e8e8f0;
+         font-family: system-ui, sans-serif; text-align: center; }
+  h1 { font-size: 1.1rem; font-weight: 600; margin: 1rem 0 0.25rem; }
+  p  { color: #9a9ab0; font-size: 0.85rem; margin: 0 1rem 1rem; }
+  #screen { width: min(420px, 100vw); height: auto; display: block;
+            margin: 0 auto; touch-action: none; cursor: pointer;
+            -webkit-tap-highlight-color: transparent; }
+  #status { color: #9a9ab0; font-size: 0.8rem; margin: 0.75rem 1rem 2rem;
+            white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>Fusion UI in your browser</h1>
+<p>Declarative <code>widgets.xui</code> + the Fusion engine, compiled by
+   XPhage to WebAssembly. Tap the + / − buttons, toggle, slider —
+   flux re-renders bound views, no JavaScript UI code.</p>
+<img id="screen" alt="Fusion widgets screen" width="420" height="760">
+<div id="status">loading fusion_web.wasm…</div>
+<script src="wasi_shim.js"></script>
+<script>
+'use strict';
+const status = document.getElementById('status');
+const img = document.getElementById('screen');
+let instance = null;
+let shim = null;
+let frameUrl = null;
+
+function showFrame() {
+  const png = shim.readFile('frame.png');
+  if (!png) { status.textContent = 'no frame rendered'; return; }
+  const url = URL.createObjectURL(new Blob([png], { type: 'image/png' }));
+  img.src = url;
+  if (frameUrl) URL.revokeObjectURL(frameUrl);
+  frameUrl = url;
+}
+
+async function boot() {
+  shim = makeWasiShim((line) => { status.textContent += '\n' + line; });
+  const response = await fetch('fusion_web.wasm');
+  const { instance: inst } = await WebAssembly.instantiateStreaming(
+    response, { wasi_snapshot_preview1: shim.imports });
+  instance = inst;
+  shim.bind(instance);
+  try {
+    instance.exports._start();
+  } catch (e) {
+    if (!(e instanceof shim.ProcExit)) throw e;
+    if (e.code !== 0) status.textContent = 'exit code ' + e.code;
+  }
+  showFrame();
+  status.textContent = 'running — tap the screen';
+}
+
+function pointer(kind, event) {
+  if (!instance) return;
+  const rect = img.getBoundingClientRect();
+  const x = Math.round((event.clientX - rect.left) * 420 / rect.width);
+  const y = Math.round((event.clientY - rect.top) * 760 / rect.height);
+  // XPhage int is i64, so the exported pulse takes BigInts.
+  instance.exports.web_pointer(BigInt(x), BigInt(y), BigInt(kind));
+  showFrame();
+}
+img.addEventListener('pointermove', (e) => { if (e.buttons) pointer(0, e); });
+img.addEventListener('pointerdown', (e) => { e.preventDefault(); pointer(0, e); pointer(1, e); });
+img.addEventListener('pointerup',   (e) => { e.preventDefault(); pointer(2, e); });
+
+boot().catch((e) => { status.textContent = 'failed: ' + e.message; });
+</script>
+</body>
+</html>
