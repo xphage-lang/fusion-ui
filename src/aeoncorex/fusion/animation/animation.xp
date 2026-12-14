@@ -112,6 +112,29 @@ pulse fusion_ease(easing: int, t: float) -> float {
 // Advance the clock; returns how many strands are still running.
 pulse fusion_tick(e: mut_ref Fusion, now_ms: int) -> int {
     e.now_ms = now_ms
+    // Toast expiry rides the same frame tick.
+    if e.toast_until_ms > 0 {
+        if now_ms >= e.toast_until_ms {
+            e.toast_until_ms = 0
+            shadow ti = 0
+            while ti < e.overlay_stack.len() {
+                atom oid = e.overlay_stack[ti]
+                if e.kind[oid] == FUSION_OVERLAY {
+                    if e.value_i[oid] == FUSION_OVERLAY_TOAST {
+                        shadow rest: Vec<int> = spawn Vec<int> { }
+                        shadow tj = 0
+                        while tj < e.overlay_stack.len() {
+                            if tj != ti { rest.push(e.overlay_stack[tj]) }
+                            tj += 1
+                        }
+                        e.overlay_stack = rest
+                        ti = e.overlay_stack.len()
+                    }
+                }
+                ti += 1
+            }
+        }
+    }
     shadow active = 0
     shadow i = 0
     while i < e.anim_node.len() {
