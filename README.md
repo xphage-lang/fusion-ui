@@ -23,6 +23,16 @@ prototype compiler (`tools/xui_compile.py`, vision-book + README
 vocabulary) lowers declarative `.xui` to the builder API and renders;
 compiler-native lowering is still roadmap in [SPEC.md](SPEC.md).
 
+## Showcase
+
+Real-phone proof (user device, 60 FPS): the XPhage engine scene
+rendered through the display-list GLES3 backend — counter, text
+field, toggle, slider, procedural image and scroll list.
+
+[![Fusion UI phone proof](docs/assets/fusion-ui-phone-proof.jpg)](docs/assets/fusion-ui-phone-proof.mp4)
+
+[Watch the phone proof video](docs/assets/fusion-ui-phone-proof.mp4)
+
 ## Decisions (SPEC.md has the full rationale)
 
 - **GLES 3.0 first** for the mobile proof, **Vulkan second** behind
