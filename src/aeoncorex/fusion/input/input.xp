@@ -200,14 +200,14 @@ pulse fusion_text_field_ensure_caret(e: mut_ref Fusion, id: int) {
     atom cw = FUSION_FONT_W * e.font_scale[id]
     shadow inner = e.w[id] - e.pad_x[id] * 2
     if inner < cw { inner = cw }
-    atom caret_px = fusion_text_units_prefix(e.text[id], e.caret[id]) * cw
+    atom caret_px = fusion_text_width_prefix(e.text[id], e.caret[id], e.font_scale[id])
     if caret_px - e.text_scroll[id] > inner - 2 {
         e.text_scroll[id] = caret_px - inner + 2
     }
     if caret_px < e.text_scroll[id] {
         e.text_scroll[id] = caret_px
     }
-    shadow max_scroll = fusion_text_units(e.text[id]) * cw - inner + 2
+    shadow max_scroll = fusion_text_width(e.text[id], e.font_scale[id]) - inner + 2
     if max_scroll < 0 { max_scroll = 0 }
     if e.text_scroll[id] > max_scroll { e.text_scroll[id] = max_scroll }
     if e.text_scroll[id] < 0 { e.text_scroll[id] = 0 }
@@ -253,18 +253,17 @@ pulse fusion_text_field_pointer(e: mut_ref Fusion, id: int, px: int, py: int) {
     if fusion_local_point(e, id, px, py, pt) == 1 {
         px = fusion_floor_int(pt[0] + 0.5)
     }
-    atom cw = FUSION_FONT_W * e.font_scale[id]
     atom rel = px - (fusion_abs_x(e, id) + e.pad_x[id]) + e.text_scroll[id]
-    shadow col = 0
-    if rel > 0 { col = (rel + cw / 2) / cw }
-    // col is in font-cell units; caret is a byte index.
+    // rel is px from text start; caret is a byte index. Walk
+    // clusters by real advance (fusion_text_width geometry),
+    // snapping to the nearer cluster edge.
     shadow byte_i = 0
-    shadow units = 0
+    shadow acc = 0
     while byte_i < e.text[id].len() {
-        shadow step = 1
-        if fusion_utf8_cp(e.text[id], byte_i) >= 128 { step = 2 }
-        if units + step > col { break }
-        units = units + step
+        shadow step = FUSION_FONT_W * e.font_scale[id]
+        if fusion_utf8_cp(e.text[id], byte_i) >= 128 { step = FUSION_SHAPED_W * e.font_scale[id] }
+        if acc + step / 2 > rel { break }
+        acc = acc + step
         byte_i = fusion_cluster_end(e.text[id], byte_i)
     }
     e.caret[id] = fusion_clamp(byte_i, 0, e.text[id].len())
