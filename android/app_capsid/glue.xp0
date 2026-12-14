@@ -1,0 +1,127 @@
+// glue.xp0 -- thin shell glue for the .xui proof APK.
+// Scene = capsid.xui (compiler-native lowering); this file only
+// implements the app_* pulses the GLES3 shell calls.
+
+shadow field_node: int = -1
+shadow fps_node: int = -1
+shadow image_node: int = -1
+shadow anim_phase: int = 0
+shadow anim_next_ms: int = 0
+
+pulse app_scan(e: ref Fusion) {
+    field_node = -1
+    fps_node = -1
+    image_node = -1
+    shadow n = 0
+    while n < e.kind.len() {
+        if e.kind[n] == FUSION_TEXT_FIELD { field_node = n }
+        if e.kind[n] == FUSION_IMAGE { image_node = n }
+        if e.kind[n] == FUSION_VISION { fps_node = n }
+        n += 1
+    }
+}
+
+pulse app_build(e: mut_ref Fusion) {
+    atom root = build_CapsidMobile(e)
+    fusion_set_root(e, root)
+    app_scan(e)
+    anim_phase = 0
+    anim_next_ms = 0
+}
+
+pulse app_drain(e: mut_ref Fusion) {
+    shadow ev = fusion_poll_event(e)
+    while ev != -1 {
+        absorb_event(e, ev)
+        ev = fusion_poll_event(e)
+    }
+    // Slider drives the image hue live (drag emits continuously).
+    shadow pct = -1
+    shadow tog = 1
+    shadow n = 0
+    while n < e.kind.len() {
+        if e.kind[n] == FUSION_SLIDER { pct = e.value_i[n] }
+        if e.kind[n] == FUSION_TOGGLE { tog = e.value_i[n] }
+        n += 1
+    }
+    if pct >= 0 {
+        fusion_set_image_hue(e, image_node, pct * 360 / 100)
+    }
+    if tog == 0 {
+        if anim_next_ms != -1 {
+            anim_next_ms = -1
+            fusion_anim_stop(e, image_node)
+            e.offset_x[image_node] = 0
+        }
+    }
+}
+
+pulse app_frame(e: mut_ref Fusion, now_ms: int) -> int {
+    fusion_tick(e, now_ms)
+    app_drain(e)
+    // Animation toggle ON: image slides ping-pong (strand).
+    shadow tog = 1
+    shadow n = 0
+    while n < e.kind.len() {
+        if e.kind[n] == FUSION_TOGGLE { tog = e.value_i[n] }
+        n += 1
+    }
+    if tog == 1 {
+        if anim_next_ms == -1 { anim_next_ms = 0 }
+        if now_ms >= anim_next_ms {
+            if anim_phase == 0 {
+                fusion_strand(e, image_node, FUSION_PROP_OFFSET_X, 0.0, 12.0, 800, FUSION_EASE_IN_OUT)
+                anim_phase = 1
+            } else {
+                fusion_strand(e, image_node, FUSION_PROP_OFFSET_X, 12.0, 0.0, 800, FUSION_EASE_IN_OUT)
+                anim_phase = 0
+            }
+            anim_next_ms = now_ms + 800
+        }
+    }
+    return fusion_render_dl(e, fusion_color("#0D0D1A"))
+}
+
+pulse app_set_fps(e: mut_ref Fusion, fps: int, ms10: int, cmds: int) {
+    if fps_node >= 0 {
+        fusion_set_text(e, fps_node, f"FPS {fps}  {ms10 / 10}.{ms10 % 10} MS  DL {cmds}")
+    }
+}
+
+pulse app_field_focused(e: ref Fusion) -> int {
+    if e.focus == field_node { return 1 }
+    return 0
+}
+
+// The Java editor overlay took focus (user tapped the field):
+// mirror it into the engine so IME text lands in the field.
+pulse app_focus_field(e: mut_ref Fusion) {
+    if field_node >= 0 { e.focus = field_node }
+}
+
+pulse app_unfocus(e: mut_ref Fusion) {
+    e.focus = -1
+}
+
+pulse app_restore_field(e: mut_ref Fusion, text: str, focused: int) {
+    if field_node < 0 { return }
+    fusion_set_text_field_value(e, field_node, text)
+    if focused == 1 { e.focus = field_node }
+}
+
+pulse app_pointer(e: mut_ref Fusion, kind: int, px: int, py: int) {
+    if kind == 0 { fusion_pointer_down(e, px, py) }
+    if kind == 1 { fusion_pointer_move(e, px, py) }
+    if kind == 2 { fusion_pointer_up(e, px, py) }
+    app_drain(e)
+}
+
+pulse app_key(e: mut_ref Fusion, code: int) -> int {
+    atom handled = fusion_key(e, code)
+    app_drain(e)
+    return handled
+}
+
+pulse main() -> int {
+    return 0
+}
