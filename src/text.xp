@@ -105,6 +105,89 @@ pulse fusion_draw_text(e: mut_ref Fusion, x: int, y: int, text: str, scale: int,
         }
         return
     }
+    if e.xf_on == 1 {
+        // Transformed text (rotate/scale): collect one codepoint
+        // per cell first, then inverse-map destination pixels and
+        // sample glyph coverage in layout space. Identity paint
+        // keeps the exact legacy path below.
+        shadow codes: Vec<int> = spawn Vec<int> { }
+        shadow ci = 0
+        shadow cjoin = 0
+        while ci < shown.len() {
+            atom ccp = fusion_utf8_cp(shown, ci)
+            if fusion_is_combining(ccp) == 0 {
+                if cjoin == 1 {
+                    cjoin = 0
+                } else {
+                    codes.push(ccp)
+                }
+            }
+            if fusion_is_virama(ccp) == 1 { cjoin = 1 }
+            if ccp == 8205 { cjoin = 1 }
+            ci = ci + fusion_utf8_len(shown, ci)
+        }
+        shadow ncells = 0
+        while ncells < codes.len() { ncells = ncells + 1 }
+        if ncells == 0 { return }
+        shadow run_w = ncells * FUSION_FONT_W * scale
+        shadow run_h = FUSION_FONT_H * scale
+        shadow bb: Vec<float> = spawn Vec<float> { }
+        bb.push(0.0)
+        bb.push(0.0)
+        bb.push(0.0)
+        bb.push(0.0)
+        fusion_xf_rect_aabb(e, x, y, run_w, run_h, 1, bb)
+        shadow m = fusion_current_xf(e)
+        shadow pt: Vec<float> = spawn Vec<float> { }
+        pt.push(0.0)
+        pt.push(0.0)
+        shadow py2 = fusion_floor_int(bb[1])
+        while py2 < fusion_ceil_int(bb[3]) {
+            shadow px2 = fusion_floor_int(bb[0])
+            while px2 < fusion_ceil_int(bb[2]) {
+                if fusion_xf_inverse_apply(m, cast(px2, float) + 0.5, cast(py2, float) + 0.5, pt) == 1 {
+                    shadow lx = pt[0] - cast(x, float)
+                    shadow ly = pt[1] - cast(y, float)
+                    if lx >= 0.0 {
+                        if ly >= 0.0 {
+                            if lx < cast(run_w, float) {
+                                if ly < cast(run_h, float) {
+                                    atom cell2 = fusion_floor_int(lx / cast(FUSION_FONT_W * scale, float))
+                                    atom code2 = codes[cell2]
+                                    if code2 < 128 {
+                                        if code2 != 32 {
+                                            shadow gx = (lx - cast(cell2 * FUSION_FONT_W * scale, float)) / cast(scale, float)
+                                            shadow gy = ly / cast(scale, float)
+                                            atom scol = fusion_clamp(fusion_floor_int(gx * 2.0), 0, FUSION_FONT_W * 2 - 1)
+                                            atom srow = fusion_clamp(fusion_floor_int(gy * 2.0), 0, FUSION_FONT_H * 2 - 1)
+                                            atom cov2 = fusion_font_cov(e.font, code2, scol, srow)
+                                            if cov2 > 0 {
+                                                fusion_set_pixel(e, px2, py2, color, alpha * cov2 / 15)
+                                            }
+                                        }
+                                    } else {
+                                        // Tofu outline in local space.
+                                        shadow tx = lx - cast(cell2 * FUSION_FONT_W * scale, float)
+                                        shadow edge = 0
+                                        if tx < cast(scale, float) { edge = 1 }
+                                        if tx >= cast((FUSION_FONT_W - 1) * scale, float) { edge = 1 }
+                                        if ly < cast(scale, float) { edge = 1 }
+                                        if ly >= cast((FUSION_FONT_H - 1) * scale, float) { edge = 1 }
+                                        if edge == 1 {
+                                            fusion_set_pixel(e, px2, py2, color, alpha)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                px2 += 1
+            }
+            py2 += 1
+        }
+        return
+    }
     shadow i = 0
     shadow cell2 = 0
     shadow join2 = 0
@@ -181,19 +264,8 @@ pulse fusion_paint_text(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha: int
     shadow saved_y = e.clip_y
     shadow saved_w = e.clip_w
     shadow saved_h = e.clip_h
-    // Intersect clip with node rect.
-    shadow cx0 = nx
-    if saved_x > cx0 { cx0 = saved_x }
-    shadow cy0 = ny
-    if saved_y > cy0 { cy0 = saved_y }
-    shadow cx1 = nx + e.w[id]
-    if saved_x + saved_w < cx1 { cx1 = saved_x + saved_w }
-    shadow cy1 = ny + e.h[id]
-    if saved_y + saved_h < cy1 { cy1 = saved_y + saved_h }
-    e.clip_x = cx0
-    e.clip_y = cy0
-    e.clip_w = fusion_max(cx1 - cx0, 0)
-    e.clip_h = fusion_max(cy1 - cy0, 0)
+    // Intersect clip with node rect (transform-aware).
+    fusion_clip_to(e, nx, ny, e.w[id], e.h[id])
     atom text = e.text[id]
     if e.text_overflow[id] == FUSION_TEXT_WRAP {
         if e.kind[id] == FUSION_VISION {
