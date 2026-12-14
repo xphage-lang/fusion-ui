@@ -1,6 +1,7 @@
 // animation.xp -- Fusion UI strand tween animation.
 //
-// Responsibility: strand tweens (alpha / offset_x / offset_y;
+// Responsibility: strand tweens (alpha / offset_x / offset_y /
+// scale / rotate;
 // linear, ease-out, ease-in-out) on a deterministic injected clock.
 // The engine never reads wall time, so a frame at t=150ms is
 // reproducible in tests forever; platform shells feed vsync time
@@ -64,6 +65,21 @@ pulse fusion_apply_anim(e: mut_ref Fusion, i: int, value: float) {
     if e.anim_prop[i] == FUSION_PROP_OFFSET_Y {
         e.offset_y[node] = cast(value + 0.5, int)
         if value < 0.0 { e.offset_y[node] = cast(value - 0.5, int) }
+    }
+    if e.anim_prop[i] == FUSION_PROP_SCALE {
+        // value is per-mille (1000 = 1.0), uniform both axes.
+        shadow milli = cast(value + 0.5, int)
+        if milli < 1 { milli = 1 }
+        e.scale_milli[node] = milli
+        e.scale_y_milli[node] = milli
+    }
+    if e.anim_prop[i] == FUSION_PROP_ROTATE {
+        // value is centidegrees (9000 = 90 degrees).
+        if value >= 0.0 {
+            e.rotate_cdeg[node] = cast(value + 0.5, int)
+        } else {
+            e.rotate_cdeg[node] = cast(value - 0.5, int)
+        }
     }
 }
 
