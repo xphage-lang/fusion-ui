@@ -189,6 +189,25 @@ entry file first, then the engine files in that order; there is no
 include mechanism yet, and each module header states its
 responsibility, dependencies, and public API.
 
+## 4b. Professional UI stage (Stage A, unreleased)
+
+Implemented and test-verified (384/384 unit + 57/57 flux,
+counter golden byte-exact): navigation stack with deep links,
+overlay layer (dialog/sheet/menu/toast), lazy virtualised
+list, checkbox/radio/progress/chip/avatar/badge/divider/app
+bar/tabs/search field, theme tokens + light/dark, fractional
+typography, vector icon glyphs, gestures, text-field depth
+(selection/clipboard/keyboard types/password/validation/
+multiline), multi-asset image cache, async data states,
+date/time/colour pickers, RTL/safe-area/breakpoints/
+lifecycle/platform hooks/state save-restore. The `.xui`
+vocabulary stays XPhage-style: `forge` components,
+`probe`/`diverge`, `repeat`, `BeamBar`, `NavOrbit`, `Stream`,
+`Veil`, `Rise`, `Fan`, `Tick`, `Choice`, `PulseBar`, `Tag`,
+`Halo`, `Beacon`, `Probe`, `Glyph`, `.type()`/`.theme()`/
+`.keyboard()` weave modifiers -- lowered natively by the
+compiler, and `xpm run` builds a full `.xui` app end to end.
+
 ## 5. Honest limits of Stage 1
 
 - Software rasteriser only. No GPU, no window, no Android/iOS.
