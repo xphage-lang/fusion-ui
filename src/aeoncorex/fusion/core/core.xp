@@ -42,6 +42,62 @@ atom FUSION_TEXT_FIELD: int = 7
 atom FUSION_TOGGLE: int = 8
 atom FUSION_SLIDER: int = 9
 atom FUSION_IMAGE: int = 10
+// Professional widget set (Stage A): selection, progress, chips,
+// identity, lazy virtualised list and the overlay layer.
+atom FUSION_CHECKBOX: int = 11
+atom FUSION_RADIO: int = 12
+atom FUSION_PROGRESS: int = 13
+atom FUSION_CHIP: int = 14
+atom FUSION_AVATAR: int = 15
+atom FUSION_BADGE: int = 16
+atom FUSION_DIVIDER: int = 17
+atom FUSION_LAZY_LIST: int = 18
+atom FUSION_OVERLAY: int = 19
+atom FUSION_ICON: int = 20
+// Text-field keyboard types (weave_keyboard_type).
+atom FUSION_KB_TEXT: int = 0
+atom FUSION_KB_EMAIL: int = 1
+atom FUSION_KB_NUMBER: int = 2
+atom FUSION_KB_PASSWORD: int = 3
+atom FUSION_KB_PHONE: int = 4
+atom FUSION_KB_URL: int = 5
+// Async data states (fusion_async_set).
+atom FUSION_ASYNC_LOADING: int = 0
+atom FUSION_ASYNC_READY: int = 1
+atom FUSION_ASYNC_ERROR: int = 2
+atom FUSION_ASYNC_EMPTY: int = 3
+// Lifecycle events (fusion_lifecycle).
+atom FUSION_LIFE_PAUSE: int = 0
+atom FUSION_LIFE_RESUME: int = 1
+atom FUSION_LIFE_LOW_MEMORY: int = 2
+// Overlay modes (value_i on FUSION_OVERLAY).
+atom FUSION_OVERLAY_DIALOG: int = 0
+atom FUSION_OVERLAY_SHEET: int = 1
+atom FUSION_OVERLAY_MENU: int = 2
+atom FUSION_OVERLAY_TOAST: int = 3
+// Theme roles a node can bind to (weave_theme_role): a light/dark
+// switch recolours every bound node, unbound nodes keep their
+// explicit weave colours.
+atom FUSION_THEME_NONE: int = 0
+atom FUSION_THEME_SURFACE: int = 1
+atom FUSION_THEME_PRIMARY: int = 2
+atom FUSION_THEME_BACKGROUND: int = 3
+atom FUSION_THEME_BORDER: int = 4
+atom FUSION_THEME_ERROR: int = 5
+atom FUSION_THEME_SUCCESS: int = 6
+// Typography scale tokens (px at the 16px bitmap cell base;
+// weave_font_size stores a per-mille scale, so 14px body text is
+// real fractional-size text, not integer font_scale steps).
+atom FUSION_FONT_CAPTION: int = 12
+atom FUSION_FONT_BODY: int = 14
+atom FUSION_FONT_SUBTITLE: int = 16
+atom FUSION_FONT_TITLE: int = 20
+atom FUSION_FONT_HEADLINE: int = 28
+atom FUSION_FONT_DISPLAY: int = 36
+atom FUSION_WEIGHT_REGULAR: int = 400
+atom FUSION_WEIGHT_MEDIUM: int = 500
+atom FUSION_WEIGHT_SEMIBOLD: int = 600
+atom FUSION_WEIGHT_BOLD: int = 700
 
 // Key codes for fusion_key. Printable ASCII (32..126) is the code
 // itself; Tab/Enter/Space/Backspace keep their ASCII values. Keys
@@ -59,6 +115,12 @@ atom FUSION_KEY_HOME: int = 1005
 atom FUSION_KEY_END: int = 1006
 atom FUSION_KEY_DELETE: int = 1007
 atom FUSION_KEY_SHIFT_TAB: int = 1008
+atom FUSION_KEY_ESCAPE: int = 1010
+atom FUSION_KEY_BACK: int = 1011
+atom FUSION_KEY_PAGE_UP: int = 1012
+atom FUSION_KEY_PAGE_DOWN: int = 1013
+atom FUSION_KEY_SHIFT_LEFT: int = 1014
+atom FUSION_KEY_SHIFT_RIGHT: int = 1015
 
 // Text overflow modes (weave_text_overflow).
 atom FUSION_TEXT_WRAP: int = 0
@@ -281,6 +343,77 @@ forge Fusion {
     img_w: int
     img_h: int
     img_pixels: Vec<int>
+    // Per-node professional-UI state: fractional font size
+    // (per-mille of the 16px cell, 1000 = legacy scale 1),
+    // weight, letter spacing px, theme role, disabled flag.
+    font_milli: Vec<int>
+    font_weight: Vec<int>
+    letter_spacing: Vec<int>
+    theme_role: Vec<int>
+    disabled: Vec<int>
+    // Theme tokens (fusion_theme_dark/light/set + apply).
+    theme_mode: int
+    th_bg: int
+    th_surface: int
+    th_primary: int
+    th_on_primary: int
+    th_text: int
+    th_muted: int
+    th_border: int
+    th_error: int
+    th_success: int
+    th_prev_text: int
+    th_prev_muted: int
+    th_prev_surface: int
+    th_prev_bg: int
+    // Navigation stack: parallel root/route/param arrays; the
+    // top entry owns e.root. fusion_nav_back pops, or returns 0
+    // at the first screen so the shell can exit (Android back).
+    nav_root: Vec<int>
+    nav_route: Vec<str>
+    nav_param: Vec<str>
+    // Overlay stack (dialog/sheet/menu/toast node ids, top last).
+    // While non-empty, hit-testing and Tab focus are trapped in
+    // the top overlay; Escape/back dismiss it first.
+    overlay_stack: Vec<int>
+    toast_until_ms: int
+    // Lazy-list item arena: labels owned by a FUSION_LAZY_LIST
+    // node; only the visible window is painted/hit-tested, so a
+    // 10k-row list costs one node plus its label strings.
+    list_owner: Vec<int>
+    list_label: Vec<str>
+    list_sub: Vec<str>
+    last_px: int
+    last_py: int
+    // Text-field depth: selection anchor (-1 none), keyboard
+    // type, validation error flag + message, multiline flag.
+    sel_anchor: Vec<int>
+    kb_type: Vec<int>
+    error_i: Vec<int>
+    err_text: Vec<str>
+    multiline: Vec<int>
+    // Shell state: RTL mirroring, safe-area insets, clipboard
+    // (engine-held, shell syncs the system clipboard through
+    // the hook queue), platform hook queue (haptics/share/
+    // notify/clipboard for the shell to perform), last event
+    // payload value, lazy drag-reorder source row.
+    rtl: int
+    safe_top: int
+    safe_bottom: int
+    safe_left: int
+    safe_right: int
+    clipboard: str
+    hooks: Vec<str>
+    event_value: int
+    drag_from: int
+    paused: int
+    // Multiple decoded image assets + cache arena: asset id ->
+    // dims + offset into asset_pixels. Image node value_i =
+    // 1000 + asset id paints that asset (DL seed carries it).
+    asset_w: Vec<int>
+    asset_h: Vec<int>
+    asset_off: Vec<int>
+    asset_pixels: Vec<int>
 }
 
 pulse fusion_new(fb_w: int, fb_h: int) -> Fusion {
@@ -337,8 +470,30 @@ pulse fusion_new(fb_w: int, fb_h: int) -> Fusion {
         dl_mtx: spawn Vec<float> { }, dl_mty: spawn Vec<float> { },
         xf_a: 1.0, xf_b: 0.0, xf_c: 0.0, xf_d: 1.0,
         xf_tx: 0.0, xf_ty: 0.0, xf_on: 0,
-        img_w: 0, img_h: 0, img_pixels: spawn Vec<int> { }
+        img_w: 0, img_h: 0, img_pixels: spawn Vec<int> { },
+        font_milli: spawn Vec<int> { }, font_weight: spawn Vec<int> { },
+        letter_spacing: spawn Vec<int> { }, theme_role: spawn Vec<int> { },
+        disabled: spawn Vec<int> { },
+        theme_mode: 0, th_bg: 0, th_surface: 0, th_primary: 0,
+        th_on_primary: 0, th_text: 0, th_muted: 0, th_border: 0,
+        th_error: 0, th_success: 0,
+        th_prev_text: 0, th_prev_muted: 0, th_prev_surface: 0, th_prev_bg: 0,
+        nav_root: spawn Vec<int> { }, nav_route: spawn Vec<str> { },
+        nav_param: spawn Vec<str> { },
+        overlay_stack: spawn Vec<int> { }, toast_until_ms: 0,
+        list_owner: spawn Vec<int> { }, list_label: spawn Vec<str> { },
+        list_sub: spawn Vec<str> { },
+        last_px: 0, last_py: 0,
+        sel_anchor: spawn Vec<int> { }, kb_type: spawn Vec<int> { },
+        error_i: spawn Vec<int> { }, err_text: spawn Vec<str> { },
+        multiline: spawn Vec<int> { },
+        rtl: 0, safe_top: 0, safe_bottom: 0, safe_left: 0, safe_right: 0,
+        clipboard: "", hooks: spawn Vec<str> { }, event_value: 0,
+        drag_from: -1, paused: 0,
+        asset_w: spawn Vec<int> { }, asset_h: spawn Vec<int> { },
+        asset_off: spawn Vec<int> { }, asset_pixels: spawn Vec<int> { }
     }
+    fusion_theme_dark(e)
     shadow i = 0
     while i < fb_w * fb_h {
         e.fb.push(0)
@@ -440,6 +595,16 @@ pulse fusion_node(e: mut_ref Fusion, kind: int, text: str) -> int {
     e.caret.push(0)
     e.text_scroll.push(0)
     e.hue_i.push(-1)
+    e.font_milli.push(1000)
+    e.font_weight.push(400)
+    e.letter_spacing.push(0)
+    e.theme_role.push(0)
+    e.disabled.push(0)
+    e.sel_anchor.push(-1)
+    e.kb_type.push(0)
+    e.error_i.push(0)
+    e.err_text.push("")
+    e.multiline.push(0)
     return id
 }
 
@@ -573,4 +738,523 @@ pulse fusion_ceil_int(v: float) -> int {
     atom f = floor(v)
     if v == f { return cast(f, int) }
     return cast(f, int) + 1
+}
+
+// ============================================================ theme
+// Design tokens + light/dark. New professional builders bind
+// their colours to theme roles; fusion_theme_apply recolours
+// every bound node in the arena, so a mode switch is one call
+// and explicit weave colours on unbound nodes are untouched.
+
+pulse fusion_theme_dark(e: mut_ref Fusion) {
+    e.theme_mode = 0
+    e.th_bg = fusion_color("#12121E")
+    e.th_surface = fusion_color("#1A1A2E")
+    e.th_primary = fusion_color("#6C63FF")
+    e.th_on_primary = fusion_color("#FFFFFF")
+    e.th_text = fusion_color("#F2F2F8")
+    e.th_muted = fusion_color("#8A8AA3")
+    e.th_border = fusion_color("#3A3A55")
+    e.th_error = fusion_color("#FF5252")
+    e.th_success = fusion_color("#00C853")
+    fusion_theme_apply(e)
+}
+
+pulse fusion_theme_light(e: mut_ref Fusion) {
+    e.theme_mode = 1
+    e.th_bg = fusion_color("#F6F6FB")
+    e.th_surface = fusion_color("#FFFFFF")
+    e.th_primary = fusion_color("#5A52E0")
+    e.th_on_primary = fusion_color("#FFFFFF")
+    e.th_text = fusion_color("#171724")
+    e.th_muted = fusion_color("#62627A")
+    e.th_border = fusion_color("#D8D8E6")
+    e.th_error = fusion_color("#D32F2F")
+    e.th_success = fusion_color("#008A3D")
+    fusion_theme_apply(e)
+}
+
+// 0 = dark, 1 = light.
+pulse fusion_theme_mode(e: ref Fusion) -> int { return e.theme_mode }
+
+// Override one token by name ("primary", "surface", "bg", "text",
+// "muted", "border", "error", "success", "on_primary") from a
+// "#RRGGBB" colour, then re-apply. Returns 0 for unknown names.
+pulse fusion_theme_set(e: mut_ref Fusion, token: str, hex: str) -> int {
+    atom c = fusion_color(hex)
+    if token == "bg" { e.th_bg = c }
+    elif token == "surface" { e.th_surface = c }
+    elif token == "primary" { e.th_primary = c }
+    elif token == "on_primary" { e.th_on_primary = c }
+    elif token == "text" { e.th_text = c }
+    elif token == "muted" { e.th_muted = c }
+    elif token == "border" { e.th_border = c }
+    elif token == "error" { e.th_error = c }
+    elif token == "success" { e.th_success = c }
+    else { return 0 }
+    fusion_theme_apply(e)
+    return 1
+}
+
+pulse fusion_theme_color(e: ref Fusion, role: int) -> int {
+    if role == FUSION_THEME_SURFACE { return e.th_surface }
+    if role == FUSION_THEME_PRIMARY { return e.th_primary }
+    if role == FUSION_THEME_BACKGROUND { return e.th_bg }
+    if role == FUSION_THEME_BORDER { return e.th_border }
+    if role == FUSION_THEME_ERROR { return e.th_error }
+    if role == FUSION_THEME_SUCCESS { return e.th_success }
+    return -1
+}
+
+pulse fusion_theme_apply(e: mut_ref Fusion) {
+    shadow i = 0
+    while i < e.kind.len() {
+        atom role = e.theme_role[i]
+        if role != FUSION_THEME_NONE {
+            e.bg[i] = fusion_theme_color(e, role)
+            if role == FUSION_THEME_PRIMARY {
+                e.fg[i] = e.th_on_primary
+            } else {
+                e.fg[i] = e.th_text
+            }
+        } else {
+            // Unbound nodes built under the previous mode carry
+            // its text/muted/surface colours verbatim; follow the
+            // switch for those, keep truly custom colours.
+            if e.th_prev_text != 0 {
+                if e.fg[i] == e.th_prev_text { e.fg[i] = e.th_text }
+                if e.fg[i] == e.th_prev_muted { e.fg[i] = e.th_muted }
+                if e.bg[i] == e.th_prev_surface { e.bg[i] = e.th_surface }
+                if e.bg[i] == e.th_prev_bg { e.bg[i] = e.th_bg }
+            }
+        }
+        i += 1
+    }
+    e.th_prev_text = e.th_text
+    e.th_prev_muted = e.th_muted
+    e.th_prev_surface = e.th_surface
+    e.th_prev_bg = e.th_bg
+}
+
+// ============================================================ navigation
+// Screen stack over retained roots: each screen is built once
+// and kept, push/pop just re-points e.root, so scroll/focus/
+// field state survives back navigation (the retained-tree win).
+
+pulse fusion_nav_depth(e: ref Fusion) -> int {
+    shadow n = 0
+    while n < e.nav_root.len() { n = n + 1 }
+    return n
+}
+
+pulse fusion_nav_push(e: mut_ref Fusion, root: int, route: str, param: str) -> int {
+    e.nav_root.push(root)
+    e.nav_route.push(route)
+    e.nav_param.push(param)
+    e.root = root
+    e.focus = -1
+    e.pressed = -1
+    e.hover = -1
+    return fusion_nav_depth(e)
+}
+
+// Replace the current screen (tab switch / redirect): depth and
+// the back history below stay untouched.
+pulse fusion_nav_replace(e: mut_ref Fusion, root: int, route: str, param: str) -> int {
+    if fusion_nav_depth(e) == 0 {
+        return fusion_nav_push(e, root, route, param)
+    }
+    atom top = fusion_nav_depth(e) - 1
+    e.nav_root[top] = root
+    e.nav_route[top] = route
+    e.nav_param[top] = param
+    e.root = root
+    e.focus = -1
+    e.pressed = -1
+    return fusion_nav_depth(e)
+}
+
+// Pop one screen. Returns 1 when a screen was popped, 0 at the
+// first screen (the shell then owns back: exit/minimise).
+pulse fusion_nav_pop(e: mut_ref Fusion) -> int {
+    if fusion_nav_depth(e) <= 1 { return 0 }
+    shadow roots: Vec<int> = spawn Vec<int> { }
+    shadow routes: Vec<str> = spawn Vec<str> { }
+    shadow params: Vec<str> = spawn Vec<str> { }
+    shadow i = 0
+    while i < fusion_nav_depth(e) - 1 {
+        roots.push(e.nav_root[i])
+        routes.push(e.nav_route[i])
+        params.push(e.nav_param[i])
+        i += 1
+    }
+    e.nav_root = roots
+    e.nav_route = routes
+    e.nav_param = params
+    e.root = e.nav_root[fusion_nav_depth(e) - 1]
+    e.focus = -1
+    e.pressed = -1
+    e.hover = -1
+    return 1
+}
+
+pulse fusion_nav_route(e: ref Fusion) -> str {
+    if fusion_nav_depth(e) == 0 { return "" }
+    return e.nav_route[fusion_nav_depth(e) - 1]
+}
+
+pulse fusion_nav_param(e: ref Fusion) -> str {
+    if fusion_nav_depth(e) == 0 { return "" }
+    return e.nav_param[fusion_nav_depth(e) - 1]
+}
+
+// Query value from the current param string ("id=42&tab=info"):
+// fusion_nav_query(e, "id") -> "42", "" when absent.
+pulse fusion_nav_query(e: ref Fusion, key: str) -> str {
+    atom param = fusion_nav_param(e)
+    shadow i = 0
+    while i < param.len() {
+        shadow j = i
+        while j < param.len() {
+            if cast(param.byte_at(j), int) == 61 { break }
+            if cast(param.byte_at(j), int) == 38 { break }
+            j += 1
+        }
+        if j < param.len() {
+            if cast(param.byte_at(j), int) == 61 {
+                shadow name = ""
+                shadow k = i
+                while k < j {
+                    name += fusion_byte_str(cast(param.byte_at(k), int))
+                    k += 1
+                }
+                if name == key {
+                    shadow value = ""
+                    shadow v = j + 1
+                    while v < param.len() {
+                        if cast(param.byte_at(v), int) == 38 { break }
+                        value += fusion_byte_str(cast(param.byte_at(v), int))
+                        v += 1
+                    }
+                    return value
+                }
+            }
+        }
+        while i < param.len() {
+            if cast(param.byte_at(i), int) == 38 { i += 1
+                break }
+            i += 1
+        }
+    }
+    return ""
+}
+
+// Deep link: "app://profile?id=42" or "/profile?id=42" pushes
+// root with route "profile" and param "id=42". Returns the route
+// that was pushed ("" when the link has no route segment).
+pulse fusion_nav_deep_link(e: mut_ref Fusion, root: int, url: str) -> str {
+    shadow start = 0
+    shadow i = 0
+    while i + 2 < url.len() {
+        if cast(url.byte_at(i), int) == 58 {
+            if cast(url.byte_at(i + 1), int) == 47 {
+                if cast(url.byte_at(i + 2), int) == 47 {
+                    start = i + 3
+                }
+            }
+        }
+        i += 1
+    }
+    while start < url.len() {
+        if cast(url.byte_at(start), int) != 47 { break }
+        start += 1
+    }
+    shadow route = ""
+    shadow param = ""
+    shadow seen_q = 0
+    shadow k = start
+    while k < url.len() {
+        atom c = cast(url.byte_at(k), int)
+        if c == 63 { seen_q = 1 }
+        elif seen_q == 1 { param += fusion_byte_str(c) }
+        elif c != 47 { route += fusion_byte_str(c) }
+        k += 1
+    }
+    if route.len() == 0 { return "" }
+    fusion_nav_push(e, root, route, param)
+    return route
+}
+
+// ============================================================ overlays
+// Dialog / bottom sheet / menu / toast stack. The top overlay
+// traps pointer + Tab focus (input.xp); Escape and Android back
+// dismiss it before navigation pops.
+
+pulse fusion_overlay_depth(e: ref Fusion) -> int {
+    shadow n = 0
+    while n < e.overlay_stack.len() { n = n + 1 }
+    return n
+}
+
+pulse fusion_overlay_top(e: ref Fusion) -> int {
+    if fusion_overlay_depth(e) == 0 { return -1 }
+    return e.overlay_stack[fusion_overlay_depth(e) - 1]
+}
+
+pulse fusion_overlay_show(e: mut_ref Fusion, id: int) -> int {
+    e.overlay_stack.push(id)
+    e.focus = -1
+    e.focus_visible = 0
+    return fusion_overlay_depth(e)
+}
+
+// Dismiss the top overlay; returns its id, or -1 when none.
+pulse fusion_overlay_dismiss(e: mut_ref Fusion) -> int {
+    if fusion_overlay_depth(e) == 0 { return -1 }
+    atom top = fusion_overlay_top(e)
+    shadow rest: Vec<int> = spawn Vec<int> { }
+    shadow i = 0
+    while i < fusion_overlay_depth(e) - 1 {
+        rest.push(e.overlay_stack[i])
+        i += 1
+    }
+    e.overlay_stack = rest
+    e.focus = -1
+    e.pressed = -1
+    return top
+}
+
+// Back key / gesture, in platform order: dismiss the top
+// overlay first, else pop navigation, else 0 (shell exits).
+pulse fusion_back(e: mut_ref Fusion) -> int {
+    if fusion_overlay_depth(e) > 0 {
+        fusion_overlay_dismiss(e)
+        return 1
+    }
+    return fusion_nav_pop(e)
+}
+
+// Effective fractional font size (per-mille of the 16px cell):
+// weave_font_size sets font_milli directly; legacy weave_font_
+// scale nodes (milli untouched at 1000) scale by font_scale.
+pulse fusion_effective_font_milli(e: ref Fusion, id: int) -> int {
+    if e.font_milli[id] != 1000 { return e.font_milli[id] }
+    return 1000 * fusion_max(e.font_scale[id], 1)
+}
+
+// ============================================================ shell state
+// Lifecycle, safe area, RTL, breakpoints, platform hooks and
+// state save/restore: the engine side of the platform shell
+// contract. The shell feeds events/insets and drains hooks;
+// everything here is headless-testable.
+
+pulse fusion_set_rtl(e: mut_ref Fusion, rtl: int) {
+    e.rtl = 0
+    if rtl != 0 { e.rtl = 1 }
+}
+
+pulse fusion_set_safe_area(e: mut_ref Fusion, top: int, bottom: int, left: int, right: int) {
+    e.safe_top = fusion_max(top, 0)
+    e.safe_bottom = fusion_max(bottom, 0)
+    e.safe_left = fusion_max(left, 0)
+    e.safe_right = fusion_max(right, 0)
+}
+
+// Responsive breakpoint: 0 compact (<600), 1 medium (<1024),
+// 2 expanded. Apps branch layout on this (phone/tablet/desktop).
+pulse fusion_breakpoint(e: ref Fusion) -> int {
+    if e.fb_w < 600 { return 0 }
+    if e.fb_w < 1024 { return 1 }
+    return 2
+}
+
+// Resize / rotation: new framebuffer, layout reflows next frame.
+pulse fusion_resize(e: mut_ref Fusion, fb_w: int, fb_h: int) {
+    e.fb_w = fusion_max(fb_w, 1)
+    e.fb_h = fusion_max(fb_h, 1)
+    e.fb = spawn Vec<int> { }
+    shadow i = 0
+    while i < e.fb_w * e.fb_h {
+        e.fb.push(0)
+        i += 1
+    }
+    e.clip_w = e.fb_w
+    e.clip_h = e.fb_h
+}
+
+pulse fusion_lifecycle(e: mut_ref Fusion, event: int) -> int {
+    if event == FUSION_LIFE_PAUSE { e.paused = 1 }
+    if event == FUSION_LIFE_RESUME { e.paused = 0 }
+    if event == FUSION_LIFE_LOW_MEMORY {
+        // Drop decoded asset pixels; nodes repaint procedural
+        // until the app re-decodes (cache eviction contract).
+        e.asset_pixels = spawn Vec<int> { }
+        e.asset_w = spawn Vec<int> { }
+        e.asset_h = spawn Vec<int> { }
+        e.asset_off = spawn Vec<int> { }
+        e.img_w = 0
+        e.img_h = 0
+        e.img_pixels = spawn Vec<int> { }
+    }
+    return e.paused
+}
+
+// Platform hooks: the shell drains these and performs them
+// (haptics, share sheet, notification, clipboard sync).
+pulse fusion_haptic(e: mut_ref Fusion, kind: str) {
+    e.hooks.push("haptic:" + kind)
+}
+
+pulse fusion_share(e: mut_ref Fusion, text: str) {
+    e.hooks.push("share:" + text)
+}
+
+pulse fusion_notify(e: mut_ref Fusion, title: str, body: str) {
+    e.hooks.push("notify:" + title + "|" + body)
+}
+
+pulse fusion_poll_hook(e: mut_ref Fusion) -> str {
+    if e.hooks.len() == 0 { return "" }
+    atom first = e.hooks[0]
+    shadow rest: Vec<str> = spawn Vec<str> { }
+    shadow i = 1
+    while i < e.hooks.len() {
+        rest.push(e.hooks[i])
+        i += 1
+    }
+    e.hooks = rest
+    return first
+}
+
+pulse fusion_clipboard_set(e: mut_ref Fusion, text: str) {
+    e.clipboard = text
+    e.hooks.push("clipboard:" + text)
+}
+
+pulse fusion_clipboard_get(e: ref Fusion) -> str { return e.clipboard }
+
+// Typed event payload: the value of the widget that produced
+// the last polled event (slider value, toggle/checkbox state,
+// lazy row, text length). fusion_poll_event sets it.
+pulse fusion_last_event_value(e: ref Fusion) -> int { return e.event_value }
+
+// State save/restore for process death / rotation: theme,
+// navigation route+param, scroll offsets and text-field values
+// by node id, one key=value per line. The shell persists the
+// string; restore applies what still matches the rebuilt tree.
+pulse fusion_state_save(e: ref Fusion) -> str {
+    shadow out = f"theme={e.theme_mode}\n"
+    out += "route=" + fusion_nav_route(e) + "\n"
+    out += "param=" + fusion_nav_param(e) + "\n"
+    shadow i = 0
+    while i < e.kind.len() {
+        if e.kind[i] == FUSION_SCROLL {
+            out += f"scroll.{i}={e.scroll_y[i]}\n"
+        }
+        if e.kind[i] == FUSION_LAZY_LIST {
+            out += f"scroll.{i}={e.scroll_y[i]}\n"
+            out += f"selected.{i}={e.value_i[i]}\n"
+        }
+        if e.kind[i] == FUSION_TEXT_FIELD {
+            out += f"text.{i}=" + e.text[i] + "\n"
+        }
+        i += 1
+    }
+    return out
+}
+
+pulse fusion_state_restore(e: mut_ref Fusion, state: str) -> int {
+    shadow applied = 0
+    shadow i = 0
+    while i < state.len() {
+        shadow line = ""
+        while i < state.len() {
+            atom c = cast(state.byte_at(i), int)
+            i += 1
+            if c == 10 { break }
+            line += fusion_byte_str(c)
+        }
+        shadow eq = -1
+        shadow j = 0
+        while j < line.len() {
+            if cast(line.byte_at(j), int) == 61 { eq = j
+                break }
+            j += 1
+        }
+        if eq > 0 {
+            shadow key = ""
+            shadow k = 0
+            while k < eq {
+                key += fusion_byte_str(cast(line.byte_at(k), int))
+                k += 1
+            }
+            shadow value = ""
+            shadow v = eq + 1
+            while v < line.len() {
+                value += fusion_byte_str(cast(line.byte_at(v), int))
+                v += 1
+            }
+            if key == "theme" {
+                if value == "1" { fusion_theme_light(e) }
+                if value == "0" { fusion_theme_dark(e) }
+                applied += 1
+            }
+            // scroll.<id> / selected.<id> / text.<id>
+            shadow dot = -1
+            shadow d = 0
+            while d < key.len() {
+                if cast(key.byte_at(d), int) == 46 { dot = d
+                    break }
+                d += 1
+            }
+            if dot > 0 {
+                shadow id = 0
+                shadow m = dot + 1
+                while m < key.len() {
+                    id = id * 10 + cast(key.byte_at(m), int) - 48
+                    m += 1
+                }
+                if id >= 0 {
+                    if id < e.kind.len() {
+                        shadow prefix = ""
+                        shadow q = 0
+                        while q < dot {
+                            prefix += fusion_byte_str(cast(key.byte_at(q), int))
+                            q += 1
+                        }
+                        if prefix == "text" {
+                            if e.kind[id] == FUSION_TEXT_FIELD {
+                                e.text[id] = value
+                                e.caret[id] = value.len()
+                                applied += 1
+                            }
+                        } else {
+                            shadow num = 0
+                            shadow sign = 1
+                            shadow n = 0
+                            if value.len() > 0 {
+                                if cast(value.byte_at(0), int) == 45 {
+                                    sign = -1
+                                    n = 1
+                                }
+                            }
+                            while n < value.len() {
+                                num = num * 10 + cast(value.byte_at(n), int) - 48
+                                n += 1
+                            }
+                            if prefix == "scroll" {
+                                e.scroll_y[id] = num * sign
+                                applied += 1
+                            }
+                            if prefix == "selected" {
+                                e.value_i[id] = num * sign
+                                applied += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return applied
 }
