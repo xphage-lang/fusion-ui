@@ -1,0 +1,443 @@
+// input.xp -- Fusion UI pointer and keyboard-focus input.
+//
+// Responsibility: hit-testing (deepest focusable widget, later
+// siblings on top), hover/pressed/focus state, click/drag semantics
+// for Trigger/toggle/slider/text field, Tab/Shift-Tab focus order,
+// per-widget keyboard handling (text editing at the caret, slider
+// stepping, toggle/Trigger activation), and the action-id event
+// queue the app drains with fusion_poll_event (emit/absorb).
+// Depends on: src/core.xp (state, constants, fusion_byte_str),
+// src/font.xp (FUSION_FONT_W for caret geometry). Slider track/thumb
+// geometry here is shared with src/render.xp paint.
+// Public API: fusion_pointer_move, fusion_pointer_down,
+// fusion_pointer_up, fusion_key, fusion_poll_event, fusion_hit_root.
+// Shared-internal: fusion_is_focusable, fusion_abs_x/y,
+// fusion_slider_track_x0/x1, fusion_slider_thumb_x,
+// fusion_text_field_ensure_caret. Internal: the rest.
+// Module map + canonical build list: src/MODULES.md.
+
+// ============================================================ input
+// Pointer (touch/mouse unified) + keyboard focus. Clicking a Trigger
+// queues its action id; the app drains with fusion_poll_event and
+// absorbs it -- the Stage 1 spelling of emit/absorb.
+
+pulse fusion_contains(e: ref Fusion, id: int, px: int, py: int, dx: int, dy: int) -> int {
+    atom nx = e.x[id] + dx + e.offset_x[id]
+    atom ny = e.y[id] + dy + e.offset_y[id]
+    if px < nx { return 0 }
+    if py < ny { return 0 }
+    if px >= nx + e.w[id] { return 0 }
+    if py >= ny + e.h[id] { return 0 }
+    return 1
+}
+
+// Focusable = interactive: Trigger, text field, toggle, slider.
+// Vision/image/spacer/containers never take focus or hits.
+pulse fusion_is_focusable(e: ref Fusion, id: int) -> int {
+    if e.kind[id] == FUSION_TRIGGER { return 1 }
+    if e.kind[id] == FUSION_TEXT_FIELD { return 1 }
+    if e.kind[id] == FUSION_TOGGLE { return 1 }
+    if e.kind[id] == FUSION_SLIDER { return 1 }
+    return 0
+}
+
+// Absolute painted position: layout x/y plus own and ancestor
+// animation offsets (scroll is already folded into layout y).
+pulse fusion_abs_x(e: ref Fusion, id: int) -> int {
+    shadow total = e.x[id]
+    shadow cur = id
+    while cur != -1 {
+        total = total + e.offset_x[cur]
+        cur = e.parent[cur]
+    }
+    return total
+}
+
+pulse fusion_abs_y(e: ref Fusion, id: int) -> int {
+    shadow total = e.y[id]
+    shadow cur = id
+    while cur != -1 {
+        total = total + e.offset_y[cur]
+        cur = e.parent[cur]
+    }
+    return total
+}
+
+// Deepest focusable widget under the point, later siblings on top.
+pulse fusion_hit(e: ref Fusion, id: int, px: int, py: int, dx: int, dy: int) -> int {
+    if fusion_contains(e, id, px, py, dx, dy) == 0 { return -1 }
+    shadow kids: Vec<int> = spawn Vec<int> { }
+    shadow child = e.first_child[id]
+    while child != -1 {
+        kids.push(child)
+        child = e.next_sibling[child]
+    }
+    // Note: Vec.len() is unsigned in XPhage -- len() - 1 underflows
+    // on an empty vec, so count down from len() instead.
+    shadow i = kids.len()
+    while i > 0 {
+        i = i - 1
+        atom hit = fusion_hit(e, kids[i], px, py, dx + e.offset_x[id], dy + e.offset_y[id])
+        if hit != -1 { return hit }
+    }
+    if fusion_is_focusable(e, id) == 1 { return id }
+    return -1
+}
+
+pulse fusion_hit_root(e: ref Fusion, px: int, py: int) -> int {
+    if e.root < 0 { return -1 }
+    return fusion_hit(e, e.root, px, py, 0, 0)
+}
+
+// Queue a widget's action id (the emit the app absorbs).
+pulse fusion_emit(e: mut_ref Fusion, id: int) {
+    if e.action[id] >= 0 { e.events.push(e.action[id]) }
+}
+
+// Flip a toggle and queue its event. Returns the new value.
+pulse fusion_toggle_flip(e: mut_ref Fusion, id: int) -> int {
+    if e.value_i[id] == 0 {
+        e.value_i[id] = 1
+    } else {
+        e.value_i[id] = 0
+    }
+    fusion_emit(e, id)
+    return e.value_i[id]
+}
+
+// Set a slider from user input: clamp, queue the event only when
+// the value actually changed (a drag emits once per step crossed).
+pulse fusion_slider_user_set(e: mut_ref Fusion, id: int, value: int) -> int {
+    atom clamped = fusion_clamp(value, e.min_i[id], e.max_i[id])
+    if clamped != e.value_i[id] {
+        e.value_i[id] = clamped
+        fusion_emit(e, id)
+    }
+    return e.value_i[id]
+}
+
+// Thumb-centre travel range in absolute pixels: pad_x inset at both
+// ends so the thumb never leaves the widget box.
+pulse fusion_slider_track_x0(e: ref Fusion, id: int) -> int {
+    return fusion_abs_x(e, id) + e.pad_x[id]
+}
+
+pulse fusion_slider_track_x1(e: ref Fusion, id: int) -> int {
+    shadow x1 = fusion_abs_x(e, id) + e.w[id] - e.pad_x[id] - 1
+    if x1 < fusion_slider_track_x0(e, id) { x1 = fusion_slider_track_x0(e, id) }
+    return x1
+}
+
+pulse fusion_slider_thumb_x(e: ref Fusion, id: int) -> int {
+    atom x0 = fusion_slider_track_x0(e, id)
+    atom x1 = fusion_slider_track_x1(e, id)
+    atom range = e.max_i[id] - e.min_i[id]
+    if range <= 0 { return x0 }
+    return x0 + (e.value_i[id] - e.min_i[id]) * (x1 - x0) / range
+}
+
+// Map a pointer x onto the slider value (clamped at both ends, so
+// dragging past the track pins to min/max instead of losing it).
+pulse fusion_slider_pointer(e: mut_ref Fusion, id: int, px: int) {
+    atom x0 = fusion_slider_track_x0(e, id)
+    atom x1 = fusion_slider_track_x1(e, id)
+    atom range = e.max_i[id] - e.min_i[id]
+    if range <= 0 { return }
+    if x1 <= x0 { return }
+    atom clamped_px = fusion_clamp(px, x0, x1)
+    atom value = e.min_i[id] + ((clamped_px - x0) * range + (x1 - x0) / 2) / (x1 - x0)
+    fusion_slider_user_set(e, id, value)
+}
+
+// Keep the caret inside the visible inner width by adjusting the
+// horizontal scroll (pixels). No-op before first layout (w == 0).
+pulse fusion_text_field_ensure_caret(e: mut_ref Fusion, id: int) {
+    if e.kind[id] != FUSION_TEXT_FIELD { return }
+    e.caret[id] = fusion_clamp(e.caret[id], 0, e.text[id].len())
+    if e.w[id] <= 0 { return }
+    atom cw = FUSION_FONT_W * e.font_scale[id]
+    shadow inner = e.w[id] - e.pad_x[id] * 2
+    if inner < cw { inner = cw }
+    atom caret_px = e.caret[id] * cw
+    if caret_px - e.text_scroll[id] > inner - 2 {
+        e.text_scroll[id] = caret_px - inner + 2
+    }
+    if caret_px < e.text_scroll[id] {
+        e.text_scroll[id] = caret_px
+    }
+    shadow max_scroll = e.text[id].len() * cw - inner + 2
+    if max_scroll < 0 { max_scroll = 0 }
+    if e.text_scroll[id] > max_scroll { e.text_scroll[id] = max_scroll }
+    if e.text_scroll[id] < 0 { e.text_scroll[id] = 0 }
+}
+
+// Insert one printable ASCII byte at the caret.
+pulse fusion_text_field_insert(e: mut_ref Fusion, id: int, code: int) {
+    shadow out = ""
+    shadow i = 0
+    while i < e.caret[id] {
+        out += fusion_byte_str(cast(e.text[id].byte_at(i), int))
+        i += 1
+    }
+    out += fusion_byte_str(code)
+    while i < e.text[id].len() {
+        out += fusion_byte_str(cast(e.text[id].byte_at(i), int))
+        i += 1
+    }
+    e.text[id] = out
+    e.caret[id] = e.caret[id] + 1
+    fusion_text_field_ensure_caret(e, id)
+}
+
+// Delete the byte at index (caller guarantees it exists).
+pulse fusion_text_field_delete(e: mut_ref Fusion, id: int, index: int) {
+    shadow out = ""
+    shadow i = 0
+    while i < e.text[id].len() {
+        if i != index {
+            out += fusion_byte_str(cast(e.text[id].byte_at(i), int))
+        }
+        i += 1
+    }
+    e.text[id] = out
+    fusion_text_field_ensure_caret(e, id)
+}
+
+// Click in a field places the caret at the nearest character edge.
+pulse fusion_text_field_pointer(e: mut_ref Fusion, id: int, px: int) {
+    atom cw = FUSION_FONT_W * e.font_scale[id]
+    atom rel = px - (fusion_abs_x(e, id) + e.pad_x[id]) + e.text_scroll[id]
+    shadow col = 0
+    if rel > 0 { col = (rel + cw / 2) / cw }
+    e.caret[id] = fusion_clamp(col, 0, e.text[id].len())
+    fusion_text_field_ensure_caret(e, id)
+}
+
+pulse fusion_pointer_move(e: mut_ref Fusion, px: int, py: int) {
+    e.hover = fusion_hit_root(e, px, py)
+    // Dragging a pressed slider follows the pointer even outside
+    // the track (value clamps), like a real thumb drag.
+    if e.pressed >= 0 {
+        if e.kind[e.pressed] == FUSION_SLIDER {
+            fusion_slider_pointer(e, e.pressed, px)
+        }
+    }
+}
+
+pulse fusion_pointer_down(e: mut_ref Fusion, px: int, py: int) {
+    e.pressed = fusion_hit_root(e, px, py)
+    e.focus_visible = 0
+    if e.pressed >= 0 {
+        e.focus = e.pressed
+        if e.kind[e.pressed] == FUSION_SLIDER {
+            fusion_slider_pointer(e, e.pressed, px)
+        }
+        if e.kind[e.pressed] == FUSION_TEXT_FIELD {
+            fusion_text_field_pointer(e, e.pressed, px)
+        }
+    } else {
+        // Clicking empty space drops keyboard focus.
+        e.focus = -1
+    }
+}
+
+pulse fusion_pointer_up(e: mut_ref Fusion, px: int, py: int) {
+    if e.pressed >= 0 {
+        if e.kind[e.pressed] == FUSION_SLIDER {
+            // Release ends the drag at the release position.
+            fusion_slider_pointer(e, e.pressed, px)
+        } else {
+            atom hit = fusion_hit_root(e, px, py)
+            if hit == e.pressed {
+                if e.kind[hit] == FUSION_TOGGLE {
+                    fusion_toggle_flip(e, hit)
+                }
+                if e.kind[hit] == FUSION_TRIGGER {
+                    fusion_emit(e, hit)
+                }
+            }
+        }
+    }
+    e.pressed = -1
+}
+
+// Focusable widgets in tree (document) order -- the Tab order.
+pulse fusion_collect_focusable(e: ref Fusion, id: int, out: mut_ref Vec<int>) {
+    if fusion_is_focusable(e, id) == 1 { out.push(id) }
+    shadow child = e.first_child[id]
+    while child != -1 {
+        fusion_collect_focusable(e, child, out)
+        child = e.next_sibling[child]
+    }
+}
+
+// Keyboard dispatch. Tab/Shift-Tab cycle focus over every focusable
+// widget; the focused widget then owns the key: a text field edits
+// (printable ASCII inserts, Space included), a toggle flips on
+// Space/Enter, a slider steps on arrows and jumps on Home/End, a
+// Trigger activates on Space/Enter. Text-field Enter submits
+// (queues its action). Returns 1 when the key was handled.
+pulse fusion_key(e: mut_ref Fusion, code: int) -> int {
+    if code == FUSION_KEY_TAB {
+        return fusion_focus_step(e, 1)
+    }
+    if code == FUSION_KEY_SHIFT_TAB {
+        return fusion_focus_step(e, -1)
+    }
+    if e.focus < 0 { return 0 }
+    atom kind = e.kind[e.focus]
+    if kind == FUSION_TEXT_FIELD {
+        return fusion_text_field_key(e, e.focus, code)
+    }
+    if kind == FUSION_TOGGLE {
+        if code == FUSION_KEY_SPACE {
+            fusion_toggle_flip(e, e.focus)
+            return 1
+        }
+        if code == FUSION_KEY_ENTER {
+            fusion_toggle_flip(e, e.focus)
+            return 1
+        }
+        if code == 10 {
+            fusion_toggle_flip(e, e.focus)
+            return 1
+        }
+        return 0
+    }
+    if kind == FUSION_SLIDER {
+        if code == FUSION_KEY_LEFT {
+            fusion_slider_user_set(e, e.focus, e.value_i[e.focus] - e.step_i[e.focus])
+            return 1
+        }
+        if code == FUSION_KEY_DOWN {
+            fusion_slider_user_set(e, e.focus, e.value_i[e.focus] - e.step_i[e.focus])
+            return 1
+        }
+        if code == FUSION_KEY_RIGHT {
+            fusion_slider_user_set(e, e.focus, e.value_i[e.focus] + e.step_i[e.focus])
+            return 1
+        }
+        if code == FUSION_KEY_UP {
+            fusion_slider_user_set(e, e.focus, e.value_i[e.focus] + e.step_i[e.focus])
+            return 1
+        }
+        if code == FUSION_KEY_HOME {
+            fusion_slider_user_set(e, e.focus, e.min_i[e.focus])
+            return 1
+        }
+        if code == FUSION_KEY_END {
+            fusion_slider_user_set(e, e.focus, e.max_i[e.focus])
+            return 1
+        }
+        return 0
+    }
+    if kind == FUSION_TRIGGER {
+        if code == FUSION_KEY_SPACE { return fusion_activate_focus(e) }
+        if code == FUSION_KEY_ENTER { return fusion_activate_focus(e) }
+        if code == 10 { return fusion_activate_focus(e) }
+        return 0
+    }
+    return 0
+}
+
+pulse fusion_focus_step(e: mut_ref Fusion, dir: int) -> int {
+    shadow items: Vec<int> = spawn Vec<int> { }
+    if e.root >= 0 { fusion_collect_focusable(e, e.root, items) }
+    if items.len() == 0 { return 0 }
+    // Signed count: Vec.len() is unsigned, len() - 1 underflows.
+    shadow count = 0
+    while count < items.len() { count = count + 1 }
+    shadow idx = -1
+    shadow i = 0
+    while i < count {
+        if items[i] == e.focus { idx = i }
+        i += 1
+    }
+    shadow next = idx + dir
+    if next >= count { next = 0 }
+    if next < 0 { next = count - 1 }
+    e.focus = items[next]
+    e.focus_visible = 1
+    return 1
+}
+
+pulse fusion_text_field_key(e: mut_ref Fusion, id: int, code: int) -> int {
+    if code == FUSION_KEY_BACKSPACE {
+        if e.caret[id] > 0 {
+            e.caret[id] = e.caret[id] - 1
+            fusion_text_field_delete(e, id, e.caret[id])
+        }
+        return 1
+    }
+    if code == 127 {
+        if e.caret[id] > 0 {
+            e.caret[id] = e.caret[id] - 1
+            fusion_text_field_delete(e, id, e.caret[id])
+        }
+        return 1
+    }
+    if code == FUSION_KEY_DELETE {
+        if e.caret[id] < e.text[id].len() {
+            fusion_text_field_delete(e, id, e.caret[id])
+        }
+        return 1
+    }
+    if code == FUSION_KEY_LEFT {
+        if e.caret[id] > 0 { e.caret[id] = e.caret[id] - 1 }
+        fusion_text_field_ensure_caret(e, id)
+        return 1
+    }
+    if code == FUSION_KEY_RIGHT {
+        if e.caret[id] < e.text[id].len() { e.caret[id] = e.caret[id] + 1 }
+        fusion_text_field_ensure_caret(e, id)
+        return 1
+    }
+    if code == FUSION_KEY_HOME {
+        e.caret[id] = 0
+        fusion_text_field_ensure_caret(e, id)
+        return 1
+    }
+    if code == FUSION_KEY_END {
+        e.caret[id] = e.text[id].len()
+        fusion_text_field_ensure_caret(e, id)
+        return 1
+    }
+    if code == FUSION_KEY_ENTER {
+        fusion_emit(e, id)
+        return 1
+    }
+    if code == 10 {
+        fusion_emit(e, id)
+        return 1
+    }
+    if code >= 32 {
+        if code <= 126 {
+            fusion_text_field_insert(e, id, code)
+            return 1
+        }
+    }
+    return 0
+}
+
+pulse fusion_activate_focus(e: mut_ref Fusion) -> int {
+    if e.focus < 0 { return 0 }
+    if e.action[e.focus] >= 0 {
+        e.events.push(e.action[e.focus])
+        return 1
+    }
+    return 0
+}
+
+// Next queued action id, or -1 when empty.
+pulse fusion_poll_event(e: mut_ref Fusion) -> int {
+    if e.events.len() == 0 { return -1 }
+    atom first = e.events[0]
+    shadow rest: Vec<int> = spawn Vec<int> { }
+    shadow i = 1
+    while i < e.events.len() {
+        rest.push(e.events[i])
+        i += 1
+    }
+    e.events = rest
+    return first
+}
