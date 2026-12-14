@@ -106,8 +106,26 @@ headless and deterministic:
   screenshot in `tests/golden/`.
 - Widget set: `Input` text field (focus/placeholder/typing/caret/
   horizontal scroll), `Toggle`, `Slider` (click/drag/arrows), and
-  `Image` (procedural seeded gradient; no asset decoding yet), all
-  focusable/hit-tested flex leaves.
+  `Image` (procedural seeded gradient, or a decoded PNG/JPEG/BMP
+  asset), all focusable/hit-tested flex leaves.
+- SDF drop shadows (`weave_shadow`: one display-list command, the
+  software oracle and GLES shader share the smoothstep falloff on
+  the rounded-rect signed distance) and a full transform stack
+  (`weave_scale`/`weave_scale_xy`/`weave_rotate`/`weave_translate`
+  about the node centre, whole-subtree paint, inverse-mapped
+  hit-testing, strand/spring-animatable scale+rotate props).
+- Pure-XPhage image decoding: PNG (inflate + all filters), baseline
+  JPEG (Huffman, restart markers, chroma subsampling, float IDCT;
+  progressive/arithmetic/12-bit/CMYK rejected loudly) and
+  uncompressed BMP, sniffed by `fusion_image_decode`; decoded
+  assets paint as a GPU texture quad (`FUSION_DL_IMAGE`).
+- System IME + accessibility on Android: the one Java file
+  (`FusionActivity`) bridges a real system-keyboard editor
+  (composing preedit + whole-text sync into the engine field) and
+  an `AccessibilityNodeProvider` over the engine semantic tree
+  (roles/labels/bounds/checked/range + click/focus/increment/
+  scroll actions into `fusion_a11y_action`). The engine-scene
+  keyboard stays as fallback if the bridge is unavailable.
 - `flux` reactive state: bound `Vision(f"Count: {count}")` re-renders
   automatically on flux change through the generated update pulse
   (`examples/flux_counter.xp`, `examples/widgets.xui`); no
@@ -118,11 +136,12 @@ headless and deterministic:
   emit/absorb) compiles via `tools/xui_compile.py`, builds with the
   XPhage v0.2.0 compiler, and renders a verified screenshot.
 - Android engine-on-GPU APK (`android/`, debug-signed): the
-  XPhage app scene (counter, text field with engine-scene
-  on-screen keyboard, toggle, slider, procedural image, scroll
-  list, live FPS + DL command count) rendered through the
-  display-list GLES3 backend — for real-phone testing.
-- 158/158 unit + 57/57 flux assertions, `.xui` compile+run, and
+  XPhage app scene (counter card with SDF shadow, rotated SDF
+  chip, text field on the system IME, toggle, slider, procedural
+  + decoded-JPEG images, scroll list, live FPS + DL command
+  count) rendered through the display-list GLES3 backend — for
+  real-phone testing.
+- 236/236 unit + 57/57 flux assertions, `.xui` compile+run, and
   byte-exact golden PPM/PNG comparison (`tests/run_tests.sh`).
 
 ## Run it
@@ -152,15 +171,21 @@ Text: ASCII bitmap glyphs with wrap/ellipsis/clip, plus
 cluster-correct segmentation (Bangla conjuncts/vowel signs count
 as one cell) and bidi-lite visual order — non-ASCII clusters
 paint as tofu boxes until the shaped SDF/MSDF atlas lands, so
-correct Bangla glyphs are not claimed yet. PNG decoding is
-pure XPhage (inflate + all filters, colour types 0/2/3/4/6,
-8/16-bit; interlaced rejected loudly); JPEG not yet. Shadow
-(layered-blur), scale transform (background rect; layout/text
-unscaled) and spring animation are in. IME composition state
-(begin/update/commit/cancel + preedit paint) and the
-accessibility semantic tree (`fusion_a11y_tree`) are engine-side;
-the platform bridges (Android InputConnection /
-AccessibilityNodeInfo) are not wired yet. `.xui` + `flux` lower
+correct Bangla glyphs are not claimed yet. Image decoding is
+pure XPhage: PNG (inflate + all filters, colour types 0/2/3/4/6,
+8/16-bit; interlaced rejected loudly), baseline JPEG (Huffman,
+restart markers, subsampling to 4x, nearest upsampling;
+progressive/arithmetic/12-bit/4-component rejected loudly) and
+uncompressed BMP (24/32-bit + 8-bit palette). One decoded asset
+per engine for now. SDF shadows, the full transform stack
+(rotate/scale/translate, subtree paint + hit-testing; layout
+untransformed, rotated clip is the screen AABB) and spring
+animation are in. IME composition (begin/update/commit/cancel +
+preedit paint + whole-text sync) and the accessibility semantic
+tree + actions are engine-side, and the Android bridges are
+wired: system IME via a transparent editor view, TalkBack via
+an AccessibilityNodeProvider over the tree snapshot — both
+awaiting real-phone verification. `.xui` + `flux` lower
 natively in the compiler; the Python prototype is a test oracle.
 
 ## Layout of this repo
