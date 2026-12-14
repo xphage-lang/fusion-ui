@@ -1,0 +1,341 @@
+// core.xp -- Fusion UI engine core: state, constants, colours, arena.
+//
+// Responsibility: the Fusion forge (the whole engine state: flat
+// scene-graph arena of parallel arrays, framebuffer, input and
+// animation state), every FUSION_* constant, packed-colour helpers,
+// node-arena primitives (append / attach / set root), and the two
+// extern "C" xprt primitives the engine is allowed to touch.
+// Depends on: src/font.xp only (fusion_new builds the glyph table
+// via fusion_font_build). Every other module depends on this one.
+// Public API: Fusion, FUSION_* constants, fusion_new, fusion_rgb,
+// fusion_color, fusion_add, fusion_set_root. Shared-internal (used
+// across modules, not app-facing): fusion_node, fusion_clamp,
+// fusion_max, fusion_hex_digit, fusion_byte_str.
+// Module map + canonical build list: src/MODULES.md.
+
+// Native primitives only, no stdlib ~link: the compiler currently
+// resolves ~link per entry file, so a multi-file library cannot rely
+// on it (verified against v0.2.0; see README honest limits). These
+// are the same xprt primitives io.xh itself is built on.
+extern "C" {
+    // One raw byte as a 1-char str (0 gives ""); fusion_byte_str
+    // wraps the NUL case.
+    pulse xprt_byte_str(v: int) -> str
+    // Write exactly len bytes; returns bytes written or negative errno kind.
+    pulse xprt_fs_write_len(path: str, content: str, len: int) -> int
+}
+
+// Node kinds.
+atom FUSION_ORBIT: int = 0
+atom FUSION_ORBIT_H: int = 1
+atom FUSION_VISION: int = 2
+atom FUSION_TRIGGER: int = 3
+atom FUSION_SPACER: int = 4
+atom FUSION_SIGNAL: int = 5
+atom FUSION_SCROLL: int = 6
+atom FUSION_TEXT_FIELD: int = 7
+atom FUSION_TOGGLE: int = 8
+atom FUSION_SLIDER: int = 9
+atom FUSION_IMAGE: int = 10
+
+// Key codes for fusion_key. Printable ASCII (32..126) is the code
+// itself; Tab/Enter/Space/Backspace keep their ASCII values. Keys
+// with no ASCII code get values above 1000 so platform shells have
+// one stable mapping to translate into.
+atom FUSION_KEY_TAB: int = 9
+atom FUSION_KEY_ENTER: int = 13
+atom FUSION_KEY_SPACE: int = 32
+atom FUSION_KEY_BACKSPACE: int = 8
+atom FUSION_KEY_LEFT: int = 1001
+atom FUSION_KEY_RIGHT: int = 1002
+atom FUSION_KEY_UP: int = 1003
+atom FUSION_KEY_DOWN: int = 1004
+atom FUSION_KEY_HOME: int = 1005
+atom FUSION_KEY_END: int = 1006
+atom FUSION_KEY_DELETE: int = 1007
+atom FUSION_KEY_SHIFT_TAB: int = 1008
+
+// Text overflow modes (weave_text_overflow).
+atom FUSION_TEXT_WRAP: int = 0
+atom FUSION_TEXT_ELLIPSIS: int = 1
+atom FUSION_TEXT_CLIP: int = 2
+
+// Align / justify values.
+atom FUSION_START: int = 0
+atom FUSION_CENTER: int = 1
+atom FUSION_END: int = 2
+atom FUSION_STRETCH: int = 3
+
+// Display-list command kinds (GPU backend, src/render.xp).
+atom FUSION_DL_RECT: int = 0
+atom FUSION_DL_GRADIENT: int = 1
+// One glyph cell quad; dl_seed carries the character code and the
+// shell samples the anti-aliased atlas texture (src/font.xp).
+atom FUSION_DL_GLYPH: int = 2
+// Vertical edge fade (scroll top/bottom): dl_seed 0 fades out
+// downward, 1 fades out upward. Masks partial rows at the clip
+// edge instead of leaving ghost half-rows.
+atom FUSION_DL_FADE: int = 3
+
+// Strand properties and easings.
+atom FUSION_PROP_ALPHA: int = 0
+atom FUSION_PROP_OFFSET_X: int = 1
+atom FUSION_PROP_OFFSET_Y: int = 2
+atom FUSION_EASE_LINEAR: int = 0
+atom FUSION_EASE_OUT: int = 1
+atom FUSION_EASE_IN_OUT: int = 2
+
+// The whole engine state. One forge, passed by mut_ref everywhere:
+// no globals, so tests can run several scenes side by side and the
+// future platform shells own exactly one of these.
+forge Fusion {
+    // Scene graph arena (parallel arrays, index = node id).
+    kind: Vec<int>
+    parent: Vec<int>
+    first_child: Vec<int>
+    last_child: Vec<int>
+    next_sibling: Vec<int>
+    text: Vec<str>
+    action: Vec<int>
+    // weave() modifiers.
+    pad_x: Vec<int>
+    pad_y: Vec<int>
+    gap: Vec<int>
+    bg: Vec<int>
+    fg: Vec<int>
+    radius: Vec<int>
+    fixed_w: Vec<int>
+    fixed_h: Vec<int>
+    weight: Vec<int>
+    fill_w: Vec<int>
+    fill_h: Vec<int>
+    font_scale: Vec<int>
+    align: Vec<int>
+    justify: Vec<int>
+    // Layout result (absolute, set by fusion_layout).
+    x: Vec<int>
+    y: Vec<int>
+    w: Vec<int>
+    h: Vec<int>
+    // Animated paint state.
+    alpha: Vec<int>
+    offset_x: Vec<int>
+    offset_y: Vec<int>
+    text_overflow: Vec<int>
+    scroll_y: Vec<int>
+    content_h: Vec<int>
+    // Widget state (text field / toggle / slider / image). `text`
+    // holds the field value or the toggle label; the rest is here:
+    // placeholder (field), value_i (toggle 0/1, slider value, image
+    // seed), min_i/max_i/step_i (slider), caret + text_scroll in
+    // pixels (field horizontal scroll so the caret stays visible).
+    placeholder: Vec<str>
+    value_i: Vec<int>
+    min_i: Vec<int>
+    max_i: Vec<int>
+    step_i: Vec<int>
+    caret: Vec<int>
+    text_scroll: Vec<int>
+    clip_x: int
+    clip_y: int
+    clip_w: int
+    clip_h: int
+    root: int
+    // Framebuffer (packed RGBA pixels, row-major).
+    fb: Vec<int>
+    fb_w: int
+    fb_h: int
+    font: Vec<int>
+    // Input state.
+    hover: int
+    pressed: int
+    focus: int
+    // 1 only when focus arrived by keyboard (Tab): the focus ring
+    // is a keyboard affordance, pointer taps must not paint it
+    // (white box around the tapped button/toggle, phone proof).
+    focus_visible: int
+    events: Vec<int>
+    // Animation clock + strands.
+    now_ms: int
+    anim_node: Vec<int>
+    anim_prop: Vec<int>
+    anim_from: Vec<float>
+    anim_to: Vec<float>
+    anim_start: Vec<int>
+    anim_dur: Vec<int>
+    anim_easing: Vec<int>
+    // Display list (GPU backend): one command per rect/gradient,
+    // clip captured at emit time. dl_on=1 makes paint emit here
+    // instead of writing the framebuffer (fusion_render_dl).
+    dl_on: int
+    dl_kind: Vec<int>
+    dl_x: Vec<int>
+    dl_y: Vec<int>
+    dl_w: Vec<int>
+    dl_h: Vec<int>
+    dl_radius: Vec<int>
+    dl_color: Vec<int>
+    dl_color2: Vec<int>
+    dl_alpha: Vec<int>
+    dl_seed: Vec<int>
+    dl_clip_x: Vec<int>
+    dl_clip_y: Vec<int>
+    dl_clip_w: Vec<int>
+    dl_clip_h: Vec<int>
+}
+
+pulse fusion_new(fb_w: int, fb_h: int) -> Fusion {
+    shadow e = spawn Fusion {
+        kind: spawn Vec<int> { }, parent: spawn Vec<int> { },
+        first_child: spawn Vec<int> { }, last_child: spawn Vec<int> { },
+        next_sibling: spawn Vec<int> { }, text: spawn Vec<str> { },
+        action: spawn Vec<int> { }, pad_x: spawn Vec<int> { },
+        pad_y: spawn Vec<int> { }, gap: spawn Vec<int> { },
+        bg: spawn Vec<int> { }, fg: spawn Vec<int> { },
+        radius: spawn Vec<int> { }, fixed_w: spawn Vec<int> { },
+        fixed_h: spawn Vec<int> { }, weight: spawn Vec<int> { },
+        fill_w: spawn Vec<int> { }, fill_h: spawn Vec<int> { },
+        font_scale: spawn Vec<int> { }, align: spawn Vec<int> { },
+        justify: spawn Vec<int> { }, x: spawn Vec<int> { },
+        y: spawn Vec<int> { }, w: spawn Vec<int> { }, h: spawn Vec<int> { },
+        alpha: spawn Vec<int> { }, offset_x: spawn Vec<int> { },
+        offset_y: spawn Vec<int> { }, text_overflow: spawn Vec<int> { },
+        scroll_y: spawn Vec<int> { }, content_h: spawn Vec<int> { },
+        placeholder: spawn Vec<str> { }, value_i: spawn Vec<int> { },
+        min_i: spawn Vec<int> { }, max_i: spawn Vec<int> { },
+        step_i: spawn Vec<int> { }, caret: spawn Vec<int> { },
+        text_scroll: spawn Vec<int> { },
+        clip_x: 0, clip_y: 0, clip_w: fb_w, clip_h: fb_h, root: -1,
+        fb: spawn Vec<int> { }, fb_w: fb_w, fb_h: fb_h,
+        font: fusion_font_build(), hover: -1, pressed: -1, focus: -1,
+        focus_visible: 0,
+        events: spawn Vec<int> { }, now_ms: 0,
+        anim_node: spawn Vec<int> { }, anim_prop: spawn Vec<int> { },
+        anim_from: spawn Vec<float> { }, anim_to: spawn Vec<float> { },
+        anim_start: spawn Vec<int> { }, anim_dur: spawn Vec<int> { },
+        anim_easing: spawn Vec<int> { },
+        dl_on: 0, dl_kind: spawn Vec<int> { }, dl_x: spawn Vec<int> { },
+        dl_y: spawn Vec<int> { }, dl_w: spawn Vec<int> { },
+        dl_h: spawn Vec<int> { }, dl_radius: spawn Vec<int> { },
+        dl_color: spawn Vec<int> { }, dl_color2: spawn Vec<int> { },
+        dl_alpha: spawn Vec<int> { }, dl_seed: spawn Vec<int> { },
+        dl_clip_x: spawn Vec<int> { }, dl_clip_y: spawn Vec<int> { },
+        dl_clip_w: spawn Vec<int> { }, dl_clip_h: spawn Vec<int> { }
+    }
+    shadow i = 0
+    while i < fb_w * fb_h {
+        e.fb.push(0)
+        i += 1
+    }
+    return e
+}
+
+// ============================================================ colours
+
+pulse fusion_rgb(r: int, g: int, b: int) -> int {
+    return (fusion_clamp(r, 0, 255) << 24) | (fusion_clamp(g, 0, 255) << 16) | (fusion_clamp(b, 0, 255) << 8) | 255
+}
+
+pulse fusion_clamp(v: int, lo: int, hi: int) -> int {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+pulse fusion_max(a: int, b: int) -> int {
+    if a > b { return a }
+    return b
+}
+
+pulse fusion_hex_digit(c: int) -> int {
+    if c >= 48 {
+        if c <= 57 { return c - 48 }
+    }
+    if c >= 65 {
+        if c <= 70 { return c - 55 }
+    }
+    if c >= 97 {
+        if c <= 102 { return c - 87 }
+    }
+    return 0
+}
+
+// "#RRGGBB" (the weave().background form) -> packed colour.
+pulse fusion_color(hex: str) -> int {
+    if hex.len() < 7 { return 0x000000FF }
+    atom r = fusion_hex_digit(cast(hex.byte_at(1), int)) * 16 + fusion_hex_digit(cast(hex.byte_at(2), int))
+    atom g = fusion_hex_digit(cast(hex.byte_at(3), int)) * 16 + fusion_hex_digit(cast(hex.byte_at(4), int))
+    atom b = fusion_hex_digit(cast(hex.byte_at(5), int)) * 16 + fusion_hex_digit(cast(hex.byte_at(6), int))
+    return fusion_rgb(r, g, b)
+}
+
+// ============================================================ node arena
+// Append / attach / root: the only pulses that grow the tree.
+// Constructors in src/widgets.xp build on fusion_node.
+pulse fusion_node(e: mut_ref Fusion, kind: int, text: str) -> int {
+    atom id = e.kind.len()
+    e.kind.push(kind)
+    e.parent.push(-1)
+    e.first_child.push(-1)
+    e.last_child.push(-1)
+    e.next_sibling.push(-1)
+    e.text.push(text)
+    e.action.push(-1)
+    e.pad_x.push(0)
+    e.pad_y.push(0)
+    e.gap.push(0)
+    e.bg.push(-1)
+    e.fg.push(0xFFFFFFFF)
+    e.radius.push(0)
+    e.fixed_w.push(-1)
+    e.fixed_h.push(-1)
+    e.weight.push(0)
+    e.fill_w.push(0)
+    e.fill_h.push(0)
+    e.font_scale.push(1)
+    e.align.push(FUSION_START)
+    e.justify.push(FUSION_START)
+    e.x.push(0)
+    e.y.push(0)
+    e.w.push(0)
+    e.h.push(0)
+    e.alpha.push(255)
+    e.offset_x.push(0)
+    e.offset_y.push(0)
+    e.text_overflow.push(FUSION_TEXT_WRAP)
+    e.scroll_y.push(0)
+    e.content_h.push(0)
+    e.placeholder.push("")
+    e.value_i.push(0)
+    e.min_i.push(0)
+    e.max_i.push(0)
+    e.step_i.push(1)
+    e.caret.push(0)
+    e.text_scroll.push(0)
+    return id
+}
+
+pulse fusion_add(e: mut_ref Fusion, parent: int, child: int) -> int {
+    e.parent[child] = parent
+    if e.first_child[parent] == -1 {
+        e.first_child[parent] = child
+    } else {
+        e.next_sibling[e.last_child[parent]] = child
+    }
+    e.last_child[parent] = child
+    return child
+}
+
+pulse fusion_set_root(e: mut_ref Fusion, id: int) {
+    e.root = id
+}
+
+// One raw byte as a 1-char str, NUL included. Lives in core
+// (next to the extern it wraps) because input, text and render
+// all build strings byte by byte.
+pulse fusion_byte_str(v: int) -> str {
+    atom b = v & 255
+    if b == 0 { atom nul = cast(0, char)
+        return f"{nul}" }
+    return xprt_byte_str(b)
+}
