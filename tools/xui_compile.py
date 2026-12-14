@@ -4,13 +4,13 @@
 Prototype compiler for the Fusion UI Stage 4 lowering (SPEC.md D8).
 Vocabulary and spellings follow the vision book (Ch. 16-18) and the
 main README Fusion section, which are the design contract; this tool
-lowers the subset below to the Stage 1 builder API in src/widgets.xp
+lowers the subset below to the Stage 1 builder API in src/aeoncorex/fusion/widgets/widgets.xp
 (engine modules: src/MODULES.md)
 (fusion_orbit, fusion_vision, weave_*, ...) plus a generated main()
 that renders one frame and writes a PNG screenshot:
 
     python3 tools/xui_compile.py examples/widgets.xui -o examples/widgets.xp
-    $XPHAGE build examples/widgets.xp src/fusion.xp src/font.xp src/core.xp src/widgets.xp src/text.xp src/layout.xp src/input.xp src/animation.xp src/render.xp
+    $XPHAGE build examples/widgets.xp src/aeoncorex/fusion/fusion.xp src/aeoncorex/fusion/font/font.xp src/aeoncorex/fusion/core/core.xp src/aeoncorex/fusion/widgets/widgets.xp src/aeoncorex/fusion/text/text.xp src/aeoncorex/fusion/layout/layout.xp src/aeoncorex/fusion/input/input.xp src/aeoncorex/fusion/animation/animation.xp src/aeoncorex/fusion/render/render.xp
     ./a.out [output-dir]        # writes <output-dir>/widgets.png
 
 Names from the vision book / README (canonical here):
@@ -66,7 +66,7 @@ never silent mis-lowering):
     content (no overlay layer yet); Mesh children get .weight(1) and any .fill_width()/
     .fill_height() on a Mesh cell is dropped (cell sizing wins).
 
-Engine constructors targeted (src/widgets.xp, as landed):
+Engine constructors targeted (src/aeoncorex/fusion/widgets/widgets.xp, as landed):
     fusion_text_field(e, placeholder, action)
     fusion_toggle(e, label, on, action)        on = 1 / 0
     fusion_slider(e, min, max, value, action)
@@ -96,9 +96,9 @@ from pathlib import Path
 # Canonical engine file list, entry first then these in this order
 # (src/MODULES.md). Mirror any change there and in tests/run_tests.sh
 # in the same commit; generated headers stamp this into every .xp.
-ENGINE_FILES = ("src/fusion.xp src/font.xp src/core.xp src/widgets.xp "
-                "src/text.xp src/layout.xp src/input.xp "
-                "src/animation.xp src/render.xp")
+ENGINE_FILES = ("src/aeoncorex/fusion/fusion.xp src/aeoncorex/fusion/font/font.xp src/aeoncorex/fusion/core/core.xp src/aeoncorex/fusion/widgets/widgets.xp "
+                "src/aeoncorex/fusion/text/text.xp src/aeoncorex/fusion/layout/layout.xp src/aeoncorex/fusion/input/input.xp "
+                "src/aeoncorex/fusion/animation/animation.xp src/aeoncorex/fusion/render/render.xp")
 
 CONTAINERS = {"Orbit": "fusion_orbit", "OrbitH": "fusion_orbit_h",
               "Signal": "fusion_signal"}
@@ -1267,7 +1267,7 @@ def generate(program, events, source_name, stem, width, height,
                f"-o {output_name or stem + '.xp'}"
                + (" --demo-clicks" if demo_clicks else ""))
     out.append("// Declarative .xui (vision-book vocabulary) lowered "
-               "to the Fusion builder API (src/widgets.xp;")
+               "to the Fusion builder API (src/aeoncorex/fusion/widgets/widgets.xp;")
     out.append("// engine modules and canonical build list: src/MODULES.md).")
     out.append("// Compile entry-first with the engine:")
     out.append(f"//   $XPHAGE build {stem}.xp " + ENGINE_FILES)

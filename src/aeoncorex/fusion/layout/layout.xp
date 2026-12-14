@@ -6,9 +6,9 @@
 // Children get natural, fixed, fill, or weight-share sizes; align
 // positions on the cross axis, justify on the main axis. Golden
 // tests compare exact pixels, so layout never uses float rounding.
-// Depends on: src/core.xp, src/text.xp (fusion_text_w/h/lines for
+// Depends on: src/aeoncorex/fusion/core/core.xp, src/aeoncorex/fusion/text/text.xp (fusion_text_w/h/lines for
 // leaf measurement), and fusion_text_field_ensure_caret in
-// src/input.xp (a laid-out field re-clamps its caret scroll).
+// src/aeoncorex/fusion/input/input.xp (a laid-out field re-clamps its caret scroll).
 // Public API: fusion_layout, fusion_scroll_by, fusion_scroll_to.
 // Internal: fusion_layout_node, fusion_pick.
 // Module map + canonical build list: src/MODULES.md.
@@ -183,7 +183,14 @@ pulse fusion_layout_node(e: mut_ref Fusion, id: int, x: int, y: int, force_w: in
     }
     shadow extra = 0
     if main_determined == 1 { extra = inner_main - content_main }
-    if extra < 0 { extra = 0 }
+    // Negative extra (short screen, e.g. system keyboard open):
+    // weight children SHRINK by their share instead of pushing
+    // later siblings off-screen / over each other. Without this
+    // a fixed-height Scroll + weight kept its full height and
+    // the footer label overlapped the scroll rows.
+    if extra < 0 {
+        if total_weight == 0 { extra = 0 }
+    }
     // Justify only moves children when no weight child consumes extra.
     shadow cursor = 0
     if kind == FUSION_SCROLL { cursor = 0 - e.scroll_y[id] }
@@ -201,6 +208,7 @@ pulse fusion_layout_node(e: mut_ref Fusion, id: int, x: int, y: int, force_w: in
                 shadow nat_main = e.h[child]
                 if horizontal == 1 { nat_main = e.w[child] }
                 child_force_main = nat_main + extra * e.weight[child] / total_weight
+                if child_force_main < 0 { child_force_main = 0 }
             }
         }
         shadow child_force_cross = -1

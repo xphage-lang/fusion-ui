@@ -5,9 +5,9 @@
 // Scroll constructors, the real widget set (text field, toggle,
 // slider, procedural image) with their getters/setters, and every
 // weave_* modifier (the Stage 1 spelling of weave() chains).
-// Depends on: src/core.xp (arena, colours); fusion_set_text and
+// Depends on: src/aeoncorex/fusion/core/core.xp (arena, colours); fusion_set_text and
 // fusion_set_text_field_value also call fusion_text_field_ensure_caret
-// in src/input.xp so the caret stays valid after a programmatic set.
+// in src/aeoncorex/fusion/input/input.xp so the caret stays valid after a programmatic set.
 // Public API: fusion_orbit, fusion_orbit_h, fusion_signal,
 // fusion_vision, fusion_trigger, fusion_spacer, fusion_spacer_weight,
 // fusion_scroll, fusion_text_field (+ value/placeholder/caret/scroll
@@ -198,6 +198,22 @@ pulse fusion_image_seed(e: ref Fusion, id: int) -> int {
 
 pulse fusion_set_image_seed(e: mut_ref Fusion, id: int, seed: int) {
     e.value_i[id] = seed
+}
+
+// Smooth hue for the procedural image: degrees 0..359 (wraps).
+// Unlike the 6-step seeded palette, every degree changes the
+// gradient colours, so a hue slider updates on every step.
+// Pass -1 to return to the seeded palette.
+pulse fusion_set_image_hue(e: mut_ref Fusion, id: int, degrees: int) {
+    if degrees < 0 {
+        e.hue_i[id] = -1
+        return
+    }
+    e.hue_i[id] = degrees % 360
+}
+
+pulse fusion_image_hue(e: ref Fusion, id: int) -> int {
+    return e.hue_i[id]
 }
 
 pulse weave_text_overflow(e: mut_ref Fusion, id: int, mode: int) -> int {

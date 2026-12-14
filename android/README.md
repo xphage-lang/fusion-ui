@@ -1,6 +1,12 @@
 # Fusion UI — Android engine-on-GPU (Stage 4)
 
-**NativeActivity + OpenGL ES 3.0**, no Gradle. The app and
+**Regular Activity + GLSurfaceView (OpenGL ES 3.0) + a real
+EditText overlay for the system IME (Gboard)**, no Gradle.
+NativeActivity was removed 2026-12-14: its window never
+reliably raised Gboard and drew the title under the status
+bar; a normal Activity content view sits below the status
+bar and its EditText gets native IME focus (adjustNothing +
+scene pan, so Gboard overlays instead of squishing the layout). The app and
 engine are
 XPhage (`app_xp/main.xp` + `../src/*.xp`): the transpiler emits
 C++, the thin shell (`app/src/main/cpp/shell.cpp.inc`) is appended
@@ -72,8 +78,8 @@ backend rasterises its display list, including SDF shadows,
 per-command transforms and the decoded-JPEG texture. System IME
 and TalkBack accessibility are bridged through FusionActivity
 (engine-scene keyboard is the fallback). Still honest limits:
-bitmap font (no shaped Bangla glyphs yet -- clusters paint as
-tofu), baseline JPEG only (progressive rejected), one decoded
+ASCII bitmap atlas + dynamic shaped-cluster atlas via Paint
+(HarfBuzz/FreeType, Bangla glyphs on device), baseline JPEG only (progressive rejected), one decoded
 asset per engine, Vulkan/Metal/WebGPU backends roadmap. The
 IME/TalkBack bridge and the new rendering need real-phone
 verification. APK is ~4.9 MB (full XPhage runtime + static C++

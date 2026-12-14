@@ -4,9 +4,9 @@
 // in every file); XPhage has no include/import mechanism for this
 // yet, so a build lists every engine file explicitly, entry first:
 //
-//   $XPHAGE build <entry>.xp src/fusion.xp src/font.xp src/core.xp \
-//       src/widgets.xp src/text.xp src/layout.xp src/input.xp \
-//       src/animation.xp src/render.xp
+//   $XPHAGE build <entry>.xp src/aeoncorex/fusion/fusion.xp src/aeoncorex/fusion/font/font.xp src/aeoncorex/fusion/core/core.xp \
+//       src/aeoncorex/fusion/widgets/widgets.xp src/aeoncorex/fusion/text/text.xp src/aeoncorex/fusion/layout/layout.xp src/aeoncorex/fusion/input/input.xp \
+//       src/aeoncorex/fusion/animation/animation.xp src/aeoncorex/fusion/render/render.xp
 //
 // That list is canonical in src/MODULES.md -- update it there, in
 // tests/run_tests.sh, and in tools/xui_compile.py together, never
@@ -14,14 +14,14 @@
 // module map travels with every build and cannot silently rot.
 //
 // Modules, in build order:
-//   src/font.xp       generated 9x16 bitmap glyphs (tools/gen_font.py)
-//   src/core.xp       Fusion forge, constants, colours, node arena
-//   src/widgets.xp    builders (Orbit/Vision/Trigger/widgets) + weave_*
-//   src/text.xp       text measure / wrap / paint text
-//   src/layout.xp     flex/box layout, scroll offsets
-//   src/input.xp      pointer + keyboard focus, event queue
-//   src/animation.xp  strand tweens on an injected clock
-//   src/render.xp     software rasteriser, paint, PPM/PNG screenshots
+//   src/aeoncorex/fusion/font/font.xp       generated 9x16 bitmap glyphs (tools/gen_font.py)
+//   src/aeoncorex/fusion/core/core.xp       Fusion forge, constants, colours, node arena
+//   src/aeoncorex/fusion/widgets/widgets.xp    builders (Orbit/Vision/Trigger/widgets) + weave_*
+//   src/aeoncorex/fusion/text/text.xp       text measure / wrap / paint text
+//   src/aeoncorex/fusion/layout/layout.xp     flex/box layout, scroll offsets
+//   src/aeoncorex/fusion/input/input.xp      pointer + keyboard focus, event queue
+//   src/aeoncorex/fusion/animation/animation.xp  strand tweens on an injected clock
+//   src/aeoncorex/fusion/render/render.xp     software rasteriser, paint, PPM/PNG screenshots
 //
 // What the engine is: a retained scene graph (flat arena: node =
 // integer id, parallel arrays, first-child/next-sibling links),

@@ -61,7 +61,7 @@ Compile and render it today through the prototype compiler
 
 ```sh
 python3 tools/xui_compile.py examples/widgets.xui -o /tmp/widgets.xp --demo-clicks
-$XPHAGE build /tmp/widgets.xp src/fusion.xp src/font.xp src/core.xp src/widgets.xp src/text.xp src/layout.xp src/input.xp src/animation.xp src/render.xp
+$XPHAGE build /tmp/widgets.xp src/aeoncorex/fusion/fusion.xp src/aeoncorex/fusion/font/font.xp src/aeoncorex/fusion/core/core.xp src/aeoncorex/fusion/widgets/widgets.xp src/aeoncorex/fusion/text/text.xp src/aeoncorex/fusion/layout/layout.xp src/aeoncorex/fusion/input/input.xp src/aeoncorex/fusion/animation/animation.xp src/aeoncorex/fusion/render/render.xp
 ./a.out out        # writes out/widgets.png (Count: 1 after the demo clicks)
 ```
 
@@ -84,7 +84,7 @@ $XPHAGE build /tmp/widgets.xp src/fusion.xp src/font.xp src/core.xp src/widgets.
 ## What is verified
 
 Written in XPhage (engine modules under `src/`, see
-`src/MODULES.md`, plus generated `src/font.xp`),
+`src/MODULES.md`, plus generated `src/aeoncorex/fusion/font/font.xp`),
 headless and deterministic:
 
 - Retained scene graph + builder API mirroring the `.xui` names
@@ -125,7 +125,11 @@ headless and deterministic:
   an `AccessibilityNodeProvider` over the engine semantic tree
   (roles/labels/bounds/checked/range + click/focus/increment/
   scroll actions into `fusion_a11y_action`). The engine-scene
-  keyboard stays as fallback if the bridge is unavailable.
+  keyboard stays as fallback until the system IME is actually
+  visible (window-insets confirmed) — never invisible typing.
+  The Animation toggle drives a visible strand loop (chip swing
+  + orb slide) and the Image hue slider recolours the procedural
+  image smoothly per degree (`fusion_set_image_hue`).
 - `flux` reactive state: bound `Vision(f"Count: {count}")` re-renders
   automatically on flux change through the generated update pulse
   (`examples/flux_counter.xp`, `examples/widgets.xui`); no
@@ -141,7 +145,7 @@ headless and deterministic:
   + decoded-JPEG images, scroll list, live FPS + DL command
   count) rendered through the display-list GLES3 backend — for
   real-phone testing.
-- 236/236 unit + 57/57 flux assertions, `.xui` compile+run, and
+- 249/249 unit + 57/57 flux assertions, `.xui` compile+run, and
   byte-exact golden PPM/PNG comparison (`tests/run_tests.sh`).
 
 ## Run it
@@ -151,7 +155,7 @@ headless and deterministic:
 tests/run_tests.sh
 
 # or by hand:
-$XPHAGE build examples/counter.xp src/fusion.xp src/font.xp src/core.xp src/widgets.xp src/text.xp src/layout.xp src/input.xp src/animation.xp src/render.xp
+$XPHAGE build examples/counter.xp src/aeoncorex/fusion/fusion.xp src/aeoncorex/fusion/font/font.xp src/aeoncorex/fusion/core/core.xp src/aeoncorex/fusion/widgets/widgets.xp src/aeoncorex/fusion/text/text.xp src/aeoncorex/fusion/layout/layout.xp src/aeoncorex/fusion/input/input.xp src/aeoncorex/fusion/animation/animation.xp src/aeoncorex/fusion/render/render.xp
 ./a.out out        # writes out/counter.ppm and out/counter.png
 ```
 
@@ -169,9 +173,13 @@ the golden oracle; Android renders the same tree through the
 display-list GLES3 backend (Vulkan/Metal/WebGPU still roadmap).
 Text: ASCII bitmap glyphs with wrap/ellipsis/clip, plus
 cluster-correct segmentation (Bangla conjuncts/vowel signs count
-as one cell) and bidi-lite visual order — non-ASCII clusters
-paint as tofu boxes until the shaped SDF/MSDF atlas lands, so
-correct Bangla glyphs are not claimed yet. Image decoding is
+as one cluster, 2 cells wide) and bidi-lite visual order.
+Non-ASCII clusters travel in the display list as FUSION_DL_TEXT;
+the Android shell rasterises them into a dynamic glyph-atlas
+cache with the platform text stack (Paint = HarfBuzz shaping +
+FreeType, system Noto Bengali), so Bangla renders as shaped
+glyphs on device. The software oracle has no font rasteriser
+and still marks non-ASCII clusters as tofu boxes. Image decoding is
 pure XPhage: PNG (inflate + all filters, colour types 0/2/3/4/6,
 8/16-bit; interlaced rejected loudly), baseline JPEG (Huffman,
 restart markers, subsampling to 4x, nearest upsampling;
@@ -192,16 +200,16 @@ natively in the compiler; the Python prototype is a test oracle.
 
 - `SPEC.md` — Stage 0 decisions, architecture, stages, limits.
 - `src/MODULES.md` — engine module map + canonical build list.
-- `src/fusion.xp` — engine index (no code; module map + build
+- `src/aeoncorex/fusion/fusion.xp` — engine index (no code; module map + build
   command, kept in every build so it cannot rot).
-- `src/core.xp` — `Fusion` forge, constants, colours, node arena.
-- `src/widgets.xp` — builders + `weave_*` modifiers.
-- `src/text.xp` — text measure / wrap / paint text.
-- `src/layout.xp` — flex/box layout.
-- `src/input.xp` — pointer + keyboard focus, event queue.
-- `src/animation.xp` — `strand` tweens on an injected clock.
-- `src/render.xp` — software rasteriser, paint, screenshots.
-- `src/font.xp` — generated anti-aliased glyph atlas (`tools/gen_font.py`,
+- `src/aeoncorex/fusion/core/core.xp` — `Fusion` forge, constants, colours, node arena.
+- `src/aeoncorex/fusion/widgets/widgets.xp` — builders + `weave_*` modifiers.
+- `src/aeoncorex/fusion/text/text.xp` — text measure / wrap / paint text.
+- `src/aeoncorex/fusion/layout/layout.xp` — flex/box layout.
+- `src/aeoncorex/fusion/input/input.xp` — pointer + keyboard focus, event queue.
+- `src/aeoncorex/fusion/animation/animation.xp` — `strand` tweens on an injected clock.
+- `src/aeoncorex/fusion/render/render.xp` — software rasteriser, paint, screenshots.
+- `src/aeoncorex/fusion/font/font.xp` — generated anti-aliased glyph atlas (`tools/gen_font.py`,
   rasterised from DejaVu Sans Mono; see file header).
 - `examples/counter.xp` — runnable counter demo.
 - `examples/flux_counter.xp` — flux reactive counter demo.

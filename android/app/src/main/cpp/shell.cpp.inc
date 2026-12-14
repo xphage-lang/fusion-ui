@@ -5,9 +5,11 @@
 // because the transpiler emits one translation unit with no
 // header. It therefore sees the engine types (Fusion, app_*
 // pulses) directly. The generated `int main` is renamed away by
-// the build script; android_main below is the real entry.
+// the build script; the GLSurfaceView renderer JNI below is
+// the real entry (regular Activity, NOT NativeActivity:
+// NativeActivity windows never reliably raised Gboard).
 //
-// The shell owns ONLY: NativeActivity window, EGL/GLES3, turning
+// The shell owns ONLY: GLSurfaceView GLES3 drawing, turning
 // the engine display list (dl_* arrays) into GPU triangles, and
 // forwarding touch / hardware keys / clock into the XPhage app.
 // All layout, widgets, hit-testing and paint decisions are the
@@ -26,12 +28,9 @@
 // UI thread, so they are queued and applied on the frame thread;
 // the accessibility tree + field state are snapshotted after
 // each frame for the bridge to read. When the bridge is active
-// the system keyboard replaces the engine-scene keyboard, which
-// stays as the fallback if Java/IME is unavailable.
+// the system keyboard (Gboard) is the ONLY keyboard --
+// there is no engine-scene keyboard.
 #include <android/log.h>
-#include <android/native_activity.h>
-#include <android_native_app_glue.h>
-#include <EGL/egl.h>
 #include <GLES3/gl3.h>
 #include <math.h>
 #include <stdbool.h>
@@ -40,9 +39,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <vector>
+#include <map>
 #include <jni.h>
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "FusionUI", __VA_ARGS__)
@@ -95,7 +96,7 @@ static const char *VERT_SRC =
     "  gl_Position = vec4(ndc.x, -ndc.y, 0.0, 1.0);\n"
     "  v_color = a_color;\n"
     "  v_color2 = a_color2;\n"
-    "  v_rect = a_rect;\n"
+    "  v_rect = a_rect + vec4(0.0, u_offset_y, 0.0, 0.0);\n"
     "  v_misc = a_misc;\n"
     "  v_clip = a_clip + vec4(0.0, u_offset_y, 0.0, 0.0);\n"
     "  v_local = a_pos;\n"
@@ -118,6 +119,7 @@ static const char *FRAG_SRC =
     "uniform float u_logical_h;\n"
     "uniform sampler2D u_atlas;\n"
     "uniform sampler2D u_image;\n"
+    "uniform sampler2D u_text;\n"
     "out vec4 frag;\n"
     "void main() {\n"
     "  vec2 p = vec2(gl_FragCoord.x / u_scale,\n"
@@ -130,7 +132,7 @@ static const char *FRAG_SRC =
     "  float radius = min(v_misc.x, min(half_sz.x, half_sz.y));\n"
     "  vec2 q = abs(p - centre) - (half_sz - radius);\n"
     "  float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;\n"
-    "  if (d > 0.7) discard;\n"
+    "  if (v_misc.y < 3.5 || v_misc.y > 4.5) { if (d > 0.7) discard; }\n"
     "  float aa = clamp(0.7 - d, 0.0, 1.0);\n"
     "  if (v_misc.x < 0.5) aa = 1.0;\n" /* square rects (glyph runs): no SDF fade, match oracle */
     "  vec4 col = v_color;\n"
@@ -141,9 +143,22 @@ static const char *FRAG_SRC =
     "              / vec2(16.0, 6.0);\n"
     "    col.a *= texture(u_atlas, uv).r;\n"
     "    if (col.a < 0.004) discard;\n"
-    "  } else if (v_misc.y > 2.5) {\n" /* scroll edge fade */
+    "  } else if (v_misc.y > 2.5 && v_misc.y < 3.5) {\n" /* scroll edge fade: opaque mask first, then dissolve (no ghost rows) */
     "    float t = clamp((p.y - v_rect.y) / max(v_rect.w, 1.0), 0.0, 1.0);\n"
-    "    col.a *= (v_misc.z > 0.5) ? t : (1.0 - t);\n"
+    "    float f = (v_misc.z > 0.5) ? t : (1.0 - t);\n"
+    "    col.a *= clamp(f * 1.6, 0.0, 1.0);\n"
+    "  } else if (v_misc.y > 3.5 && v_misc.y < 4.5) {\n" /* SDF shadow: seed = blur */
+    "    float t = clamp(1.0 - d / max(v_misc.z, 1.0), 0.0, 1.0);\n"
+    "    aa = t * t * (3.0 - 2.0 * t);\n"
+    "    if (aa < 0.004) discard;\n"
+    "  } else if (v_misc.y > 5.5) {\n" /* shaped cluster: dynamic atlas alpha */
+    "    vec2 uv = clamp((p - v_rect.xy) / v_rect.zw, 0.0, 1.0);\n"
+    "    col.a *= texture(u_text, uv).r;\n"
+    "    if (col.a < 0.004) discard;\n"
+    "  } else if (v_misc.y > 4.5) {\n" /* decoded image texture, v_color = hue tint */
+    "    vec2 uv = clamp((p - v_rect.xy) / v_rect.zw, 0.0, 1.0);\n"
+    "    vec4 tex = texture(u_image, uv);\n"
+    "    col = vec4(tex.rgb * v_color.rgb, tex.a * v_color.a);\n"
     "  } else if (v_misc.y > 0.5) {\n" /* gradient + checker image */
     "    vec2 lpos = p - v_rect.xy;\n"
     "    float t = (lpos.x + lpos.y) / max(v_rect.z + v_rect.w, 1.0);\n"
@@ -156,22 +171,20 @@ static const char *FRAG_SRC =
     "}\n";
 
 struct Shell {
-    struct android_app *app = nullptr;
-    EGLDisplay display = EGL_NO_DISPLAY;
-    EGLSurface surface = EGL_NO_SURFACE;
-    EGLContext context = EGL_NO_CONTEXT;
     int32_t width = 0, height = 0;
     bool has_window = false;
-    bool focused = false;
     GLuint program = 0, vbo = 0, atlas = 0, image_tex = 0;
     long long image_tex_w = 0, image_tex_h = 0, image_tex_hash = 0;
-    GLint u_res = -1, u_scale = -1, u_offset_y = -1, u_logical_h = -1, u_atlas = -1, u_image = -1;
+    GLint u_res = -1, u_scale = -1, u_offset_y = -1, u_logical_h = -1, u_atlas = -1, u_image = -1, u_text = -1;
+    /* Dynamic shaped-glyph atlas cache: cluster UTF-8 + pixel
+     * size -> GL texture (alpha), rasterised by Java Paint
+     * (HarfBuzz shaping + FreeType). Cleared on new GL context. */
+    std::map<std::string, GLuint> text_cache;
     /* Logical canvas: 360 wide, height follows aspect. */
     int logical_w = 360;
     int logical_h = 800;
     float scale = 2.0f;
     Fusion *engine = nullptr;
-    Fusion *keyboard = nullptr;
     bool engine_built = false;
     double start_time = 0;
     double last_frame = 0;
@@ -180,6 +193,19 @@ struct Shell {
     long last_fps_push = 0;
     long long last_cmds = 0;
     bool logged_gl = false;
+    /* No inset offset: the Activity content view already sits
+     * BELOW the status bar (not edge-to-edge), so the title
+     * can never overlap the clock/icons. */
+    int inset_top_px = 0;
+    int inset_bottom_px = 0;
+    bool insets_dirty = false;
+    /* Scene pan for Gboard (adjustNothing): pixels the scene
+     * shifts UP so the focused field clears the keyboard.
+     * Written on the GL thread (bridge queue), read on the UI
+     * thread for pointer conversion -- hence atomic. Drawing
+     * uses it as a negative u_offset_y; the scene itself is
+     * never rebuilt or relaid out for the keyboard. */
+    std::atomic<int> pan_px{0};
 };
 
 
@@ -194,7 +220,10 @@ struct BridgeCmd {
 enum {
     BRIDGE_SET_ACTIVE = 1, BRIDGE_IME_BEGIN, BRIDGE_IME_UPDATE,
     BRIDGE_IME_COMMIT, BRIDGE_IME_CANCEL, BRIDGE_IME_SET_TEXT,
-    BRIDGE_IME_DELETE, BRIDGE_A11Y_ACTION, BRIDGE_UNFOCUS
+    BRIDGE_IME_DELETE, BRIDGE_A11Y_ACTION, BRIDGE_UNFOCUS,
+    BRIDGE_IME_VISIBLE, BRIDGE_FOCUS_FIELD, BRIDGE_INSETS,
+    BRIDGE_IME_PAN,
+    BRIDGE_POINTER, BRIDGE_KEY
 };
 static std::mutex g_bridge_mu;
 static std::vector<BridgeCmd> g_bridge_queue;
@@ -202,6 +231,10 @@ static std::string g_a11y_snapshot;
 static std::string g_field_text;
 static bool g_field_focused = false;
 static bool g_ime_bridge_active = false;
+/* True only when the SYSTEM keyboard is actually on screen
+ * (window-insets report from Java). Until then the engine
+ * keyboard exists any more; visibility only gates retries. */
+static bool g_system_ime_visible = false;
 
 static void bridge_push(int type, const std::string &text,
                         long long a, long long b) {
@@ -226,30 +259,11 @@ static GLuint compile_shader(GLenum type, const char *src) {
 }
 
 static bool shell_init_gl(Shell *s) {
-    s->display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-    if (s->display == EGL_NO_DISPLAY) return false;
-    if (!eglInitialize(s->display, nullptr, nullptr)) return false;
-    const EGLint config_attrs[] = {
-        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
-        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
-        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
-        EGL_ALPHA_SIZE, 8, EGL_DEPTH_SIZE, 0, EGL_STENCIL_SIZE, 0,
-        EGL_NONE
-    };
-    EGLConfig config;
-    EGLint num = 0;
-    if (!eglChooseConfig(s->display, config_attrs, &config, 1, &num) || num < 1)
-        return false;
-    s->surface = eglCreateWindowSurface(s->display, config, s->app->window, nullptr);
-    if (s->surface == EGL_NO_SURFACE) return false;
-    const EGLint ctx_attrs[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
-    s->context = eglCreateContext(s->display, config, EGL_NO_CONTEXT, ctx_attrs);
-    if (s->context == EGL_NO_CONTEXT) return false;
-    if (!eglMakeCurrent(s->display, s->surface, s->surface, s->context))
-        return false;
-    eglQuerySurface(s->display, s->surface, EGL_WIDTH, &s->width);
-    eglQuerySurface(s->display, s->surface, EGL_HEIGHT, &s->height);
-
+    /* GLSurfaceView owns EGL/context/surface; we only build
+     * our program. Called on every onSurfaceCreated: GL
+     * object ids from a dead context are invalid. */
+    s->program = 0; s->vbo = 0; s->atlas = 0; s->image_tex = 0;
+    s->image_tex_w = 0; s->image_tex_h = 0; s->image_tex_hash = 0;
     GLuint vs = compile_shader(GL_VERTEX_SHADER, VERT_SRC);
     GLuint fs = compile_shader(GL_FRAGMENT_SHADER, FRAG_SRC);
     if (!vs || !fs) return false;
@@ -268,6 +282,8 @@ static bool shell_init_gl(Shell *s) {
     s->u_logical_h = glGetUniformLocation(s->program, "u_logical_h");
     s->u_atlas = glGetUniformLocation(s->program, "u_atlas");
     s->u_image = glGetUniformLocation(s->program, "u_image");
+    s->u_text = glGetUniformLocation(s->program, "u_text");
+    s->text_cache.clear();
     glGenBuffers(1, &s->vbo);
     glDisable(GL_DEPTH_TEST);
     glEnable(GL_BLEND);
@@ -278,26 +294,13 @@ static bool shell_init_gl(Shell *s) {
              glGetString(GL_VERSION), s->width, s->height);
         s->logged_gl = true;
     }
-    LOGI("EGL/GLES3 initialised: %dx%d", s->width, s->height);
+    LOGI("GLES3 program initialised: %dx%d", s->width, s->height);
     return true;
 }
 
 static void shell_term_gl(Shell *s) {
-    if (s->display != EGL_NO_DISPLAY) {
-        eglMakeCurrent(s->display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-        if (s->context != EGL_NO_CONTEXT) eglDestroyContext(s->display, s->context);
-        if (s->surface != EGL_NO_SURFACE) eglDestroySurface(s->display, s->surface);
-        eglTerminate(s->display);
-    }
-    s->display = EGL_NO_DISPLAY;
-    s->surface = EGL_NO_SURFACE;
-    s->context = EGL_NO_CONTEXT;
-    s->program = 0;
-    s->vbo = 0;
-    s->atlas = 0;
-    s->image_tex = 0;
-    s->image_tex_w = 0;
-    s->image_tex_h = 0;
+    s->program = 0; s->vbo = 0; s->atlas = 0; s->image_tex = 0;
+    s->image_tex_w = 0; s->image_tex_h = 0;
     s->has_window = false;
 }
 
@@ -305,8 +308,10 @@ static void shell_term_gl(Shell *s) {
 static void shell_build_scenes(Shell *s) {
     s->scale = (float)s->width / (float)s->logical_w;
     if (s->scale < 0.5f) s->scale = 0.5f;
-    int lh = (int)((float)s->height / s->scale + 0.5f);
-    if (lh < 560) lh = 560;
+    int avail_h = s->height - s->inset_top_px - s->inset_bottom_px;
+    if (avail_h < 320) avail_h = s->height;
+    int lh = (int)((float)avail_h / s->scale + 0.5f);
+    if (lh < 480) lh = 480;
     if (lh > 960) lh = 960;
     s->logical_h = lh;
     std::string saved_field;
@@ -316,13 +321,10 @@ static void shell_build_scenes(Shell *s) {
         saved_focus = app_field_focused(*s->engine) != 0;
     }
     delete s->engine;
-    delete s->keyboard;
     s->engine = new Fusion(fusion_new(s->logical_w, s->logical_h));
     app_build(*s->engine);
     if (!saved_field.empty() || saved_focus)
         app_restore_field(*s->engine, saved_field, saved_focus ? 1 : 0);
-    s->keyboard = new Fusion(fusion_new(s->logical_w, 216));
-    app_build_keyboard(*s->keyboard);
     /* Glyph atlas texture from the engine font table: 16x6 grid
      * of 18x32 coverage cells, linear filtering = smooth text. */
     if (!s->atlas) {
@@ -360,7 +362,54 @@ static void unpack(long long packed, long long alpha,
     *a = ((packed & 255) / 255.0f) * (alpha / 255.0f);
 }
 
-/* Display list -> one GPU draw call. */
+/* JNI helpers defined below; the GL thread env + activity class
+ * are captured in nativeDrawFrame for the shaped-text atlas. */
+static jstring jni_from_utf8(JNIEnv *env, const std::string &utf8);
+static JNIEnv *g_gl_env = nullptr;
+static jclass g_activity_class = nullptr;
+static jmethodID g_render_cluster = nullptr;
+
+/* Rasterise (or fetch from cache) one shaped cluster texture. */
+static GLuint shell_text_texture(Shell *s, const std::string &cluster,
+                                 int w_px, int h_px) {
+    if (w_px < 4) w_px = 4;
+    if (h_px < 4) h_px = 4;
+    std::string key = cluster + "|" + std::to_string(w_px) + "x" +
+                      std::to_string(h_px);
+    auto it = s->text_cache.find(key);
+    if (it != s->text_cache.end()) return it->second;
+    if (!g_gl_env || !g_activity_class || !g_render_cluster) return 0;
+    jstring jtext = jni_from_utf8(g_gl_env, cluster);
+    jbyteArray alpha = (jbyteArray)g_gl_env->CallStaticObjectMethod(
+        g_activity_class, g_render_cluster, jtext, w_px, h_px);
+    g_gl_env->DeleteLocalRef(jtext);
+    if (!alpha || g_gl_env->ExceptionCheck()) {
+        if (g_gl_env->ExceptionCheck()) g_gl_env->ExceptionClear();
+        LOGE("shaped cluster rasterise failed");
+        return 0;
+    }
+    std::vector<unsigned char> tex((size_t)w_px * h_px, 0);
+    g_gl_env->GetByteArrayRegion(alpha, 0, (jsize)tex.size(),
+                                 (jbyte *)tex.data());
+    g_gl_env->DeleteLocalRef(alpha);
+    GLuint id = 0;
+    glGenTextures(1, &id);
+    glBindTexture(GL_TEXTURE_2D, id);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, w_px, h_px, 0, GL_RED,
+                 GL_UNSIGNED_BYTE, tex.data());
+    if (s->text_cache.size() > 512) s->text_cache.clear();
+    s->text_cache[key] = id;
+    LOGI("shaped cluster atlas +%zu %dx%d", s->text_cache.size(), w_px, h_px);
+    return id;
+}
+
+/* Display list -> GPU draw calls (one, plus one per shaped
+ * text cluster so its atlas texture can bind in paint order). */
 static void shell_draw_dl(Shell *s, Fusion &e, float offset_y) {
     std::vector<GpuVert> verts;
     size_t n = e.dl_kind.size();
@@ -445,6 +494,9 @@ static void shell_draw_dl(Shell *s, Fusion &e, float offset_y) {
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, s->image_tex);
     glUniform1i(s->u_image, 1);
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glUniform1i(s->u_text, 2);
     glActiveTexture(GL_TEXTURE0);
     glBindBuffer(GL_ARRAY_BUFFER, s->vbo);
     glBufferData(GL_ARRAY_BUFFER,
@@ -469,20 +521,31 @@ static void shell_draw_dl(Shell *s, Fusion &e, float offset_y) {
     glVertexAttribPointer(7, 2, GL_FLOAT, GL_FALSE, stride, (void *)offsetof(GpuVert, mc));
     glEnableVertexAttribArray(8);
     glVertexAttribPointer(8, 2, GL_FLOAT, GL_FALSE, stride, (void *)offsetof(GpuVert, mtx));
-    glDrawArrays(GL_TRIANGLES, 0, (GLsizei)verts.size());
+    /* Paint order: flush plain segments, bind each shaped
+     * cluster's atlas texture for its own quad. */
+    size_t seg = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (e.dl_kind[i] != 6) continue;
+        if (i > seg)
+            glDrawArrays(GL_TRIANGLES, (GLint)(seg * 6),
+                         (GLsizei)((i - seg) * 6));
+        int w_px = (int)(e.dl_w[i] * s->scale + 0.5f);
+        int h_px = (int)(e.dl_h[i] * s->scale + 0.5f);
+        GLuint tex = (i < e.dl_text.size())
+            ? shell_text_texture(s, e.dl_text[i], w_px, h_px) : 0;
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glDrawArrays(GL_TRIANGLES, (GLint)(i * 6), 6);
+        seg = i + 1;
+    }
+    if (n > seg)
+        glDrawArrays(GL_TRIANGLES, (GLint)(seg * 6),
+                     (GLsizei)((n - seg) * 6));
 }
 
 static void shell_draw(Shell *s) {
-    if (!s->has_window || s->display == EGL_NO_DISPLAY) return;
-    int32_t w = 0, h = 0;
-    eglQuerySurface(s->display, s->surface, EGL_WIDTH, &w);
-    eglQuerySurface(s->display, s->surface, EGL_HEIGHT, &h);
-    if (w > 0 && h > 0 && (w != s->width || h != s->height)) {
-        s->width = w;
-        s->height = h;
-        shell_build_scenes(s);
-        LOGI("surface resized: %dx%d", w, h);
-    }
+    if (!s->has_window || s->width <= 0 || s->height <= 0
+            || !s->program) return;
     if (!s->engine_built) shell_build_scenes(s);
 
     double now = now_seconds();
@@ -528,10 +591,45 @@ static void shell_draw(Shell *s) {
             case BRIDGE_A11Y_ACTION:
                 fusion_a11y_action(*s->engine, cmd.a, cmd.b); break;
             case BRIDGE_UNFOCUS: app_unfocus(*s->engine); break;
+            case BRIDGE_IME_VISIBLE:
+                g_system_ime_visible = cmd.a != 0;
+                LOGI("system IME visible=%d", (int)g_system_ime_visible);
+                break;
+            case BRIDGE_FOCUS_FIELD:
+                app_focus_field(*s->engine);
+                break;
+            case BRIDGE_POINTER:
+                app_pointer(*s->engine, cmd.a,
+                    (long long)(cmd.b >> 32),
+                    (long long)(cmd.b & 0xffffffffLL));
+                break;
+            case BRIDGE_KEY:
+                if (cmd.a == 13 && app_field_focused(*s->engine))
+                    app_unfocus(*s->engine);
+                else app_key(*s->engine, cmd.a);
+                break;
+            case BRIDGE_IME_PAN:
+                s->pan_px.store((int)cmd.a);
+                LOGI("scene pan px=%d", (int)cmd.a);
+                break;
+            case BRIDGE_INSETS:
+                if ((int)cmd.a != s->inset_top_px ||
+                    (int)cmd.b != s->inset_bottom_px) {
+                    s->inset_top_px = (int)cmd.a;
+                    s->inset_bottom_px = (int)cmd.b;
+                    s->insets_dirty = true;
+                    LOGI("system insets top=%d bottom=%d",
+                         s->inset_top_px, s->inset_bottom_px);
+                }
+                break;
             }
         }
     }
 
+    if (s->insets_dirty) {
+        s->insets_dirty = false;
+        shell_build_scenes(s);
+    }
     long long now_ms = (long long)((now - s->start_time) * 1000.0);
     s->last_cmds = app_frame(*s->engine, now_ms);
 
@@ -551,112 +649,15 @@ static void shell_draw(Shell *s) {
     glViewport(0, 0, s->width, s->height);
     glClearColor(0.05f, 0.05f, 0.10f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
-    shell_draw_dl(s, *s->engine, 0.0f);
-    if (app_field_focused(*s->engine) && !g_ime_bridge_active) {
-        app_keyboard_frame(*s->keyboard);
-        shell_draw_dl(s, *s->keyboard, (float)(s->logical_h - 216));
-    }
-    if (!eglSwapBuffers(s->display, s->surface))
-        LOGE("eglSwapBuffers failed: 0x%x", eglGetError());
+    shell_draw_dl(s, *s->engine,
+                  -(float)s->pan_px.load() / s->scale);
+    /* GLSurfaceView swaps buffers after onDrawFrame. */
 }
 
-static int32_t on_input(struct android_app *app, AInputEvent *event) {
-    Shell *s = (Shell *)app->userData;
-    if (!s->engine_built) return 0;
-    if (AInputEvent_getType(event) == AINPUT_EVENT_TYPE_KEY) {
-        if (AKeyEvent_getAction(event) != AKEY_EVENT_ACTION_DOWN) return 0;
-        int32_t code = AKeyEvent_getKeyCode(event);
-        long long key = -1;
-        if (code >= AKEYCODE_A && code <= AKEYCODE_Z) key = 'A' + code - AKEYCODE_A;
-        else if (code >= AKEYCODE_0 && code <= AKEYCODE_9) key = '0' + code - AKEYCODE_0;
-        else if (code == AKEYCODE_SPACE) key = 32;
-        else if (code == AKEYCODE_DEL) key = 8;
-        else if (code == AKEYCODE_ENTER) key = 13;
-        else if (code == AKEYCODE_TAB) key = 9;
-        if (key < 0) return 0;
-        if (key == 13 && app_field_focused(*s->engine)) app_unfocus(*s->engine);
-        else app_key(*s->engine, key);
-        return 1;
-    }
-    if (AInputEvent_getType(event) != AINPUT_EVENT_TYPE_MOTION) return 0;
-    int32_t action = AMotionEvent_getAction(event) & AMOTION_EVENT_ACTION_MASK;
-    float lx = AMotionEvent_getX(event, 0) / s->scale;
-    float ly = AMotionEvent_getY(event, 0) / s->scale;
-    long long kind = -1;
-    if (action == AMOTION_EVENT_ACTION_DOWN) kind = 0;
-    else if (action == AMOTION_EVENT_ACTION_MOVE) kind = 1;
-    else if (action == AMOTION_EVENT_ACTION_UP ||
-             action == AMOTION_EVENT_ACTION_CANCEL) kind = 2;
-    if (kind < 0) return 0;
-
-    /* Keyboard overlay first while the field is focused; a tap
-     * above the sheet dismisses it, like a real IME. */
-    if (app_field_focused(*s->engine) && !g_ime_bridge_active &&
-        ly >= s->logical_h - 216) {
-        long long key = app_keyboard_pointer(
-            *s->keyboard, kind, (long long)lx,
-            (long long)(ly - (s->logical_h - 216)));
-        if (key == 13) app_unfocus(*s->engine);
-        else if (key >= 0) app_key(*s->engine, key);
-        return 1;
-    }
-    if (kind == 0 && app_field_focused(*s->engine) &&
-        ly < s->logical_h - 216) {
-        /* Let the app decide: tapping the field keeps focus,
-         * tapping elsewhere moves/clears it via hit-testing. */
-    }
-    app_pointer(*s->engine, kind, (long long)lx, (long long)ly);
-    return 1;
-}
-
-static void on_cmd(struct android_app *app, int32_t cmd) {
-    Shell *s = (Shell *)app->userData;
-    switch (cmd) {
-    case APP_CMD_INIT_WINDOW:
-        if (app->window != nullptr) {
-            s->has_window = shell_init_gl(s);
-            if (s->has_window) shell_build_scenes(s);
-            s->last_frame = 0;
-        }
-        break;
-    case APP_CMD_TERM_WINDOW:
-        shell_term_gl(s);
-        break;
-    case APP_CMD_GAINED_FOCUS:
-        s->focused = true;
-        s->last_frame = 0;
-        break;
-    case APP_CMD_LOST_FOCUS:
-        s->focused = false;
-        break;
-    case APP_CMD_DESTROY:
-        LOGI("destroy: frames=%ld", s->frames);
-        break;
-    default:
-        break;
-    }
-}
-
-void android_main(struct android_app *app) {
-    Shell shell;
-    shell.app = app;
-    shell.start_time = now_seconds();
-    app->userData = &shell;
-    app->onAppCmd = on_cmd;
-    app->onInputEvent = on_input;
-    LOGI("Fusion UI starting (XPhage engine + GLES3 display list)");
-    while (!app->destroyRequested) {
-        int events = 0;
-        struct android_poll_source *source = nullptr;
-        int timeout = (shell.has_window && shell.focused) ? 0 : -1;
-        if (ALooper_pollOnce(timeout, nullptr, &events, (void **)&source) >= 0 &&
-            source != nullptr)
-            source->process(app, source);
-        if (shell.has_window && shell.focused) shell_draw(&shell);
-    }
-    shell_term_gl(&shell);
-    LOGI("Fusion UI exiting");
-}
+/* One shell, driven by GLSurfaceView.Renderer callbacks on
+ * the GL thread; touch/key/IME arrive via the bridge queue. */
+static Shell g_shell;
+static bool g_shell_started = false;
 
 /* ---- JNI surface for FusionActivity (Java bridge) ---- */
 static std::string jni_to_utf8(JNIEnv *env, jstring str) {
@@ -730,6 +731,66 @@ static jstring jni_from_utf8(JNIEnv *env, const std::string &utf8) {
 extern "C" {
 
 JNIEXPORT void JNICALL
+Java_org_aeoncorex_fusionui_FusionActivity_nativeSurfaceCreated(
+    JNIEnv *, jobject) {
+    if (!g_shell_started) {
+        g_shell.start_time = now_seconds();
+        g_shell_started = true;
+    }
+    g_shell.has_window = shell_init_gl(&g_shell);
+    g_shell.engine_built = false; /* atlas texture is new-context */
+    g_shell.last_frame = 0;
+    LOGI("GLSurfaceView created, program ok=%d",
+         (int)g_shell.has_window);
+}
+
+JNIEXPORT void JNICALL
+Java_org_aeoncorex_fusionui_FusionActivity_nativeSurfaceChanged(
+    JNIEnv *, jobject, jint w, jint h) {
+    if (w != g_shell.width || h != g_shell.height) {
+        g_shell.width = w;
+        g_shell.height = h;
+        if (g_shell.has_window) shell_build_scenes(&g_shell);
+        LOGI("GLSurfaceView resized: %dx%d", w, h);
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_org_aeoncorex_fusionui_FusionActivity_nativeDrawFrame(
+    JNIEnv *env, jobject thiz) {
+    g_gl_env = env;
+    if (!g_activity_class) {
+        jclass cls = env->GetObjectClass(thiz);
+        g_activity_class = (jclass)env->NewGlobalRef(cls);
+        g_render_cluster = env->GetStaticMethodID(
+            g_activity_class, "renderClusterAlpha",
+            "(Ljava/lang/String;II)[B");
+        if (!g_render_cluster) {
+            env->ExceptionClear();
+            LOGE("renderClusterAlpha not found");
+        }
+    }
+    shell_draw(&g_shell);
+    g_gl_env = nullptr;
+}
+
+JNIEXPORT void JNICALL
+Java_org_aeoncorex_fusionui_FusionActivity_nativePointer(
+    JNIEnv *, jobject, jint kind, jfloat px, jfloat py) {
+    float scale = g_shell.scale > 0 ? g_shell.scale : 1.0f;
+    long long lx = (long long)(px / scale);
+    long long ly = (long long)((py + g_shell.pan_px.load())
+                               / scale);
+    bridge_push(BRIDGE_POINTER, "", kind, (lx << 32) | (ly & 0xffffffffLL));
+}
+
+JNIEXPORT void JNICALL
+Java_org_aeoncorex_fusionui_FusionActivity_nativeKey(
+    JNIEnv *, jobject, jint code) {
+    bridge_push(BRIDGE_KEY, "", code, 0);
+}
+
+JNIEXPORT void JNICALL
 Java_org_aeoncorex_fusionui_FusionActivity_nativeSetImeBridge(
     JNIEnv *, jobject) {
     bridge_push(BRIDGE_SET_ACTIVE, "", 0, 0);
@@ -797,6 +858,30 @@ JNIEXPORT void JNICALL
 Java_org_aeoncorex_fusionui_FusionActivity_nativeImeDelete(
     JNIEnv *, jobject, jint before, jint after) {
     bridge_push(BRIDGE_IME_DELETE, "", before, after);
+}
+
+JNIEXPORT void JNICALL
+Java_org_aeoncorex_fusionui_FusionActivity_nativeImeVisible(
+    JNIEnv *, jobject, jboolean visible) {
+    bridge_push(BRIDGE_IME_VISIBLE, "", visible ? 1 : 0, 0);
+}
+
+JNIEXPORT void JNICALL
+Java_org_aeoncorex_fusionui_FusionActivity_nativeFocusField(
+    JNIEnv *, jobject) {
+    bridge_push(BRIDGE_FOCUS_FIELD, "", 0, 0);
+}
+
+JNIEXPORT void JNICALL
+Java_org_aeoncorex_fusionui_FusionActivity_nativeInsets(
+    JNIEnv *, jobject, jint top_px, jint bottom_px) {
+    bridge_push(BRIDGE_INSETS, "", top_px, bottom_px);
+}
+
+JNIEXPORT void JNICALL
+Java_org_aeoncorex_fusionui_FusionActivity_nativeImePan(
+    JNIEnv *, jobject, jint pan_px) {
+    bridge_push(BRIDGE_IME_PAN, "", pan_px, 0);
 }
 
 JNIEXPORT void JNICALL

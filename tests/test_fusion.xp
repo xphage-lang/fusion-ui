@@ -2156,6 +2156,120 @@ pulse main() -> int {
     }
     check_eq("decoded image is dl image command", image_cmds22, 1)
 
+    // ---- phone-proof v5 bugs: hue slider, anim stop, shrink
+    // Smooth hue: every degree changes the colour (the old
+    // pct/17 seed only changed every ~17 slider steps).
+    check("hue 0 is red-dominant", ((fusion_hsv_color(0, 255, 255) >> 24) & 255) == 255)
+    check("hue 120 is green-dominant", ((fusion_hsv_color(120, 255, 255) >> 16) & 255) == 255)
+    check("hue wraps 360 == 0", fusion_hsv_color(360, 255, 255) == fusion_hsv_color(0, 255, 255))
+    check("hue 10 differs from hue 0", fusion_hsv_color(10, 220, 255) != fusion_hsv_color(0, 220, 255))
+    shadow e23 = fusion_new(200, 120)
+    atom col23 = fusion_orbit(e23)
+    fusion_set_root(e23, col23)
+    atom img23 = fusion_image(e23, 0)
+    weave_size(e23, img23, 80, 40)
+    fusion_add(e23, col23, img23)
+    fusion_set_image_hue(e23, img23, 0)
+    fusion_render(e23, fusion_color("#12121E"))
+    atom pix_hue0 = fusion_pixel(e23, e23.x[img23] + 4, e23.y[img23] + 4)
+    fusion_set_image_hue(e23, img23, 120)
+    fusion_render(e23, fusion_color("#12121E"))
+    atom pix_hue120 = fusion_pixel(e23, e23.x[img23] + 4, e23.y[img23] + 4)
+    check("image hue repaint changes pixels", pix_hue0 != pix_hue120)
+    check_eq("image hue getter", fusion_image_hue(e23, img23), 120)
+    fusion_set_image_hue(e23, img23, 370)
+    check_eq("image hue setter wraps", fusion_image_hue(e23, img23), 10)
+    // Decoded (JPEG) image hue: the white-gradient box on the
+    // phone must tint with the slider too, in oracle AND DL.
+    shadow e26 = fusion_new(200, 120)
+    atom col26 = fusion_orbit(e26)
+    fusion_set_root(e26, col26)
+    check_eq("decoded hue jpeg decode", fusion_jpeg_decode(e26, gray22), 1)
+    atom dec26 = fusion_image_decoded(e26)
+    weave_size(e26, dec26, 80, 40)
+    fusion_add(e26, col26, dec26)
+    fusion_render(e26, fusion_color("#12121E"))
+    atom pix_dec_plain = fusion_pixel(e26, e26.x[dec26] + 40, e26.y[dec26] + 20)
+    fusion_set_image_hue(e26, dec26, 0)
+    fusion_render(e26, fusion_color("#12121E"))
+    atom pix_dec_red = fusion_pixel(e26, e26.x[dec26] + 40, e26.y[dec26] + 20)
+    check("decoded image hue tints pixels", pix_dec_plain != pix_dec_red)
+    check("decoded hue red dominant", ((pix_dec_red >> 24) & 255) > ((pix_dec_red >> 16) & 255))
+    fusion_render_dl(e26, fusion_color("#12121E"))
+    shadow dl_tint26 = 0
+    shadow di26 = 0
+    while di26 < e26.dl_kind.len() {
+        if e26.dl_kind[di26] == FUSION_DL_IMAGE {
+            if e26.dl_color[di26] != 0xFFFFFFFF { dl_tint26 = 1 }
+        }
+        di26 += 1
+    }
+    check_eq("decoded dl carries hue tint", dl_tint26, 1)
+    // Strand stop: OFF must freeze animation immediately.
+    shadow e24 = fusion_new(200, 80)
+    atom col24 = fusion_orbit(e24)
+    fusion_set_root(e24, col24)
+    atom orb24 = fusion_signal(e24)
+    weave_size(e24, orb24, 16, 16)
+    fusion_add(e24, col24, orb24)
+    fusion_tick(e24, 0)
+    fusion_strand(e24, orb24, FUSION_PROP_OFFSET_X, 0.0, 28.0, 800, FUSION_EASE_IN_OUT)
+    fusion_tick(e24, 400)
+    atom mid24 = e24.offset_x[orb24]
+    check("strand moves orb mid-flight", mid24 > 0)
+    fusion_anim_stop(e24, orb24)
+    check_eq("anim stop reports inactive", fusion_tick(e24, 800), 0)
+    check_eq("anim stop freezes offset", e24.offset_x[orb24], mid24)
+    // Short screen: weight Scroll shrinks, footer stays on-screen
+    // (no scroll-row / FPS-label overlap when keyboard opens).
+    shadow e25 = fusion_new(200, 120)
+    atom col25 = fusion_orbit(e25)
+    weave_align(e25, col25, FUSION_STRETCH)
+    fusion_set_root(e25, col25)
+    atom head25 = fusion_vision(e25, "HEAD")
+    weave_height(e25, head25, 40)
+    fusion_add(e25, col25, head25)
+    atom scroll25 = fusion_scroll(e25)
+    weave_height(e25, scroll25, 140)
+    weave_weight(e25, scroll25, 1)
+    fusion_add(e25, col25, scroll25)
+    atom foot25 = fusion_vision(e25, "FPS 60")
+    weave_height(e25, foot25, 20)
+    fusion_add(e25, col25, foot25)
+    fusion_layout(e25)
+    check_eq("weight scroll shrinks on short screen", e25.h[scroll25], 60)
+    check("footer inside short screen", e25.y[foot25] + e25.h[foot25] <= 120)
+    check("footer below scroll, no overlap", e25.y[foot25] >= e25.y[scroll25] + e25.h[scroll25])
+
+    // Bangla shaped text: DL carries clusters, never '?'.
+    check_eq("units bangla word", fusion_text_units("বাংলা"), 4)
+    check_eq("units mixed", fusion_text_units("Hi বাংলা!"), 8)
+    check_eq("units prefix caret bytes", fusion_text_units_prefix("বাংলা", 9), 2)
+    shadow e27 = fusion_new(260, 80)
+    atom col27 = fusion_orbit(e27)
+    fusion_set_root(e27, col27)
+    atom vis27 = fusion_vision(e27, "বাংলা ক্ষ")
+    fusion_add(e27, col27, vis27)
+    fusion_render_dl(e27, fusion_color("#12121E"))
+    shadow text_cmds27 = 0
+    shadow qmark27 = 0
+    shadow first_cluster27 = ""
+    shadow di27 = 0
+    while di27 < e27.dl_kind.len() {
+        if e27.dl_kind[di27] == FUSION_DL_TEXT {
+            text_cmds27 = text_cmds27 + 1
+            if text_cmds27 == 1 { first_cluster27 = e27.dl_text[di27] }
+            check_eq("dl text cluster 2 cells", e27.dl_w[di27], FUSION_FONT_W * 2)
+        }
+        if e27.dl_kind[di27] == FUSION_DL_GLYPH {
+            if e27.dl_seed[di27] == 63 { qmark27 = qmark27 + 1 }
+        }
+        di27 += 1
+    }
+    check_eq("dl bangla text cmds", text_cmds27, 3)
+    check_eq("dl bangla no question marks", qmark27, 0)
+    check("dl first cluster is baang", first_cluster27 == "বাং")
+
     beam f"{checks - failures}/{checks} checks passed"
     return failures
 }

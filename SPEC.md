@@ -179,12 +179,12 @@ is to write a counter, the syntax has failed.
 
 Engine module layout (Stage 1 code, split for long-term
 maintenance; canonical build list and dependency table in
-`src/MODULES.md`): `src/fusion.xp` is a code-free index kept in
-every build, `src/font.xp` the generated glyphs, then
-`src/core.xp` (forge/constants/colours/arena), `src/widgets.xp`
-(builders + `weave_*`), `src/text.xp` (measure/wrap/paint text),
-`src/layout.xp`, `src/input.xp`, `src/animation.xp`, and
-`src/render.xp` (rasteriser/paint/screenshots). Builds list the
+`src/MODULES.md`): `src/aeoncorex/fusion/fusion.xp` is a code-free index kept in
+every build, `src/aeoncorex/fusion/font/font.xp` the generated glyphs, then
+`src/aeoncorex/fusion/core/core.xp` (forge/constants/colours/arena), `src/aeoncorex/fusion/widgets/widgets.xp`
+(builders + `weave_*`), `src/aeoncorex/fusion/text/text.xp` (measure/wrap/paint text),
+`src/aeoncorex/fusion/layout/layout.xp`, `src/aeoncorex/fusion/input/input.xp`, `src/aeoncorex/fusion/animation/animation.xp`, and
+`src/aeoncorex/fusion/render/render.xp` (rasteriser/paint/screenshots). Builds list the
 entry file first, then the engine files in that order; there is no
 include mechanism yet, and each module header states its
 responsibility, dependencies, and public API.
@@ -209,7 +209,7 @@ responsibility, dependencies, and public API.
 ## 6. Licensing
 
 AGPL-3.0, same as the compiler/XPM/xforge (see `LICENSE`). The
-bitmap font glyphs in `src/font.xp` are generated from DejaVu Sans
+bitmap font glyphs in `src/aeoncorex/fusion/font/font.xp` are generated from DejaVu Sans
 Mono by `tools/gen_font.py`; DejaVu fonts are freely redistributable
 (see the DejaVu license) and the generated table is a factual
 rasterisation, credited in the file header.

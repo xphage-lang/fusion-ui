@@ -6,9 +6,10 @@
 // The engine never reads wall time, so a frame at t=150ms is
 // reproducible in tests forever; platform shells feed vsync time
 // into fusion_tick.
-// Depends on: src/core.xp only (state, FUSION_PROP_*/FUSION_EASE_*
+// Depends on: src/aeoncorex/fusion/core/core.xp only (state, FUSION_PROP_*/FUSION_EASE_*
 // constants, fusion_clamp/fusion_max).
-// Public API: fusion_strand, fusion_tick. Internal: fusion_ease.
+// Public API: fusion_strand, fusion_spring, fusion_tick,
+// fusion_anim_stop. Internal: fusion_ease.
 // Module map + canonical build list: src/MODULES.md.
 
 // ============================================================ animation
@@ -83,6 +84,18 @@ pulse fusion_apply_anim(e: mut_ref Fusion, i: int, value: float) {
     }
 }
 
+// Stop every strand/spring on a node (kind 2 = stopped; tick
+// skips it and it no longer counts as active). The node's
+// current animated values stay where they are; callers reset
+// them explicitly if they want the rest pose back.
+pulse fusion_anim_stop(e: mut_ref Fusion, node: int) {
+    shadow i = 0
+    while i < e.anim_node.len() {
+        if e.anim_node[i] == node { e.anim_kind[i] = 2 }
+        i += 1
+    }
+}
+
 pulse fusion_ease(easing: int, t: float) -> float {
     if easing == FUSION_EASE_OUT {
         atom u = 1.0 - t
@@ -102,6 +115,9 @@ pulse fusion_tick(e: mut_ref Fusion, now_ms: int) -> int {
     shadow active = 0
     shadow i = 0
     while i < e.anim_node.len() {
+        if e.anim_kind[i] == 2 {
+            i += 1
+        } else {
         if e.anim_kind[i] == 1 {
             shadow dt_ms = now_ms - e.anim_start[i]
             if dt_ms < 0 { dt_ms = 0 }
@@ -135,6 +151,7 @@ pulse fusion_tick(e: mut_ref Fusion, now_ms: int) -> int {
         atom value = e.anim_from[i] + (e.anim_to[i] - e.anim_from[i]) * eased
         fusion_apply_anim(e, i, value)
         i += 1
+        }
         }
     }
     return active

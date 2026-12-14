@@ -15,9 +15,9 @@
 // node whose rows have real gap/padding.
 //
 // Entry file first, then the canonical engine list (src/MODULES.md):
-//   $XPHAGE --emit=cpp android/app_xp/main.xp src/fusion.xp \
-//     src/font.xp src/core.xp src/widgets.xp src/text.xp \
-//     src/layout.xp src/input.xp src/animation.xp src/render.xp
+//   $XPHAGE --emit=cpp android/app_xp/main.xp src/aeoncorex/fusion/fusion.xp \
+//     src/aeoncorex/fusion/font/font.xp src/aeoncorex/fusion/core/core.xp src/aeoncorex/fusion/widgets/widgets.xp src/aeoncorex/fusion/text/text.xp \
+//     src/aeoncorex/fusion/layout/layout.xp src/aeoncorex/fusion/input/input.xp src/aeoncorex/fusion/animation/animation.xp src/aeoncorex/fusion/render/render.xp
 
 atom ACTION_TAP: int = 1
 atom ACTION_FIELD: int = 2
@@ -33,11 +33,16 @@ shadow count_label: int = -1
 shadow pct_label: int = -1
 shadow state_label: int = -1
 shadow image_node: int = -1
+shadow jpeg_node: int = -1
 shadow scroll_node: int = -1
 shadow field_node: int = -1
 shadow fps_label: int = -1
 shadow dragging_scroll: int = 0
 shadow last_touch_y: int = 0
+shadow chip_node: int = -1
+shadow orb_node: int = -1
+shadow anim_phase: int = 0
+shadow anim_next_ms: int = 0
 shadow shown_count: int = -1
 shadow shown_pct: int = -1
 shadow shown_state: int = -1
@@ -48,6 +53,8 @@ pulse app_build(e: mut_ref Fusion) {
     shown_count = -1
     shown_pct = -1
     shown_state = -1
+    anim_phase = 0
+    anim_next_ms = 0
     atom root = fusion_orbit(e)
     weave_background(e, root, "#0D0D1A")
     weave_align(e, root, FUSION_STRETCH)
@@ -63,7 +70,8 @@ pulse app_build(e: mut_ref Fusion) {
     weave_font_scale(e, title, 2)
     fusion_add(e, title_row, title)
     // Rotated chip: transform-stack proof (paint + hit follow).
-    atom chip = fusion_vision(e, "SDF")
+    chip_node = fusion_vision(e, "SDF")
+    atom chip = chip_node
     weave_background(e, chip, "#6C63FF")
     weave_corner_radius(e, chip, 8)
     weave_padding(e, chip, 8, 4)
@@ -94,6 +102,7 @@ pulse app_build(e: mut_ref Fusion) {
     fusion_add(e, taps_row, fusion_spacer_weight(e, 1))
     count_label = fusion_vision(e, "0")
     weave_font_scale(e, count_label, 2)
+    weave_width(e, count_label, 72)
     weave_foreground(e, count_label, "#00E5C7")
     fusion_add(e, taps_row, count_label)
     atom tap_btn = fusion_trigger(e, "TAP BUTTON", ACTION_TAP)
@@ -125,6 +134,18 @@ pulse app_build(e: mut_ref Fusion) {
     weave_weight(e, tog, 1)
     weave_a11y_label(e, tog, "Animation")
     fusion_add(e, toggle_row, tog)
+    atom orb_track = fusion_orbit_h(e)
+    weave_width(e, orb_track, 44)
+    weave_height(e, orb_track, 16)
+    weave_align(e, orb_track, FUSION_CENTER)
+    fusion_add(e, toggle_row, orb_track)
+    orb_node = fusion_signal(e)
+    weave_background(e, orb_node, "#00E5C7")
+    weave_corner_radius(e, orb_node, 8)
+    weave_width(e, orb_node, 16)
+    weave_height(e, orb_node, 16)
+    weave_a11y_label(e, orb_node, "Animation strand indicator")
+    fusion_add(e, orb_track, orb_node)
     state_label = fusion_vision(e, "ON")
     weave_foreground(e, state_label, "#00E5C7")
     fusion_add(e, toggle_row, state_label)
@@ -1001,7 +1022,7 @@ pulse app_build(e: mut_ref Fusion) {
     jpeg_bytes += fusion_byte_str(255)
     jpeg_bytes += fusion_byte_str(217)
     atom jpeg_ok = fusion_jpeg_decode(e, jpeg_bytes)
-    atom jpeg_node = fusion_image_decoded(e)
+    jpeg_node = fusion_image_decoded(e)
     weave_size(e, jpeg_node, 84, 84)
     weave_corner_radius(e, jpeg_node, 12)
     weave_shadow(e, jpeg_node, 0, 5, 12, 130)
@@ -1040,6 +1061,8 @@ pulse app_build(e: mut_ref Fusion) {
     fps_label = fusion_vision(e, "FPS --")
     weave_foreground(e, fps_label, "#7DE8A8")
     weave_align(e, fps_label, FUSION_CENTER)
+    weave_width(e, fps_label, 216)
+    weave_height(e, fps_label, 16)
     fusion_add(e, root, fps_label)
 }
 
@@ -1061,18 +1084,57 @@ pulse app_drain(e: mut_ref Fusion) {
     }
     if pct >= 0 {
         slider_pct = pct
-        fusion_set_image_seed(e, image_node, pct / 17)
+        fusion_set_image_hue(e, image_node, pct * 360 / 100)
+        fusion_set_image_hue(e, jpeg_node, pct * 360 / 100)
     }
 }
 
 // One frame: tick animation, absorb events, refresh flux-bound
 // labels, paint the display list. Returns the DL command count.
+// Strand animation, visible proof: while Animation is ON the
+// SDF chip swings -14..+14 degrees and the orb beside the toggle
+// slides across its reserved track, ping-pong every 800ms on
+// the injected clock. OFF stops the strands and restores the
+// rest pose immediately (previously the toggle only flipped
+// the ON/OFF label and nothing on screen moved).
+pulse app_animate(e: mut_ref Fusion, now_ms: int) {
+    if anim_on == 0 {
+        if anim_next_ms != -1 {
+            anim_next_ms = -1
+            fusion_anim_stop(e, chip_node)
+            fusion_anim_stop(e, orb_node)
+            e.rotate_cdeg[chip_node] = 0 - 800
+            e.offset_x[orb_node] = 0
+        }
+        return
+    }
+    if anim_next_ms == -1 { anim_next_ms = 0 }
+    if now_ms < anim_next_ms { return }
+    if anim_phase == 0 {
+        fusion_strand(e, chip_node, FUSION_PROP_ROTATE, 0.0 - 1400.0, 1400.0, 800, FUSION_EASE_IN_OUT)
+        fusion_strand(e, orb_node, FUSION_PROP_OFFSET_X, 0.0, 28.0, 800, FUSION_EASE_IN_OUT)
+        anim_phase = 1
+    } else {
+        fusion_strand(e, chip_node, FUSION_PROP_ROTATE, 1400.0, 0.0 - 1400.0, 800, FUSION_EASE_IN_OUT)
+        fusion_strand(e, orb_node, FUSION_PROP_OFFSET_X, 28.0, 0.0, 800, FUSION_EASE_IN_OUT)
+        anim_phase = 0
+    }
+    anim_next_ms = now_ms + 800
+}
+
 pulse app_frame(e: mut_ref Fusion, now_ms: int) -> int {
     fusion_tick(e, now_ms)
+    app_animate(e, now_ms)
     app_drain(e)
     if shown_count != tap_count {
         shown_count = tap_count
-        fusion_set_text(e, count_label, f"{tap_count}")
+        // Right-align inside the fixed 4-digit box (monospace
+        // font): digit count changes never shift or overlap.
+        shadow count_text = f"{tap_count}"
+        if tap_count < 1000 { count_text = f" {tap_count}" }
+        if tap_count < 100 { count_text = f"  {tap_count}" }
+        if tap_count < 10 { count_text = f"   {tap_count}" }
+        fusion_set_text(e, count_label, count_text)
     }
     if shown_pct != slider_pct {
         shown_pct = slider_pct
@@ -1096,6 +1158,12 @@ pulse app_set_fps(e: mut_ref Fusion, fps: int, ms10: int, cmds: int) {
 pulse app_field_focused(e: ref Fusion) -> int {
     if e.focus == field_node { return 1 }
     return 0
+}
+
+// The Java editor overlay took focus (user tapped the field):
+// mirror it into the engine so IME text lands in the field.
+pulse app_focus_field(e: mut_ref Fusion) {
+    if field_node >= 0 { e.focus = field_node }
 }
 
 pulse app_unfocus(e: mut_ref Fusion) {
@@ -1149,82 +1217,6 @@ pulse app_key(e: mut_ref Fusion, code: int) -> int {
     atom handled = fusion_key(e, code)
     app_drain(e)
     return handled
-}
-
-// ------------------------------------------------------------ keyboard
-// On-screen keyboard as its own engine scene -- the fallback
-// when the Java system-IME bridge is unavailable. Trigger
-// action ids ARE the key codes.
-pulse app_build_keyboard(e: mut_ref Fusion) {
-    atom root = fusion_orbit(e)
-    weave_background(e, root, "#14142A")
-    weave_align(e, root, FUSION_STRETCH)
-    weave_padding(e, root, 8, 8)
-    weave_gap(e, root, 6)
-    fusion_set_root(e, root)
-    app_kb_row(e, root, "ABCDEFGHIJ")
-    app_kb_row(e, root, "KLMNOPQRST")
-    atom row3 = fusion_orbit_h(e)
-    weave_gap(e, row3, 6)
-    weave_align(e, row3, FUSION_STRETCH)
-    fusion_add(e, root, row3)
-    shadow i = 0
-    while i < 6 {
-        atom ch = fusion_byte_str(85 + i)
-        atom key = fusion_trigger(e, ch, 85 + i)
-        app_kb_style(e, key, 1)
-        fusion_add(e, row3, key)
-        i += 1
-    }
-    atom del = fusion_trigger(e, "DEL", 8)
-    app_kb_style(e, del, 4)
-    fusion_add(e, row3, del)
-    atom row4 = fusion_orbit_h(e)
-    weave_gap(e, row4, 6)
-    weave_align(e, row4, FUSION_STRETCH)
-    fusion_add(e, root, row4)
-    atom space = fusion_trigger(e, "SPACE", 32)
-    app_kb_style(e, space, 7)
-    fusion_add(e, row4, space)
-    atom done = fusion_trigger(e, "DONE", 13)
-    app_kb_style(e, done, 3)
-    weave_background(e, done, "#0E6E63")
-    fusion_add(e, row4, done)
-}
-
-pulse app_kb_style(e: mut_ref Fusion, key: int, weight: int) {
-    weave_background(e, key, "#23233C")
-    weave_corner_radius(e, key, 6)
-    weave_padding(e, key, 0, 10)
-    weave_weight(e, key, weight)
-}
-
-pulse app_kb_row(e: mut_ref Fusion, root: int, letters: str) {
-    atom row = fusion_orbit_h(e)
-    weave_gap(e, row, 6)
-    weave_align(e, row, FUSION_STRETCH)
-    fusion_add(e, root, row)
-    shadow i = 0
-    while i < letters.len() {
-        atom code = cast(letters.byte_at(i), int)
-        atom key = fusion_trigger(e, fusion_byte_str(code), code)
-        app_kb_style(e, key, 1)
-        fusion_add(e, row, key)
-        i += 1
-    }
-}
-
-// Returns the tapped key code, or -1. kind: 0 down, 2 up.
-pulse app_keyboard_pointer(e: mut_ref Fusion, kind: int, px: int, py: int) -> int {
-    if kind == 0 { fusion_pointer_down(e, px, py) }
-    if kind == 2 { fusion_pointer_up(e, px, py) }
-    atom ev = fusion_poll_event(e)
-    if ev != -1 { return ev }
-    return -1
-}
-
-pulse app_keyboard_frame(e: mut_ref Fusion) -> int {
-    return fusion_render_dl(e, fusion_color("#14142A"))
 }
 
 pulse main() -> int {

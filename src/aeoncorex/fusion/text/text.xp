@@ -4,10 +4,10 @@
 // font cell, word-aware line counting for wrap mode, drawing glyph
 // runs, and painting a node's text inside its box (wrap / ellipsis /
 // clip, align-aware, never outside the node rect). The glyph table
-// itself stays in generated src/font.xp.
-// Depends on: src/core.xp (state, fusion_byte_str), src/font.xp
+// itself stays in generated src/aeoncorex/fusion/font/font.xp.
+// Depends on: src/aeoncorex/fusion/core/core.xp (state, fusion_byte_str), src/aeoncorex/fusion/font/font.xp
 // (FUSION_FONT_W/H/SS, fusion_font_cov), and fusion_set_pixel in
-// src/render.xp as the pixel sink (render in turn calls
+// src/aeoncorex/fusion/render/render.xp as the pixel sink (render in turn calls
 // fusion_paint_text / fusion_draw_text: text and render are the one
 // mutually-referencing pair, joined at that pixel sink).
 // Public API: fusion_text_w, fusion_text_h, fusion_text_lines
@@ -15,7 +15,7 @@
 // Module map + canonical build list: src/MODULES.md.
 
 pulse fusion_text_w(e: ref Fusion, id: int) -> int {
-    return fusion_cluster_count(e.text[id]) * FUSION_FONT_W * e.font_scale[id]
+    return fusion_text_units(e.text[id]) * FUSION_FONT_W * e.font_scale[id]
 }
 
 pulse fusion_text_h(e: ref Fusion, id: int) -> int {
@@ -39,13 +39,20 @@ pulse fusion_text_lines(e: ref Fusion, id: int, avail_w: int) -> int {
             i += 1
         } else {
             shadow wlen = 0
-            while i + wlen < e.text[id].len() {
-                atom c2 = cast(e.text[id].byte_at(i + wlen), int)
+            shadow wbytes = 0
+            while i + wbytes < e.text[id].len() {
+                atom c2 = cast(e.text[id].byte_at(i + wbytes), int)
                 if c2 == 32 { break }
                 if c2 == 10 { break }
-                wlen += 1
+                if fusion_utf8_cp(e.text[id], i + wbytes) >= 128 {
+                    wlen = wlen + 2
+                } else {
+                    wlen = wlen + 1
+                }
+                wbytes = fusion_cluster_end(e.text[id], i + wbytes) - i
             }
             if wlen == 0 { wlen = 1 }
+            if wbytes == 0 { wbytes = 1 }
             if col > 0 {
                 if col + 1 + wlen > per { lines = lines + 1
                     col = 0 }
@@ -57,7 +64,7 @@ pulse fusion_text_lines(e: ref Fusion, id: int, avail_w: int) -> int {
             }
             col = col + take
             if col > 0 { col = col + 1 }
-            i = i + wlen
+            i = i + wbytes
             if i < e.text[id].len() {
                 if cast(e.text[id].byte_at(i), int) == 32 { i += 1 }
             }
@@ -67,7 +74,7 @@ pulse fusion_text_lines(e: ref Fusion, id: int, avail_w: int) -> int {
 }
 
 // ============================================================ glyph runs
-// Anti-aliased text: the atlas (src/font.xp) holds 2x supersampled
+// Anti-aliased text: the atlas (src/aeoncorex/fusion/font/font.xp) holds 2x supersampled
 // 4-bit coverage per glyph. GPU path emits ONE quad per glyph cell
 // (FUSION_DL_GLYPH, seed = char code); the shell samples the atlas
 // texture with linear filtering, so text is smooth at any scale
@@ -82,26 +89,31 @@ pulse fusion_draw_text(e: mut_ref Fusion, x: int, y: int, text: str, scale: int,
     // shaped atlas lands (honest placeholder, correct metrics).
     atom shown = fusion_visual_order(text)
     if e.dl_on == 1 {
+        // One command per cluster: ASCII from the static atlas,
+        // non-ASCII as FUSION_DL_TEXT carrying the cluster UTF-8
+        // for the shell's HarfBuzz-shaped dynamic atlas. Advance
+        // is fusion_text_units (non-ASCII cluster = 2 cells).
         shadow gi = 0
         shadow cell = 0
-        shadow join_next = 0
         while gi < shown.len() {
+            atom gend = fusion_cluster_end(shown, gi)
             atom cp = fusion_utf8_cp(shown, gi)
-            if fusion_is_combining(cp) == 0 {
-                if join_next == 1 {
-                    join_next = 0
-                } else {
-                    shadow seed = cp
-                    if seed > 126 { seed = 63 }
-                    if seed != 32 {
-                        fusion_dl_emit(e, FUSION_DL_GLYPH, x + cell * FUSION_FONT_W * scale, y, FUSION_FONT_W * scale, FUSION_FONT_H * scale, 0, color, color, alpha, seed)
-                    }
-                    cell = cell + 1
-                }
+            shadow cluster = ""
+            shadow bi = gi
+            while bi < gend {
+                cluster += fusion_byte_str(cast(shown.byte_at(bi), int))
+                bi += 1
             }
-            if fusion_is_virama(cp) == 1 { join_next = 1 }
-            if cp == 8205 { join_next = 1 }
-            gi = gi + fusion_utf8_len(shown, gi)
+            if cp < 128 {
+                if cp != 32 {
+                    fusion_dl_emit(e, FUSION_DL_GLYPH, x + cell * FUSION_FONT_W * scale, y, FUSION_FONT_W * scale, FUSION_FONT_H * scale, 0, color, color, alpha, cp)
+                }
+                cell = cell + 1
+            } else {
+                fusion_dl_emit_text(e, x + cell * FUSION_FONT_W * scale, y, FUSION_FONT_W * 2 * scale, FUSION_FONT_H * scale, color, alpha, cluster)
+                cell = cell + 2
+            }
+            gi = gend
         }
         return
     }
@@ -120,6 +132,7 @@ pulse fusion_draw_text(e: mut_ref Fusion, x: int, y: int, text: str, scale: int,
                     cjoin = 0
                 } else {
                     codes.push(ccp)
+                    if ccp >= 128 { codes.push(0) }
                 }
             }
             if fusion_is_virama(ccp) == 1 { cjoin = 1 }
@@ -155,6 +168,7 @@ pulse fusion_draw_text(e: mut_ref Fusion, x: int, y: int, text: str, scale: int,
                                     atom cell2 = fusion_floor_int(lx / cast(FUSION_FONT_W * scale, float))
                                     atom code2 = codes[cell2]
                                     if code2 < 128 {
+                                        if code2 >= 32 {
                                         if code2 != 32 {
                                             shadow gx = (lx - cast(cell2 * FUSION_FONT_W * scale, float)) / cast(scale, float)
                                             shadow gy = ly / cast(scale, float)
@@ -164,6 +178,7 @@ pulse fusion_draw_text(e: mut_ref Fusion, x: int, y: int, text: str, scale: int,
                                             if cov2 > 0 {
                                                 fusion_set_pixel(e, px2, py2, color, alpha * cov2 / 15)
                                             }
+                                        }
                                         }
                                     } else {
                                         // Tofu outline in local space.
@@ -224,9 +239,12 @@ pulse fusion_draw_text(e: mut_ref Fusion, x: int, y: int, text: str, scale: int,
                     row += 1
                 }
             } else {
-                // Tofu box: 1px outline inset in the cell.
+                // Oracle tofu box (2 cells wide, matching shaped
+                // advance): the GPU shell draws the real shaped
+                // glyph from its dynamic atlas; the oracle has no
+                // font rasteriser, so it marks the cluster extent.
                 shadow bx = x + cell2 * FUSION_FONT_W * scale
-                shadow bw = FUSION_FONT_W * scale
+                shadow bw = FUSION_FONT_W * 2 * scale
                 shadow bh = FUSION_FONT_H * scale
                 shadow t = 0
                 while t < bw {
@@ -241,7 +259,7 @@ pulse fusion_draw_text(e: mut_ref Fusion, x: int, y: int, text: str, scale: int,
                     t2 += 1
                 }
             }
-            cell2 = cell2 + 1
+            if code < 128 { cell2 = cell2 + 1 } else { cell2 = cell2 + 2 }
         }
         if fusion_is_virama(code) == 1 { join2 = 1 }
         if code == 8205 { join2 = 1 }
@@ -269,6 +287,9 @@ pulse fusion_paint_text(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha: int
     atom text = e.text[id]
     if e.text_overflow[id] == FUSION_TEXT_WRAP {
         if e.kind[id] == FUSION_VISION {
+            // Cluster/unit-aware wrap: col counts font cells
+            // (non-ASCII cluster = 2), breaks only at cluster
+            // boundaries -- byte counting cut Bangla mid-UTF-8.
             shadow line = 0
             shadow i = 0
             while i < text.len() {
@@ -279,9 +300,13 @@ pulse fusion_paint_text(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha: int
                     atom code = cast(text.byte_at(i), int)
                     if code == 10 { break }
                     if code == 32 { last_space = i }
-                    if col >= per { break }
-                    col = col + 1
-                    i += 1
+                    shadow step = 1
+                    if fusion_utf8_cp(text, i) >= 128 { step = 2 }
+                    if col + step > per {
+                        if col > 0 { break }
+                    }
+                    col = col + step
+                    i = fusion_cluster_end(text, i)
                 }
                 shadow end = i
                 if i < text.len() {
@@ -299,11 +324,11 @@ pulse fusion_paint_text(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha: int
                     j += 1
                 }
                 shadow tx = nx + e.pad_x[id]
-                if e.align[id] == FUSION_CENTER { tx = nx + (e.w[id] - line_text.len() * cw) / 2 }
-                if e.align[id] == FUSION_END { tx = nx + e.w[id] - e.pad_x[id] - line_text.len() * cw }
+                if e.align[id] == FUSION_CENTER { tx = nx + (e.w[id] - fusion_text_units(line_text) * cw) / 2 }
+                if e.align[id] == FUSION_END { tx = nx + e.w[id] - e.pad_x[id] - fusion_text_units(line_text) * cw }
                 fusion_draw_text(e, tx, ny + e.pad_y[id] + line * lh, line_text, e.font_scale[id], e.fg[id], alpha)
                 line = line + 1
-                if i <= start { i = start + 1 }
+                if i <= start { i = fusion_cluster_end(text, start) }
             }
             e.clip_x = saved_x
             e.clip_y = saved_y
@@ -314,22 +339,34 @@ pulse fusion_paint_text(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha: int
     }
     shadow shown = text
     if e.text_overflow[id] == FUSION_TEXT_ELLIPSIS {
-        if text.len() > per {
+        // Units, not bytes: byte truncation cut Bangla clusters
+        // mid-UTF-8 (the ????? / mangled-cluster bug).
+        if fusion_text_units(text) > per {
             shown = ""
             shadow keep = per - 3
             if keep < 0 { keep = 0 }
             shadow j = 0
-            while j < keep {
-                shown += fusion_byte_str(cast(text.byte_at(j), int))
-                j += 1
+            shadow used = 0
+            while j < text.len() {
+                atom cend = fusion_cluster_end(text, j)
+                shadow step = 1
+                if fusion_utf8_cp(text, j) >= 128 { step = 2 }
+                if used + step > keep { break }
+                shadow bi = j
+                while bi < cend {
+                    shown += fusion_byte_str(cast(text.byte_at(bi), int))
+                    bi += 1
+                }
+                used = used + step
+                j = cend
             }
             if per >= 3 { shown += "..." }
         }
     }
-    shadow tx2 = nx + (e.w[id] - shown.len() * cw) / 2
+    shadow tx2 = nx + (e.w[id] - fusion_text_units(shown) * cw) / 2
     if e.kind[id] == FUSION_VISION {
         if e.align[id] == FUSION_START { tx2 = nx + e.pad_x[id] }
-        if e.align[id] == FUSION_END { tx2 = nx + e.w[id] - e.pad_x[id] - shown.len() * cw }
+        if e.align[id] == FUSION_END { tx2 = nx + e.w[id] - e.pad_x[id] - fusion_text_units(shown) * cw }
     }
     fusion_draw_text(e, tx2, ny + (e.h[id] - lh) / 2, shown, e.font_scale[id], e.fg[id], alpha)
     e.clip_x = saved_x
@@ -498,4 +535,66 @@ pulse fusion_visual_order(text: str) -> str {
         }
     }
     return out
+}
+
+// Byte index just past the cluster starting at i: base +
+// combining marks + virama/ZWJ-linked consonants (and their
+// marks) form one shaped cluster.
+pulse fusion_cluster_end(text: str, i: int) -> int {
+    shadow j = i + fusion_utf8_len(text, i)
+    shadow join_next = 0
+    atom first = fusion_utf8_cp(text, i)
+    if fusion_is_virama(first) == 1 { join_next = 1 }
+    if first == 8205 { join_next = 1 }
+    while j < text.len() {
+        atom cp = fusion_utf8_cp(text, j)
+        if fusion_is_combining(cp) == 1 {
+            j = j + fusion_utf8_len(text, j)
+            if fusion_is_virama(cp) == 1 { join_next = 1 }
+            if cp == 8205 { join_next = 1 }
+        } else {
+            if join_next == 1 {
+                join_next = 0
+                j = j + fusion_utf8_len(text, j)
+                if fusion_is_virama(cp) == 1 { join_next = 1 }
+            } else {
+                return j
+            }
+        }
+    }
+    return j
+}
+
+// Advance width in font cells: ASCII cluster 1 cell, non-ASCII
+// (shaped) cluster 2 cells -- Bangla glyphs are wider than the
+// 9px mono cell and squeezing them into one cell is unreadable.
+pulse fusion_text_units(text: str) -> int {
+    shadow units = 0
+    shadow i = 0
+    while i < text.len() {
+        if fusion_utf8_cp(text, i) < 128 {
+            units = units + 1
+        } else {
+            units = units + 2
+        }
+        i = fusion_cluster_end(text, i)
+    }
+    return units
+}
+
+// Units of clusters starting before byte `caret` (caret geometry
+// for UTF-8 text: caret is a byte index, pixels are units*cw).
+pulse fusion_text_units_prefix(text: str, caret: int) -> int {
+    shadow units = 0
+    shadow i = 0
+    while i < text.len() {
+        if i >= caret { return units }
+        if fusion_utf8_cp(text, i) < 128 {
+            units = units + 1
+        } else {
+            units = units + 2
+        }
+        i = fusion_cluster_end(text, i)
+    }
+    return units
 }

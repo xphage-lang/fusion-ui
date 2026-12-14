@@ -7,9 +7,9 @@
 // states, one-frame render, and PPM/PNG screenshot output. Future
 // GLES/Vulkan backends consume the same tree as a display list and
 // must match these pixels.
-// Depends on: src/core.xp, src/text.xp (fusion_draw_text,
-// fusion_paint_text), src/layout.xp (fusion_layout, called by
-// fusion_render), src/input.xp (slider track/thumb geometry).
+// Depends on: src/aeoncorex/fusion/core/core.xp, src/aeoncorex/fusion/text/text.xp (fusion_draw_text,
+// fusion_paint_text), src/aeoncorex/fusion/layout/layout.xp (fusion_layout, called by
+// fusion_render), src/aeoncorex/fusion/input/input.xp (slider track/thumb geometry).
 // Public API: fusion_render, fusion_pixel, fusion_save_ppm,
 // fusion_save_png. Internal: fusion_blend, fusion_set_pixel,
 // fusion_fill_rounded, fusion_shade, fusion_clip_to, fusion_paint_*,
@@ -140,6 +140,7 @@ pulse fusion_dl_emit(e: mut_ref Fusion, kind: int, x: int, y: int, w: int, h: in
     e.dl_color2.push(color2)
     e.dl_alpha.push(alpha)
     e.dl_seed.push(seed)
+    e.dl_text.push("")
     e.dl_clip_x.push(e.clip_x)
     e.dl_clip_y.push(e.clip_y)
     e.dl_clip_w.push(e.clip_w)
@@ -150,6 +151,17 @@ pulse fusion_dl_emit(e: mut_ref Fusion, kind: int, x: int, y: int, w: int, h: in
     e.dl_md.push(e.xf_d)
     e.dl_mtx.push(e.xf_tx)
     e.dl_mty.push(e.xf_ty)
+}
+
+// Shaped-cluster command: same rect/colour contract as dl_emit,
+// plus the cluster UTF-8 in dl_text for the shell's dynamic
+// shaped-glyph atlas (FUSION_DL_TEXT).
+pulse fusion_dl_emit_text(e: mut_ref Fusion, x: int, y: int, w: int, h: int, color: int, alpha: int, cluster: str) {
+    atom before = e.dl_kind.len()
+    fusion_dl_emit(e, FUSION_DL_TEXT, x, y, w, h, 0, color, color, alpha, 0)
+    if e.dl_kind.len() > before {
+        e.dl_text[e.dl_text.len() - 1] = cluster
+    }
 }
 
 // Signed distance from point (px, py) to a rounded rect: negative
@@ -379,15 +391,15 @@ pulse fusion_paint_text_field(e: mut_ref Fusion, id: int, nx: int, ny: int, alph
         if e.ime_active == 1 {
             if e.focus == id {
                 // Composition underline under the preedit run.
-                atom pre_x = nx + e.pad_x[id] - e.text_scroll[id] + fusion_cluster_count(e.text[id]) * cw
-                atom pre_w = fusion_cluster_count(e.ime_preedit) * cw
+                atom pre_x = nx + e.pad_x[id] - e.text_scroll[id] + fusion_text_units(e.text[id]) * cw
+                atom pre_w = fusion_text_units(e.ime_preedit) * cw
                 fusion_fill_rounded(e, pre_x, ny + e.h[id] - 5, pre_w, 2, 0, fusion_color("#8B84FF"), alpha)
             }
         }
     }
     if e.focus == id {
         if (e.now_ms / 500) % 2 == 0 {
-            atom caret_x = nx + e.pad_x[id] + e.caret[id] * cw - e.text_scroll[id]
+            atom caret_x = nx + e.pad_x[id] + fusion_text_units_prefix(e.text[id], e.caret[id]) * cw - e.text_scroll[id]
             fusion_fill_rounded(e, caret_x, ny + 6, 2, e.h[id] - 12, 0, e.fg[id], alpha)
         }
     }
@@ -469,6 +481,24 @@ pulse fusion_image_color_a(seed: int) -> int {
     return fusion_color("#00B8D4")
 }
 
+// HSV -> packed colour, integer math: hue degrees (wraps),
+// saturation/value 0..255. Used by the smooth image hue.
+pulse fusion_hsv_color(hue: int, sat: int, val: int) -> int {
+    shadow h = hue % 360
+    if h < 0 { h = h + 360 }
+    atom sector = h / 60
+    atom frac = h % 60
+    atom p = val * (255 - sat) / 255
+    atom q = val * (255 - sat * frac / 60) / 255
+    atom t = val * (255 - sat * (60 - frac) / 60) / 255
+    if sector == 0 { return fusion_rgb(val, t, p) }
+    if sector == 1 { return fusion_rgb(q, val, p) }
+    if sector == 2 { return fusion_rgb(p, val, t) }
+    if sector == 3 { return fusion_rgb(p, q, val) }
+    if sector == 4 { return fusion_rgb(t, p, val) }
+    return fusion_rgb(val, p, q)
+}
+
 pulse fusion_image_color_b(seed: int) -> int {
     atom s = fusion_seed_mod(seed, 6)
     if s == 0 { return fusion_color("#00D4FF") }
@@ -490,6 +520,14 @@ pulse fusion_lerp_color(a: int, b: int, t: int) -> int {
 // Image: diagonal gradient between the seeded palette pair with an
 // 8px checker pattern (phase also seeded) darkening alternate
 // cells, clipped to the rounded rect.
+// Multiply a packed pixel by a packed tint (decoded-image hue).
+pulse fusion_tint_pixel(pix: int, tint: int) -> int {
+    atom r = ((pix >> 24) & 255) * ((tint >> 24) & 255) / 255
+    atom g = ((pix >> 16) & 255) * ((tint >> 16) & 255) / 255
+    atom b = ((pix >> 8) & 255) * ((tint >> 8) & 255) / 255
+    return fusion_rgb(r, g, b)
+}
+
 pulse fusion_paint_image(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha: int) {
     if e.bg[id] >= 0 {
         fusion_fill_rounded(e, nx, ny, e.w[id], e.h[id], e.radius[id], e.bg[id], alpha)
@@ -497,10 +535,14 @@ pulse fusion_paint_image(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha: in
     atom seed = e.value_i[id]
     if seed == -2 {
         // Decoded asset (PNG/JPEG/BMP): texture quad on the GPU
-        // path, nearest-neighbour sample in the oracle.
+        // path, nearest-neighbour sample in the oracle. The hue
+        // slider tints it too (white = untinted), so no image
+        // box stays frozen while the slider moves.
+        shadow tint = 0xFFFFFFFF
+        if e.hue_i[id] >= 0 { tint = fusion_hsv_color(e.hue_i[id], 220, 255) }
         if e.img_w > 0 {
             if e.dl_on == 1 {
-                fusion_dl_emit(e, FUSION_DL_IMAGE, nx, ny, e.w[id], e.h[id], e.radius[id], 0xFFFFFFFF, 0xFFFFFFFF, alpha, seed)
+                fusion_dl_emit(e, FUSION_DL_IMAGE, nx, ny, e.w[id], e.h[id], e.radius[id], tint, tint, alpha, seed)
                 return
             }
             if e.xf_on == 1 {
@@ -528,7 +570,7 @@ pulse fusion_paint_image(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha: in
                                             atom sx3 = fusion_clamp(cast(lx3 * cast(e.img_w, float) / cast(fusion_max(e.w[id], 1), float), int), 0, e.img_w - 1)
                                             atom sy3 = fusion_clamp(cast(ly3 * cast(e.img_h, float) / cast(fusion_max(e.h[id], 1), float), int), 0, e.img_h - 1)
                                             atom pix3 = e.img_pixels[sy3 * e.img_w + sx3]
-                                            fusion_set_pixel(e, px3, py3, pix3, alpha * (pix3 & 255) / 255)
+                                            fusion_set_pixel(e, px3, py3, fusion_tint_pixel(pix3, tint), alpha * (pix3 & 255) / 255)
                                         }
                                     }
                                 }
@@ -547,7 +589,7 @@ pulse fusion_paint_image(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha: in
                     atom sx = lx2 * e.img_w / fusion_max(e.w[id], 1)
                     atom sy = ly2 * e.img_h / fusion_max(e.h[id], 1)
                     atom pix = e.img_pixels[sy * e.img_w + sx]
-                    fusion_set_pixel(e, nx + lx2, ny + ly2, pix, alpha * (pix & 255) / 255)
+                    fusion_set_pixel(e, nx + lx2, ny + ly2, fusion_tint_pixel(pix, tint), alpha * (pix & 255) / 255)
                     lx2 += 1
                 }
                 ly2 += 1
@@ -555,8 +597,12 @@ pulse fusion_paint_image(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha: in
             return
         }
     }
-    atom col_a = fusion_image_color_a(seed)
-    atom col_b = fusion_image_color_b(seed)
+    shadow col_a = fusion_image_color_a(seed)
+    shadow col_b = fusion_image_color_b(seed)
+    if e.hue_i[id] >= 0 {
+        col_a = fusion_hsv_color(e.hue_i[id], 220, 255)
+        col_b = fusion_hsv_color(e.hue_i[id] + 50, 255, 230)
+    }
     if e.dl_on == 1 {
         fusion_dl_emit(e, FUSION_DL_GRADIENT, nx, ny, e.w[id], e.h[id], e.radius[id], col_a, col_b, alpha, seed)
         return
@@ -666,8 +712,11 @@ pulse fusion_paint_fade(e: mut_ref Fusion, x: int, y: int, w: int, h: int, color
                         if lx2 < cast(w, float) {
                             if ly2 >= 0.0 {
                                 if ly2 < cast(h, float) {
-                                    shadow a2 = cast(alpha, float) * (1.0 - ly2 / cast(h, float))
-                                    if dir == 1 { a2 = cast(alpha, float) * ly2 / cast(h, float) }
+                                    shadow f2 = 1.0 - ly2 / cast(h, float)
+                                    if dir == 1 { f2 = ly2 / cast(h, float) }
+                                    f2 = f2 * 1.6
+                                    if f2 > 1.0 { f2 = 1.0 }
+                                    shadow a2 = cast(alpha, float) * f2
                                     fusion_set_pixel(e, px2, py2, color, cast(a2 + 0.5, int))
                                 }
                             }
@@ -682,8 +731,9 @@ pulse fusion_paint_fade(e: mut_ref Fusion, x: int, y: int, w: int, h: int, color
     }
     shadow py = 0
     while py < h {
-        shadow a = alpha * (h - py) / h
-        if dir == 1 { a = alpha * py / h }
+        shadow a = alpha * (h - py) * 8 / (h * 5)
+        if dir == 1 { a = alpha * py * 8 / (h * 5) }
+        if a > alpha { a = alpha }
         shadow px = 0
         while px < w {
             fusion_set_pixel(e, x + px, y + py, color, a)
@@ -843,6 +893,7 @@ pulse fusion_render_dl(e: mut_ref Fusion, background: int) -> int {
     e.dl_color2 = spawn Vec<int> { }
     e.dl_alpha = spawn Vec<int> { }
     e.dl_seed = spawn Vec<int> { }
+    e.dl_text = spawn Vec<str> { }
     e.dl_clip_x = spawn Vec<int> { }
     e.dl_clip_y = spawn Vec<int> { }
     e.dl_clip_w = spawn Vec<int> { }

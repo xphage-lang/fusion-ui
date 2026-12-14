@@ -5,7 +5,8 @@
 # transpiler emits one C++ TU, the thin GLES3 shell
 # (app/src/main/cpp/shell.cpp.inc) is appended to it, and the
 # result + the XPhage runtime (xprt.c) cross-compile per ABI.
-# The one Java file (FusionActivity: system IME editor +
+# The one Java file (FusionActivity: regular Activity +
+# GLSurfaceView + real EditText system IME editor +
 # AccessibilityNodeProvider bridge, no UI logic) compiles with
 # javac + d8 into classes.dex -- still no Gradle.
 # Needs: $XPHAGE compiler binary (default: sibling checkout build)
@@ -37,15 +38,14 @@ NDK="$ANDROID_HOME/ndk/27.2.12479018"
 BT="$ANDROID_HOME/build-tools/34.0.0"
 PLATFORM_JAR="$ANDROID_HOME/platforms/android-34/android.jar"
 CLANG_DIR="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
-GLUE="$NDK/sources/android/native_app_glue"
 API=24
-OUT="fusion-ui-proof.apk"
+OUT="${OUT:-fusion-ui-proof.apk}"
 WORK="build"
 KEYSTORE="debug.keystore"
 
 for p in "$JAVA_HOME/bin/java" "$JAVA_HOME/bin/javac" "$BT/aapt2" \
          "$BT/zipalign" "$BT/apksigner" "$BT/d8" \
-         "$PLATFORM_JAR" "$GLUE/android_native_app_glue.c"; do
+         "$PLATFORM_JAR"; do
     [ -e "$p" ] || { echo "MISSING: $p" >&2; exit 1; }
 done
 
@@ -61,13 +61,21 @@ mkdir -p "$WORK/lib"
 echo "== emitting XPhage app + engine (transpiler)"
 mkdir -p "$WORK/gen"
 ROOT="$(pwd)"
+if [ "${APP_XUI:-0}" = "1" ]; then
+    ENTRY1="$ROOT/app_xui/proof.xui"
+    ENTRY2="$ROOT/app_xui/glue.xp0"
+    echo "== .xui proof scene (compiler-native lowering)"
+else
+    ENTRY1="$ROOT/app_xp/main.xp"
+    ENTRY2=""
+fi
 (cd "$WORK/gen" && "$XPHAGE_BIN" --emit=cpp \
-    "$ROOT/app_xp/main.xp" \
-    "$ROOT/../src/fusion.xp" "$ROOT/../src/font.xp" \
-    "$ROOT/../src/core.xp" "$ROOT/../src/widgets.xp" \
-    "$ROOT/../src/text.xp" "$ROOT/../src/layout.xp" \
-    "$ROOT/../src/input.xp" "$ROOT/../src/animation.xp" \
-    "$ROOT/../src/render.xp")
+    "$ENTRY1" $ENTRY2 \
+    "$ROOT/../src/aeoncorex/fusion/fusion.xp" "$ROOT/../src/aeoncorex/fusion/font/font.xp" \
+    "$ROOT/../src/aeoncorex/fusion/core/core.xp" "$ROOT/../src/aeoncorex/fusion/widgets/widgets.xp" \
+    "$ROOT/../src/aeoncorex/fusion/text/text.xp" "$ROOT/../src/aeoncorex/fusion/layout/layout.xp" \
+    "$ROOT/../src/aeoncorex/fusion/input/input.xp" "$ROOT/../src/aeoncorex/fusion/animation/animation.xp" \
+    "$ROOT/../src/aeoncorex/fusion/render/render.xp")
 # The generated int main is the desktop entry; android_main in the
 # shell is the real one.
 sed 's/^int main(/int xp_unused_main(/' "$WORK/gen/a.out_gen.cpp" > "$WORK/gen/fusion_app.cpp"
@@ -86,17 +94,12 @@ for abi in "${!TARGETS[@]}"; do
     "$CLANG_DIR/${TARGETS[$abi]}-clang" \
         -O2 -fPIC -c "$XPHAGE_REPO/xprt/xprt.c" \
         -o "$WORK/xprt-$abi.o"
-    "$CLANG_DIR/${TARGETS[$abi]}-clang" \
-        -O2 -fPIC -I"$GLUE" -c "$GLUE/android_native_app_glue.c" \
-        -o "$WORK/glue-$abi.o"
     "$CLANG_DIR/${TARGETS[$abi]}-clang++" \
         -O2 -fPIC -shared -std=c++17 -static-libstdc++ \
-        -I"$GLUE" \
         "$WORK/gen/fusion_app.cpp" \
-        "$WORK/glue-$abi.o" \
         "$WORK/xprt-$abi.o" \
         -o "$WORK/lib/$abi/libfusion.so" \
-        -landroid -lEGL -lGLESv3 -llog -lm -ldl
+        -lGLESv3 -llog -lm -ldl
     "$CLANG_DIR/llvm-strip" "$WORK/lib/$abi/libfusion.so"
     ls -lh "$WORK/lib/$abi/libfusion.so"
 done
@@ -113,10 +116,18 @@ ls -lh "$WORK/dex/classes.dex"
 
 # --- 2. Package: aapt2 links the manifest, then add native libs ---
 echo "== packaging APK"
+MANIFEST=app/src/main/AndroidManifest.xml
+if [ "${APP_XUI:-0}" = "1" ]; then
+    MANIFEST="$WORK/AndroidManifest.xml"
+    sed -e 's/android:versionCode="12"/android:versionCode="14"/' \
+        -e 's/android:versionName="0.1.11-proof"/android:versionName="0.1.13-xui-proof"/' \
+        -e 's/android:label="Fusion UI Proof"/android:label="Fusion .xui Proof"/' \
+        app/src/main/AndroidManifest.xml > "$MANIFEST"
+fi
 "$BT/aapt2" link \
     -o "$WORK/unsigned.apk" \
     -I "$PLATFORM_JAR" \
-    --manifest app/src/main/AndroidManifest.xml \
+    --manifest "$MANIFEST" \
     --min-sdk-version "$API" \
     --target-sdk-version 34
 

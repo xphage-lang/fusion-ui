@@ -1,0 +1,58 @@
+// proof.xui -- Fusion Android proof screen, declarative .xui.
+// Compiled by the XPhage compiler itself (native .xui lowering +
+// flux observer), NOT the builder API and NOT tools/xui_compile.py.
+// The thin glue in glue.xp0 only forwards shell frames/pointer
+// into the engine and drains absorb events.
+
+flux count: int = 0
+flux title: str = "Fusion .xui"
+
+fusion FusionProof {
+    Scaffold {
+        top_bar: OrbitH(weave().background("#6C63FF").padding(12, 16)) {
+            Vision(f"{title}").font_scale(2).color("#FFFFFF")
+            Spacer(weight: 1)
+            Vision("GLES3").color("#E6E4FF")
+        }
+        content: Orbit(weave().padding(16, 16).gap(14)
+                            .background("#0D0D1A")) {
+            Vision("TEXT FIELD - GBOARD").color("#A8D8FF")
+            Input("Tap to type - Bangla too") { absorb "name_changed" }
+                .fill_width()
+            Toggle("Animation", true) { absorb "anim_toggled" }
+                .fill_width()
+            Vision("Image hue").color("#A8D8FF")
+            Slider(0, 100, 65) { absorb "hue_changed" }
+                .fill_width()
+            Image(seed: 7).width(328).height(110).corner_radius(12)
+            OrbitH {
+                Trigger("-") { emit "decrement" }
+                Spacer(weight: 1)
+                Vision(f"Count: {count}").font_scale(2)
+                    .color("#FFFFFF")
+                Spacer(weight: 1)
+                Trigger("+") { emit "increment" }
+            }.align(center)
+            Orbit(weave().padding(14, 14).gap(8)
+                          .background("#171736")) {
+                Vision("ENGINE").color("#00E5FF")
+                Vision("Own GPU engine, no JVM").color("#C9C9D6")
+                Vision("No Compose, no HTML").color("#C9C9D6")
+                Vision("Declarative .xui screen").color("#C9C9D6")
+                Vision("flux reactive state").color("#C9C9D6")
+            }
+            OrbitH {
+                Vision("60 FPS target").color("#7DE8A8")
+                Spacer(weight: 1)
+                Vision("XPhage + Fusion").color("#A8A8C8")
+            }
+            Spacer(weight: 1)
+            Vision("FPS --").color("#7DE8A8")
+        }
+    }
+}
+
+absorb "increment" { count = count + 1 }
+absorb "decrement" {
+    if count > 0 { count = count - 1 }
+}

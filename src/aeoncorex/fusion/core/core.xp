@@ -5,7 +5,7 @@
 // animation state), every FUSION_* constant, packed-colour helpers,
 // node-arena primitives (append / attach / set root), and the two
 // extern "C" xprt primitives the engine is allowed to touch.
-// Depends on: src/font.xp only (fusion_new builds the glyph table
+// Depends on: src/aeoncorex/fusion/font/font.xp only (fusion_new builds the glyph table
 // via fusion_font_build). Every other module depends on this one.
 // Public API: Fusion, FUSION_* constants, fusion_new, fusion_rgb,
 // fusion_color, fusion_add, fusion_set_root. Shared-internal (used
@@ -71,11 +71,11 @@ atom FUSION_CENTER: int = 1
 atom FUSION_END: int = 2
 atom FUSION_STRETCH: int = 3
 
-// Display-list command kinds (GPU backend, src/render.xp).
+// Display-list command kinds (GPU backend, src/aeoncorex/fusion/render/render.xp).
 atom FUSION_DL_RECT: int = 0
 atom FUSION_DL_GRADIENT: int = 1
 // One glyph cell quad; dl_seed carries the character code and the
-// shell samples the anti-aliased atlas texture (src/font.xp).
+// shell samples the anti-aliased atlas texture (src/aeoncorex/fusion/font/font.xp).
 atom FUSION_DL_GLYPH: int = 2
 // Vertical edge fade (scroll top/bottom): dl_seed 0 fades out
 // downward, 1 fades out upward. Masks partial rows at the clip
@@ -91,6 +91,13 @@ atom FUSION_DL_SHADOW: int = 4
 // e.img_pixels as a texture and samples it; the software oracle
 // samples the same pixels. dl_seed = -2 (the decoded-image marker).
 atom FUSION_DL_IMAGE: int = 5
+// Shaped text cluster (non-ASCII): dl_text carries the cluster's
+// UTF-8; the shell rasterises it with the platform text stack
+// (Android Paint = HarfBuzz shaping + FreeType rasterisation,
+// system Noto Bengali) into a dynamic glyph-atlas cache texture
+// and samples it. This is what makes Bangla conjuncts/vowel
+// signs render as shaped glyphs instead of '?' (seed 63).
+atom FUSION_DL_TEXT: int = 6
 
 // Strand properties and easings.
 atom FUSION_PROP_ALPHA: int = 0
@@ -186,6 +193,8 @@ forge Fusion {
     step_i: Vec<int>
     caret: Vec<int>
     text_scroll: Vec<int>
+    // Image hue override in degrees 0..359; -1 = seeded palette.
+    hue_i: Vec<int>
     clip_x: int
     clip_y: int
     clip_w: int
@@ -240,6 +249,7 @@ forge Fusion {
     dl_color2: Vec<int>
     dl_alpha: Vec<int>
     dl_seed: Vec<int>
+    dl_text: Vec<str>
     dl_clip_x: Vec<int>
     dl_clip_y: Vec<int>
     dl_clip_w: Vec<int>
@@ -300,7 +310,7 @@ pulse fusion_new(fb_w: int, fb_h: int) -> Fusion {
         value_i: spawn Vec<int> { },
         min_i: spawn Vec<int> { }, max_i: spawn Vec<int> { },
         step_i: spawn Vec<int> { }, caret: spawn Vec<int> { },
-        text_scroll: spawn Vec<int> { },
+        text_scroll: spawn Vec<int> { }, hue_i: spawn Vec<int> { },
         clip_x: 0, clip_y: 0, clip_w: fb_w, clip_h: fb_h, root: -1,
         fb: spawn Vec<int> { }, fb_w: fb_w, fb_h: fb_h,
         font: fusion_font_build(), hover: -1, pressed: -1, focus: -1,
@@ -319,6 +329,7 @@ pulse fusion_new(fb_w: int, fb_h: int) -> Fusion {
         dl_h: spawn Vec<int> { }, dl_radius: spawn Vec<int> { },
         dl_color: spawn Vec<int> { }, dl_color2: spawn Vec<int> { },
         dl_alpha: spawn Vec<int> { }, dl_seed: spawn Vec<int> { },
+        dl_text: spawn Vec<str> { },
         dl_clip_x: spawn Vec<int> { }, dl_clip_y: spawn Vec<int> { },
         dl_clip_w: spawn Vec<int> { }, dl_clip_h: spawn Vec<int> { },
         dl_ma: spawn Vec<float> { }, dl_mb: spawn Vec<float> { },
@@ -377,7 +388,7 @@ pulse fusion_color(hex: str) -> int {
 
 // ============================================================ node arena
 // Append / attach / root: the only pulses that grow the tree.
-// Constructors in src/widgets.xp build on fusion_node.
+// Constructors in src/aeoncorex/fusion/widgets/widgets.xp build on fusion_node.
 pulse fusion_node(e: mut_ref Fusion, kind: int, text: str) -> int {
     atom id = e.kind.len()
     e.kind.push(kind)
@@ -428,6 +439,7 @@ pulse fusion_node(e: mut_ref Fusion, kind: int, text: str) -> int {
     e.step_i.push(1)
     e.caret.push(0)
     e.text_scroll.push(0)
+    e.hue_i.push(-1)
     return id
 }
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate src/font.xp: anti-aliased glyph atlas, ASCII 32..126.
+"""Generate src/aeoncorex/fusion/font/font.xp: anti-aliased glyph atlas, ASCII 32..126.
 
 Rasterised from DejaVu Sans Mono (freely redistributable; see the
 DejaVu license) at 28pt into an 18x32 supersampled cell -- exactly
@@ -85,9 +85,9 @@ def main():
         out.append(f"    t.push({v})")
     out.append("    return t")
     out.append("}")
-    with open("src/font.xp", "w") as fh:
+    with open("src/aeoncorex/fusion/font/font.xp", "w") as fh:
         fh.write("\n".join(out) + "\n")
-    print(f"wrote src/font.xp ({len(values)} packed coverage rows)")
+    print(f"wrote src/aeoncorex/fusion/font/font.xp ({len(values)} packed coverage rows)")
 
 
 if __name__ == "__main__":
