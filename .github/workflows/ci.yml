@@ -1,0 +1,21 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: xphage-lang/setup-xphage@v1
+      - name: Fusion UI tests
+        run: |
+          set -eu
+          xphage --version
+          XPHAGE="$(command -v xphage)" sh tests/run_tests.sh
