@@ -1,0 +1,68 @@
+// animation.xp -- Fusion UI strand tween animation.
+//
+// Responsibility: strand tweens (alpha / offset_x / offset_y;
+// linear, ease-out, ease-in-out) on a deterministic injected clock.
+// The engine never reads wall time, so a frame at t=150ms is
+// reproducible in tests forever; platform shells feed vsync time
+// into fusion_tick.
+// Depends on: src/core.xp only (state, FUSION_PROP_*/FUSION_EASE_*
+// constants, fusion_clamp/fusion_max).
+// Public API: fusion_strand, fusion_tick. Internal: fusion_ease.
+// Module map + canonical build list: src/MODULES.md.
+
+// ============================================================ animation
+// strand tweens on an injected clock: the engine never reads wall
+// time, so a frame at t=150ms is reproducible in tests forever.
+// Platform shells feed vsync time into fusion_tick.
+
+pulse fusion_strand(e: mut_ref Fusion, node: int, prop: int, from: float, to: float, dur_ms: int, easing: int) {
+    e.anim_node.push(node)
+    e.anim_prop.push(prop)
+    e.anim_from.push(from)
+    e.anim_to.push(to)
+    e.anim_start.push(e.now_ms)
+    e.anim_dur.push(fusion_max(dur_ms, 1))
+    e.anim_easing.push(easing)
+}
+
+pulse fusion_ease(easing: int, t: float) -> float {
+    if easing == FUSION_EASE_OUT {
+        atom u = 1.0 - t
+        return 1.0 - u * u * u
+    }
+    if easing == FUSION_EASE_IN_OUT {
+        if t < 0.5 { return 4.0 * t * t * t }
+        atom u = 0.0 - 2.0 * t + 2.0
+        return 1.0 - u * u * u / 2.0
+    }
+    return t
+}
+
+// Advance the clock; returns how many strands are still running.
+pulse fusion_tick(e: mut_ref Fusion, now_ms: int) -> int {
+    e.now_ms = now_ms
+    shadow active = 0
+    shadow i = 0
+    while i < e.anim_node.len() {
+        shadow t = cast(now_ms - e.anim_start[i], float) / cast(e.anim_dur[i], float)
+        if t < 0.0 { t = 0.0 }
+        if t > 1.0 { t = 1.0 }
+        if t < 1.0 { active = active + 1 }
+        atom eased = fusion_ease(e.anim_easing[i], t)
+        atom value = e.anim_from[i] + (e.anim_to[i] - e.anim_from[i]) * eased
+        atom node = e.anim_node[i]
+        if e.anim_prop[i] == FUSION_PROP_ALPHA {
+            e.alpha[node] = fusion_clamp(cast(value * 255.0 + 0.5, int), 0, 255)
+        }
+        if e.anim_prop[i] == FUSION_PROP_OFFSET_X {
+            e.offset_x[node] = cast(value + 0.5, int)
+            if value < 0.0 { e.offset_x[node] = cast(value - 0.5, int) }
+        }
+        if e.anim_prop[i] == FUSION_PROP_OFFSET_Y {
+            e.offset_y[node] = cast(value + 0.5, int)
+            if value < 0.0 { e.offset_y[node] = cast(value - 0.5, int) }
+        }
+        i += 1
+    }
+    return active
+}
