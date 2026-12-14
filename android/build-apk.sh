@@ -5,6 +5,9 @@
 # transpiler emits one C++ TU, the thin GLES3 shell
 # (app/src/main/cpp/shell.cpp.inc) is appended to it, and the
 # result + the XPhage runtime (xprt.c) cross-compile per ABI.
+# The one Java file (FusionActivity: system IME editor +
+# AccessibilityNodeProvider bridge, no UI logic) compiles with
+# javac + d8 into classes.dex -- still no Gradle.
 # Needs: $XPHAGE compiler binary (default: sibling checkout build)
 # and $XPHAGE_REPO for xprt/xprt.c (default: sibling checkout).
 #
@@ -40,7 +43,8 @@ OUT="fusion-ui-proof.apk"
 WORK="build"
 KEYSTORE="debug.keystore"
 
-for p in "$JAVA_HOME/bin/java" "$BT/aapt2" "$BT/zipalign" "$BT/apksigner" \
+for p in "$JAVA_HOME/bin/java" "$JAVA_HOME/bin/javac" "$BT/aapt2" \
+         "$BT/zipalign" "$BT/apksigner" "$BT/d8" \
          "$PLATFORM_JAR" "$GLUE/android_native_app_glue.c"; do
     [ -e "$p" ] || { echo "MISSING: $p" >&2; exit 1; }
 done
@@ -97,6 +101,16 @@ for abi in "${!TARGETS[@]}"; do
     ls -lh "$WORK/lib/$abi/libfusion.so"
 done
 
+# --- 1b. Java bridge -> classes.dex (javac + d8, no Gradle) ---
+echo "== compiling Java bridge (FusionActivity)"
+mkdir -p "$WORK/classes" "$WORK/dex"
+"$JAVA_HOME/bin/javac" -cp "$PLATFORM_JAR" -d "$WORK/classes" \
+    app/src/main/java/org/aeoncorex/fusionui/FusionActivity.java
+"$BT/d8" --lib "$PLATFORM_JAR" --min-api "$API" \
+    --output "$WORK/dex" \
+    $(find "$WORK/classes" -name '*.class' | sort)
+ls -lh "$WORK/dex/classes.dex"
+
 # --- 2. Package: aapt2 links the manifest, then add native libs ---
 echo "== packaging APK"
 "$BT/aapt2" link \
@@ -108,6 +122,7 @@ echo "== packaging APK"
 
 # Native libs stored uncompressed so zipalign -p can page-align them.
 (cd "$WORK" && zip -q -0 -r unsigned.apk lib)
+(cd "$WORK/dex" && zip -q ../unsigned.apk classes.dex)
 
 "$BT/zipalign" -f -p 4 "$WORK/unsigned.apk" "$WORK/aligned.apk"
 
