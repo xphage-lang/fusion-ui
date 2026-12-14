@@ -23,8 +23,50 @@
 
 pulse fusion_layout(e: mut_ref Fusion) {
     if e.root >= 0 {
-        fusion_layout_node(e, e.root, 0, 0, e.fb_w, e.fb_h, e.fb_w, e.fb_h)
+        // Safe-area insets (notch / gesture bar) shrink the root.
+        fusion_layout_node(e, e.root, e.safe_left, e.safe_top,
+            e.fb_w - e.safe_left - e.safe_right,
+            e.fb_h - e.safe_top - e.safe_bottom,
+            e.fb_w - e.safe_left - e.safe_right,
+            e.fb_h - e.safe_top - e.safe_bottom)
     }
+    // Overlays layout after (above) the screen: dialog centred,
+    // sheet docked bottom, menu top-end, toast bottom-centred.
+    shadow i = 0
+    while i < e.overlay_stack.len() {
+        fusion_layout_overlay(e, e.overlay_stack[i])
+        i += 1
+    }
+}
+
+pulse fusion_layout_overlay(e: mut_ref Fusion, id: int) {
+    atom mode = e.value_i[id]
+    if mode == FUSION_OVERLAY_SHEET {
+        fusion_layout_node(e, id, 0, 0, e.fb_w, -1, e.fb_w, e.fb_h)
+        fusion_layout_node(e, id, 0, e.fb_h - e.h[id], e.fb_w, e.h[id], e.fb_w, e.fb_h)
+        return
+    }
+    if mode == FUSION_OVERLAY_MENU {
+        atom w = fusion_min(e.fb_w - 16, 260)
+        fusion_layout_node(e, id, e.fb_w - w - 8, 56, w, -1, w, e.fb_h)
+        return
+    }
+    if mode == FUSION_OVERLAY_TOAST {
+        fusion_layout_node(e, id, 0, 0, -1, -1, e.fb_w - 32, e.fb_h)
+        atom w = fusion_min(e.w[id], e.fb_w - 32)
+        fusion_layout_node(e, id, (e.fb_w - w) / 2, e.fb_h - e.h[id] - 24, w, e.h[id], e.fb_w, e.fb_h)
+        return
+    }
+    // Dialog: centred card, at most 420 wide / 88% of the screen.
+    atom dw = fusion_min(e.fb_w * 88 / 100, 420)
+    fusion_layout_node(e, id, 0, 0, dw, -1, dw, e.fb_h)
+    atom dh = fusion_min(e.h[id], e.fb_h * 88 / 100)
+    fusion_layout_node(e, id, (e.fb_w - dw) / 2, (e.fb_h - dh) / 2, dw, dh, e.fb_w, e.fb_h)
+}
+
+pulse fusion_min(a: int, b: int) -> int {
+    if a < b { return a }
+    return b
 }
 
 pulse fusion_pick(force: int, fixed: int, fill: int, avail: int, natural: int) -> int {
@@ -64,7 +106,7 @@ pulse fusion_layout_node(e: mut_ref Fusion, id: int, x: int, y: int, force_w: in
     if kind == FUSION_TEXT_FIELD {
         // Natural width fits the placeholder (min 140); the value
         // itself scrolls, so typing never resizes the field.
-        shadow nw = e.placeholder[id].len() * FUSION_FONT_W * e.font_scale[id] + e.pad_x[id] * 2
+        shadow nw = fusion_text_width_milli(e.placeholder[id], fusion_effective_font_milli(e, id)) + e.pad_x[id] * 2
         if nw < 140 { nw = 140 }
         atom nh = fusion_text_h(e, id) + e.pad_y[id] * 2
         e.x[id] = x
@@ -107,7 +149,95 @@ pulse fusion_layout_node(e: mut_ref Fusion, id: int, x: int, y: int, force_w: in
         e.h[id] = fusion_pick(force_h, e.fixed_h[id], e.fill_h[id], avail_h, 0)
         return
     }
-    // Containers: Orbit / OrbitH / Signal.
+    if kind == FUSION_CHECKBOX {
+        atom nw2 = 24 + 10 + fusion_text_w(e, id) + e.pad_x[id] * 2
+        shadow nh2 = fusion_text_h(e, id)
+        if nh2 < 24 { nh2 = 24 }
+        nh2 = nh2 + e.pad_y[id] * 2
+        e.x[id] = x
+        e.y[id] = y
+        e.w[id] = fusion_pick(force_w, e.fixed_w[id], e.fill_w[id], avail_w, nw2)
+        e.h[id] = fusion_pick(force_h, e.fixed_h[id], e.fill_h[id], avail_h, nh2)
+        return
+    }
+    if kind == FUSION_RADIO {
+        atom nw3 = 24 + 10 + fusion_text_w(e, id) + e.pad_x[id] * 2
+        shadow nh3 = fusion_text_h(e, id)
+        if nh3 < 24 { nh3 = 24 }
+        nh3 = nh3 + e.pad_y[id] * 2
+        e.x[id] = x
+        e.y[id] = y
+        e.w[id] = fusion_pick(force_w, e.fixed_w[id], e.fill_w[id], avail_w, nw3)
+        e.h[id] = fusion_pick(force_h, e.fixed_h[id], e.fill_h[id], avail_h, nh3)
+        return
+    }
+    if kind == FUSION_PROGRESS {
+        e.x[id] = x
+        e.y[id] = y
+        e.w[id] = fusion_pick(force_w, e.fixed_w[id], e.fill_w[id], avail_w, 180)
+        e.h[id] = fusion_pick(force_h, e.fixed_h[id], e.fill_h[id], avail_h, 8)
+        return
+    }
+    if kind == FUSION_CHIP {
+        e.x[id] = x
+        e.y[id] = y
+        e.w[id] = fusion_pick(force_w, e.fixed_w[id], e.fill_w[id], avail_w,
+            fusion_text_w(e, id) + e.pad_x[id] * 2)
+        e.h[id] = fusion_pick(force_h, e.fixed_h[id], e.fill_h[id], avail_h,
+            fusion_text_h(e, id) + e.pad_y[id] * 2)
+        return
+    }
+    if kind == FUSION_AVATAR {
+        e.x[id] = x
+        e.y[id] = y
+        e.w[id] = fusion_pick(force_w, e.fixed_w[id], e.fill_w[id], avail_w, 48)
+        e.h[id] = fusion_pick(force_h, e.fixed_h[id], e.fill_h[id], avail_h, 48)
+        return
+    }
+    if kind == FUSION_BADGE {
+        e.x[id] = x
+        e.y[id] = y
+        if e.text[id].len() == 0 {
+            e.w[id] = 0
+            e.h[id] = 0
+            return
+        }
+        shadow bw = fusion_text_w(e, id) + e.pad_x[id] * 2
+        if bw < 22 { bw = 22 }
+        e.w[id] = fusion_pick(force_w, e.fixed_w[id], e.fill_w[id], avail_w, bw)
+        e.h[id] = fusion_pick(force_h, e.fixed_h[id], e.fill_h[id], avail_h,
+            fusion_text_h(e, id) + e.pad_y[id] * 2)
+        return
+    }
+    if kind == FUSION_DIVIDER {
+        e.x[id] = x
+        e.y[id] = y
+        e.w[id] = fusion_pick(force_w, e.fixed_w[id], e.fill_w[id], avail_w, avail_w)
+        e.h[id] = fusion_pick(force_h, e.fixed_h[id], e.fill_h[id], avail_h, 1)
+        return
+    }
+    if kind == FUSION_ICON {
+        e.x[id] = x
+        e.y[id] = y
+        e.w[id] = fusion_pick(force_w, e.fixed_w[id], e.fill_w[id], avail_w, 24)
+        e.h[id] = fusion_pick(force_h, e.fixed_h[id], e.fill_h[id], avail_h, 24)
+        return
+    }
+    if kind == FUSION_LAZY_LIST {
+        e.x[id] = x
+        e.y[id] = y
+        e.w[id] = fusion_pick(force_w, e.fixed_w[id], e.fill_w[id], avail_w, avail_w)
+        e.h[id] = fusion_pick(force_h, e.fixed_h[id], e.fill_h[id], avail_h, avail_h)
+        e.content_h[id] = fusion_lazy_count(e, id) * e.step_i[id]
+        shadow max_scroll2 = e.content_h[id] - e.h[id]
+        if max_scroll2 < 0 { max_scroll2 = 0 }
+        if e.scroll_y[id] > max_scroll2 { e.scroll_y[id] = max_scroll2 }
+        if e.scroll_y[id] < 0 { e.scroll_y[id] = 0 }
+        return
+    }
+    // Containers: Orbit / OrbitH / Signal / Scroll / Overlay.
+    // Overlay children stack vertically like Orbit (the panel);
+    // its screen position comes from fusion_layout_overlay.
     shadow horizontal = 0
     if kind == FUSION_ORBIT_H { horizontal = 1 }
     atom pad_x = e.pad_x[id]
@@ -200,8 +330,26 @@ pulse fusion_layout_node(e: mut_ref Fusion, id: int, x: int, y: int, force_w: in
     }
     // Pass 2: arrange at real positions with weight/stretch forces.
     shadow seen = 0
+    // RTL mirroring: horizontal containers lay children out in
+    // reverse order (first child at the right edge).
+    shadow order: Vec<int> = spawn Vec<int> { }
     child = e.first_child[id]
     while child != -1 {
+        order.push(child)
+        child = e.next_sibling[child]
+    }
+    shadow oi = 0
+    while oi < order.len() {
+        if horizontal == 1 {
+            if e.rtl == 1 {
+                child = order[order.len() - 1 - oi]
+            } else {
+                child = order[oi]
+            }
+        } else {
+            child = order[oi]
+        }
+        oi += 1
         shadow child_force_main = -1
         if e.weight[child] > 0 {
             if total_weight > 0 {
@@ -231,7 +379,6 @@ pulse fusion_layout_node(e: mut_ref Fusion, id: int, x: int, y: int, force_w: in
             cursor = cursor + e.h[child] + e.gap[id]
         }
         seen = seen + 1
-        child = e.next_sibling[child]
     }
 }
 
