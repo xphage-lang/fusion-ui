@@ -365,15 +365,16 @@ pulse fusion_clip_to(e: mut_ref Fusion, nx: int, ny: int, w: int, h: int) {
 // the caret is visible, blinking caret on the injected clock
 // (500ms phase, visible at t=0 -- deterministic for goldens).
 pulse fusion_paint_text_field(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha: int) {
-    shadow border = fusion_color("#3A3A55")
-    if e.focus == id { border = fusion_color("#6C63FF") }
+    shadow border = e.th_border
+    if e.focus == id { border = e.th_primary }
+    if e.error_i[id] == 1 { border = e.th_error }
     fusion_fill_rounded(e, nx, ny, e.w[id], e.h[id], e.radius[id], border, alpha)
     shadow fill = e.bg[id]
     if fill < 0 { fill = fusion_color("#1A1A2E") }
     shadow inner_r = e.radius[id] - 2
     if inner_r < 0 { inner_r = 0 }
     fusion_fill_rounded(e, nx + 2, ny + 2, e.w[id] - 4, e.h[id] - 4, inner_r, fill, alpha)
-    atom cw = FUSION_FONT_W * e.font_scale[id]
+    atom cw = fusion_max(FUSION_FONT_W * fusion_effective_font_milli(e, id) / 1000, 1)
     atom lh = fusion_text_h(e, id)
     shadow saved_x = e.clip_x
     shadow saved_y = e.clip_y
@@ -381,25 +382,48 @@ pulse fusion_paint_text_field(e: mut_ref Fusion, id: int, nx: int, ny: int, alph
     shadow saved_h = e.clip_h
     fusion_clip_to(e, nx + e.pad_x[id], ny, e.w[id] - e.pad_x[id] * 2, e.h[id])
     shadow shown_text = e.text[id]
+    if e.kb_type[id] == FUSION_KB_PASSWORD {
+        shadow masked = ""
+        shadow mi = 0
+        while mi < e.text[id].len() {
+            masked += "*"
+            mi += 1
+        }
+        shown_text = masked
+    }
     if e.ime_active == 1 {
         if e.focus == id { shown_text = shown_text + e.ime_preedit }
     }
+    // Selection highlight behind the text.
+    if e.sel_anchor[id] >= 0 {
+        if e.sel_anchor[id] != e.caret[id] {
+            shadow sel_lo = e.sel_anchor[id]
+            shadow sel_hi = e.caret[id]
+            if sel_lo > sel_hi {
+                sel_lo = e.caret[id]
+                sel_hi = e.sel_anchor[id]
+            }
+            atom sel_x0 = nx + e.pad_x[id] + fusion_text_width_prefix_milli(shown_text, sel_lo, fusion_effective_font_milli(e, id), e.letter_spacing[id]) - e.text_scroll[id]
+            atom sel_x1 = nx + e.pad_x[id] + fusion_text_width_prefix_milli(shown_text, sel_hi, fusion_effective_font_milli(e, id), e.letter_spacing[id]) - e.text_scroll[id]
+            fusion_fill_rounded(e, sel_x0, ny + 6, fusion_max(sel_x1 - sel_x0, 2), e.h[id] - 12, 3, e.th_primary, alpha * 45 / 100)
+        }
+    }
     if shown_text.len() == 0 {
-        fusion_draw_text(e, nx + e.pad_x[id], ny + (e.h[id] - lh) / 2, e.placeholder[id], e.font_scale[id], fusion_color("#8A8AA3"), alpha)
+        fusion_draw_text_node(e, id, nx + e.pad_x[id], ny + (e.h[id] - lh) / 2, e.placeholder[id], e.th_muted, alpha)
     } else {
-        fusion_draw_text(e, nx + e.pad_x[id] - e.text_scroll[id], ny + (e.h[id] - lh) / 2, shown_text, e.font_scale[id], e.fg[id], alpha)
+        fusion_draw_text_node(e, id, nx + e.pad_x[id] - e.text_scroll[id], ny + (e.h[id] - lh) / 2, shown_text, e.fg[id], alpha)
         if e.ime_active == 1 {
             if e.focus == id {
                 // Composition underline under the preedit run.
-                atom pre_x = nx + e.pad_x[id] - e.text_scroll[id] + fusion_text_width(e.text[id], e.font_scale[id])
-                atom pre_w = fusion_text_width(e.ime_preedit, e.font_scale[id])
+                atom pre_x = nx + e.pad_x[id] - e.text_scroll[id] + fusion_text_width_node(e, id, e.text[id])
+                atom pre_w = fusion_text_width_node(e, id, e.ime_preedit)
                 fusion_fill_rounded(e, pre_x, ny + e.h[id] - 5, pre_w, 2, 0, fusion_color("#8B84FF"), alpha)
             }
         }
     }
     if e.focus == id {
         if (e.now_ms / 500) % 2 == 0 {
-            atom caret_x = nx + e.pad_x[id] + fusion_text_width_prefix(e.text[id], e.caret[id], e.font_scale[id]) - e.text_scroll[id]
+            atom caret_x = nx + e.pad_x[id] + fusion_text_width_prefix_milli(e.text[id], e.caret[id], fusion_effective_font_milli(e, id), e.letter_spacing[id]) - e.text_scroll[id]
             fusion_fill_rounded(e, caret_x, ny + 6, 2, e.h[id] - 12, 0, e.fg[id], alpha)
         }
     }
@@ -433,7 +457,7 @@ pulse fusion_paint_toggle(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha: i
     shadow saved_w = e.clip_w
     shadow saved_h = e.clip_h
     fusion_clip_to(e, nx, ny, e.w[id], e.h[id])
-    fusion_draw_text(e, track_x + 52, ny + (e.h[id] - lh) / 2, e.text[id], e.font_scale[id], e.fg[id], alpha)
+    fusion_draw_text_node(e, id, track_x + 52, ny + (e.h[id] - lh) / 2, e.text[id], e.fg[id], alpha)
     e.clip_x = saved_x
     e.clip_y = saved_y
     e.clip_w = saved_w
@@ -533,6 +557,33 @@ pulse fusion_paint_image(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha: in
         fusion_fill_rounded(e, nx, ny, e.w[id], e.h[id], e.radius[id], e.bg[id], alpha)
     }
     atom seed = e.value_i[id]
+    if seed >= 1000 {
+        // Cached asset (fusion_image_asset_add): DL seed carries
+        // 1000+asset for the shell texture cache; oracle samples.
+        atom asset = seed - 1000
+        if asset < e.asset_w.len() {
+            if e.dl_on == 1 {
+                fusion_dl_emit(e, FUSION_DL_IMAGE, nx, ny, e.w[id], e.h[id], e.radius[id], 0xFFFFFFFF, 0xFFFFFFFF, alpha, seed)
+                return
+            }
+            atom aw = e.asset_w[asset]
+            atom ah = e.asset_h[asset]
+            atom off = e.asset_off[asset]
+            shadow ly9 = 0
+            while ly9 < e.h[id] {
+                shadow lx9 = 0
+                while lx9 < e.w[id] {
+                    atom sx9 = lx9 * aw / fusion_max(e.w[id], 1)
+                    atom sy9 = ly9 * ah / fusion_max(e.h[id], 1)
+                    atom pix9 = e.asset_pixels[off + sy9 * aw + sx9]
+                    fusion_set_pixel(e, nx + lx9, ny + ly9, pix9, alpha * (pix9 & 255) / 255)
+                    lx9 += 1
+                }
+                ly9 += 1
+            }
+            return
+        }
+    }
     if seed == -2 {
         // Decoded asset (PNG/JPEG/BMP): texture quad on the GPU
         // path, nearest-neighbour sample in the oracle. The hue
@@ -744,7 +795,8 @@ pulse fusion_paint_fade(e: mut_ref Fusion, x: int, y: int, w: int, h: int, color
 }
 
 pulse fusion_paint(e: mut_ref Fusion, id: int, dx: int, dy: int, alpha: int) {
-    atom own_alpha = alpha * e.alpha[id] / 255
+    shadow own_alpha = alpha * e.alpha[id] / 255
+    if e.disabled[id] == 1 { own_alpha = own_alpha * 45 / 100 }
     atom nx = e.x[id] + dx + e.offset_x[id]
     atom ny = e.y[id] + dy + e.offset_y[id]
     // Widgets paint their own background (field border/fill, toggle
@@ -755,6 +807,14 @@ pulse fusion_paint(e: mut_ref Fusion, id: int, dx: int, dy: int, alpha: int) {
     if e.kind[id] == FUSION_TOGGLE { widget = 1 }
     if e.kind[id] == FUSION_SLIDER { widget = 1 }
     if e.kind[id] == FUSION_IMAGE { widget = 1 }
+    if e.kind[id] == FUSION_CHECKBOX { widget = 1 }
+    if e.kind[id] == FUSION_RADIO { widget = 1 }
+    if e.kind[id] == FUSION_PROGRESS { widget = 1 }
+    if e.kind[id] == FUSION_CHIP { widget = 1 }
+    if e.kind[id] == FUSION_AVATAR { widget = 1 }
+    if e.kind[id] == FUSION_BADGE { widget = 1 }
+    if e.kind[id] == FUSION_LAZY_LIST { widget = 1 }
+    if e.kind[id] == FUSION_ICON { widget = 1 }
     // Transform stack: compose this node's translate/rotate/scale
     // (about its centre) onto the inherited paint transform. The
     // whole subtree -- shadow, background, text, widgets,
@@ -821,6 +881,30 @@ pulse fusion_paint(e: mut_ref Fusion, id: int, dx: int, dy: int, alpha: int) {
     if e.kind[id] == FUSION_IMAGE {
         fusion_paint_image(e, id, nx, ny, own_alpha)
     }
+    if e.kind[id] == FUSION_CHECKBOX {
+        fusion_paint_checkbox(e, id, nx, ny, own_alpha)
+    }
+    if e.kind[id] == FUSION_RADIO {
+        fusion_paint_radio(e, id, nx, ny, own_alpha)
+    }
+    if e.kind[id] == FUSION_PROGRESS {
+        fusion_paint_progress(e, id, nx, ny, own_alpha)
+    }
+    if e.kind[id] == FUSION_CHIP {
+        fusion_paint_chip(e, id, nx, ny, own_alpha)
+    }
+    if e.kind[id] == FUSION_AVATAR {
+        fusion_paint_avatar(e, id, nx, ny, own_alpha)
+    }
+    if e.kind[id] == FUSION_BADGE {
+        fusion_paint_badge(e, id, nx, ny, own_alpha)
+    }
+    if e.kind[id] == FUSION_LAZY_LIST {
+        fusion_paint_lazy(e, id, nx, ny, own_alpha)
+    }
+    if e.kind[id] == FUSION_ICON {
+        fusion_paint_icon(e, id, nx, ny, own_alpha)
+    }
     shadow saved_x = e.clip_x
     shadow saved_y = e.clip_y
     shadow saved_w = e.clip_w
@@ -869,6 +953,23 @@ pulse fusion_render(e: mut_ref Fusion, background: int) {
     if e.root >= 0 {
         fusion_paint(e, e.root, 0, 0, 255)
     }
+    fusion_paint_overlays(e)
+}
+
+// Scrim + panel for every open overlay, bottom of stack first.
+// Toasts get no scrim (non-modal); dialog/sheet/menu dim the
+// screen behind them at 55% black.
+pulse fusion_paint_overlays(e: mut_ref Fusion) {
+    shadow i = 0
+    while i < e.overlay_stack.len() {
+        atom id = e.overlay_stack[i]
+        if e.value_i[id] != FUSION_OVERLAY_TOAST {
+            fusion_fill_rounded(e, 0, 0, e.fb_w, e.fb_h, 0,
+                fusion_color("#000000"), 140)
+        }
+        fusion_paint(e, id, 0, 0, 255)
+        i += 1
+    }
 }
 
 // GPU backend frame: layout + paint into the display list
@@ -909,6 +1010,7 @@ pulse fusion_render_dl(e: mut_ref Fusion, background: int) -> int {
     if e.root >= 0 {
         fusion_paint(e, e.root, 0, 0, 255)
     }
+    fusion_paint_overlays(e)
     e.dl_on = 0
     return e.dl_kind.len()
 }
@@ -2399,4 +2501,287 @@ pulse fusion_image_decode(e: mut_ref Fusion, bytes: str) -> int {
         }
     }
     return 0
+}
+
+// ============================================================ professional paint
+// Checkbox/radio/progress/chip/avatar/badge/lazy rows. All paint
+// through fusion_fill_rounded + node text, so the software oracle
+// and the GLES display list agree by construction.
+
+pulse fusion_paint_checkbox(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha: int) {
+    if e.bg[id] >= 0 {
+        fusion_fill_rounded(e, nx, ny, e.w[id], e.h[id], e.radius[id], e.bg[id], alpha)
+    }
+    atom box_y = ny + (e.h[id] - 24) / 2
+    shadow box = e.th_border
+    if e.value_i[id] != 0 { box = e.th_primary }
+    if e.pressed == id { box = fusion_shade(box, 80) }
+    fusion_fill_rounded(e, nx + e.pad_x[id], box_y, 24, 24, 6, box, alpha)
+    if e.value_i[id] == 0 {
+        fusion_fill_rounded(e, nx + e.pad_x[id] + 2, box_y + 2, 20, 20, 5, e.th_surface, alpha)
+    } else {
+        // Check mark: two strokes of 3px squares.
+        shadow i = 0
+        while i < 6 {
+            fusion_fill_rounded(e, nx + e.pad_x[id] + 5 + i, box_y + 11 + i / 2, 3, 3, 1, e.th_on_primary, alpha)
+            i += 1
+        }
+        shadow j = 0
+        while j < 10 {
+            fusion_fill_rounded(e, nx + e.pad_x[id] + 10 + j, box_y + 14 - j, 3, 3, 1, e.th_on_primary, alpha)
+            j += 1
+        }
+    }
+    atom lh = fusion_text_h(e, id)
+    fusion_draw_text_node(e, id, nx + e.pad_x[id] + 34, ny + (e.h[id] - lh) / 2, e.text[id], e.fg[id], alpha)
+}
+
+pulse fusion_paint_radio(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha: int) {
+    if e.bg[id] >= 0 {
+        fusion_fill_rounded(e, nx, ny, e.w[id], e.h[id], e.radius[id], e.bg[id], alpha)
+    }
+    atom box_y = ny + (e.h[id] - 24) / 2
+    shadow ring = e.th_border
+    if e.value_i[id] != 0 { ring = e.th_primary }
+    fusion_fill_rounded(e, nx + e.pad_x[id], box_y, 24, 24, 12, ring, alpha)
+    fusion_fill_rounded(e, nx + e.pad_x[id] + 2, box_y + 2, 20, 20, 10, e.th_surface, alpha)
+    if e.value_i[id] != 0 {
+        fusion_fill_rounded(e, nx + e.pad_x[id] + 7, box_y + 7, 10, 10, 5, e.th_primary, alpha)
+    }
+    atom lh = fusion_text_h(e, id)
+    fusion_draw_text_node(e, id, nx + e.pad_x[id] + 34, ny + (e.h[id] - lh) / 2, e.text[id], e.fg[id], alpha)
+}
+
+pulse fusion_paint_progress(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha: int) {
+    if e.h[id] >= 40 {
+        // Ring: track circle, inner surface punch, arc of dots
+        // proportional to value (indeterminate rotates by clock).
+        atom d = fusion_min(e.w[id], e.h[id])
+        fusion_fill_rounded(e, nx, ny, d, d, d / 2, e.th_border, alpha)
+        shadow frac = 0
+        if e.value_i[id] < 0 {
+            frac = (e.now_ms / 10) % 100
+        } else {
+            atom range = fusion_max(e.max_i[id] - e.min_i[id], 1)
+            frac = (e.value_i[id] - e.min_i[id]) * 100 / range
+        }
+        shadow i = 0
+        while i < frac {
+            atom ang = cast(i, float) * 3.14159265358979 * 2.0 / 100.0
+            atom px = nx + d / 2 + cast(sin(ang) * cast(d / 2 - 3, float), int) - 3
+            atom py = ny + d / 2 - cast(cos(ang) * cast(d / 2 - 3, float), int) - 3
+            fusion_fill_rounded(e, px, py, 6, 6, 3, e.th_primary, alpha)
+            i += 2
+        }
+        fusion_fill_rounded(e, nx + 6, ny + 6, d - 12, d - 12, (d - 12) / 2, e.th_bg, alpha)
+        return
+    }
+    fusion_fill_rounded(e, nx, ny, e.w[id], e.h[id], e.h[id] / 2, e.th_border, alpha)
+    if e.value_i[id] < 0 {
+        // Indeterminate: a 30% segment sweeping on the clock.
+        atom seg = fusion_max(e.w[id] * 30 / 100, 12)
+        atom travel = fusion_max(e.w[id] - seg, 1)
+        shadow pos = (e.now_ms / 4) % (travel * 2)
+        if pos > travel { pos = travel * 2 - pos }
+        fusion_fill_rounded(e, nx + pos, ny, seg, e.h[id], e.h[id] / 2, e.th_primary, alpha)
+        return
+    }
+    atom range2 = fusion_max(e.max_i[id] - e.min_i[id], 1)
+    atom fill_w = (e.value_i[id] - e.min_i[id]) * e.w[id] / range2
+    if fill_w > 0 {
+        fusion_fill_rounded(e, nx, ny, fill_w, e.h[id], e.h[id] / 2, e.th_primary, alpha)
+    }
+}
+
+pulse fusion_paint_chip(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha: int) {
+    shadow bg = e.bg[id]
+    shadow fg = e.fg[id]
+    if e.value_i[id] != 0 {
+        bg = e.th_primary
+        fg = e.th_on_primary
+    }
+    if e.hover == id {
+        if e.pressed != id { bg = fusion_shade(bg, 115) }
+    }
+    if e.pressed == id { bg = fusion_shade(bg, 80) }
+    fusion_fill_rounded(e, nx, ny, e.w[id], e.h[id], e.radius[id], bg, alpha)
+    if e.value_i[id] == 0 {
+        fusion_fill_rounded(e, nx + 1, ny + 1, e.w[id] - 2, e.h[id] - 2, e.radius[id] - 1, e.th_surface, alpha)
+    }
+    atom lh = fusion_text_h(e, id)
+    atom tw = fusion_text_width_node(e, id, e.text[id])
+    fusion_draw_text_node(e, id, nx + (e.w[id] - tw) / 2, ny + (e.h[id] - lh) / 2, e.text[id], fg, alpha)
+}
+
+pulse fusion_paint_avatar(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha: int) {
+    fusion_fill_rounded(e, nx, ny, e.w[id], e.h[id], e.radius[id], e.bg[id], alpha)
+    atom lh = fusion_text_h(e, id)
+    atom tw = fusion_text_width_node(e, id, e.text[id])
+    fusion_draw_text_node(e, id, nx + (e.w[id] - tw) / 2, ny + (e.h[id] - lh) / 2, e.text[id], e.fg[id], alpha)
+}
+
+pulse fusion_paint_badge(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha: int) {
+    if e.w[id] <= 0 { return }
+    fusion_fill_rounded(e, nx, ny, e.w[id], e.h[id], e.radius[id], e.bg[id], alpha)
+    atom lh = fusion_text_h(e, id)
+    atom tw = fusion_text_width_node(e, id, e.text[id])
+    fusion_draw_text_node(e, id, nx + (e.w[id] - tw) / 2, ny + (e.h[id] - lh) / 2, e.text[id], e.fg[id], alpha)
+}
+
+// Lazy rows: only the visible window paints (virtualisation is
+// the point -- a 10k-row list emits ~a screenful of commands).
+// Selected row gets the surface highlight; label + muted sub.
+pulse fusion_paint_lazy(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha: int) {
+    if e.bg[id] >= 0 {
+        fusion_fill_rounded(e, nx, ny, e.w[id], e.h[id], e.radius[id], e.bg[id], alpha)
+    }
+    atom row_h = fusion_max(e.step_i[id], 1)
+    atom first = fusion_lazy_first_visible(e, id)
+    atom count = fusion_lazy_visible_count(e, id)
+    shadow saved_x = e.clip_x
+    shadow saved_y = e.clip_y
+    shadow saved_w = e.clip_w
+    shadow saved_h = e.clip_h
+    fusion_clip_to(e, nx, ny, e.w[id], e.h[id])
+    shadow r = 0
+    while r < count {
+        atom index = first + r
+        atom ry = ny + index * row_h - e.scroll_y[id]
+        if index == e.value_i[id] {
+            fusion_fill_rounded(e, nx + 8, ry + 4, e.w[id] - 16, row_h - 8, 12, e.th_surface, alpha)
+        }
+        atom label = fusion_lazy_label(e, id, index)
+        atom sub = fusion_lazy_sub(e, id, index)
+        if sub.len() > 0 {
+            fusion_draw_text_node(e, id, nx + 20, ry + row_h / 2 - fusion_text_h(e, id) - 2, label, e.fg[id], alpha)
+            shadow sub_id = id
+            fusion_draw_text_milli(e, nx + 20, ry + row_h / 2 + 4, sub,
+                FUSION_FONT_CAPTION * 1000 / 16, 0, e.th_muted, alpha)
+        } else {
+            fusion_draw_text_node(e, id, nx + 20, ry + (row_h - fusion_text_h(e, id)) / 2, label, e.fg[id], alpha)
+        }
+        fusion_fill_rounded(e, nx + 20, ry + row_h - 1, e.w[id] - 40, 1, 0, e.th_border, alpha * 60 / 100)
+        r += 1
+    }
+    e.clip_x = saved_x
+    e.clip_y = saved_y
+    e.clip_w = saved_w
+    e.clip_h = saved_h
+}
+
+// Vector icon glyphs: drawn from rounded rects/circles, no icon
+// font or SVG rasteriser needed for the core set. Colour is the
+// node foreground, size is the node box.
+pulse fusion_paint_icon(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha: int) {
+    atom size = fusion_min(e.w[id], e.h[id])
+    atom cx = nx + e.w[id] / 2
+    atom cy = ny + e.h[id] / 2
+    atom color = e.fg[id]
+    atom t = fusion_max(size / 8, 2)
+    if e.text[id] == "search" {
+        fusion_fill_rounded(e, cx - size / 3, cy - size / 3, size * 2 / 3, size * 2 / 3, size / 3, color, alpha)
+        fusion_fill_rounded(e, cx - size / 3 + t, cy - size / 3 + t, size * 2 / 3 - t * 2, size * 2 / 3 - t * 2, size / 3 - t, e.th_bg, alpha)
+        shadow i = 0
+        while i < size / 3 {
+            fusion_fill_rounded(e, cx + size / 6 + i, cy + size / 6 + i, t, t, 1, color, alpha)
+            i += 1
+        }
+        return
+    }
+    if e.text[id] == "home" {
+        shadow i = 0
+        while i < size / 2 {
+            fusion_fill_rounded(e, cx - i, cy - size / 3 + i, i * 2, t, 1, color, alpha)
+            i += 2
+        }
+        fusion_fill_rounded(e, cx - size / 4, cy, size / 2, size / 3, 2, color, alpha)
+        return
+    }
+    if e.text[id] == "star" {
+        fusion_fill_rounded(e, cx - t / 2, cy - size / 3, t, size * 2 / 3, t / 2, color, alpha)
+        fusion_fill_rounded(e, cx - size / 3, cy - t / 2, size * 2 / 3, t, t / 2, color, alpha)
+        shadow i = 0
+        while i < size / 3 {
+            fusion_fill_rounded(e, cx - size / 4 + i, cy - size / 4 + i, t, t, 1, color, alpha)
+            fusion_fill_rounded(e, cx + size / 4 - i, cy - size / 4 + i, t, t, 1, color, alpha)
+            i += 2
+        }
+        return
+    }
+    if e.text[id] == "heart" {
+        fusion_fill_rounded(e, cx - size / 3, cy - size / 4, size / 3, size / 3, size / 6, color, alpha)
+        fusion_fill_rounded(e, cx, cy - size / 4, size / 3, size / 3, size / 6, color, alpha)
+        shadow i = 0
+        while i < size / 3 {
+            fusion_fill_rounded(e, cx - size / 3 + i, cy + i / 2, size * 2 / 3 - i * 2, t, 1, color, alpha)
+            i += 2
+        }
+        return
+    }
+    if e.text[id] == "check" {
+        shadow i = 0
+        while i < size / 4 {
+            fusion_fill_rounded(e, cx - size / 3 + i, cy + i / 2, t, t, 1, color, alpha)
+            i += 1
+        }
+        shadow j = 0
+        while j < size / 2 {
+            fusion_fill_rounded(e, cx - size / 12 + j, cy + size / 8 - j, t, t, 1, color, alpha)
+            j += 1
+        }
+        return
+    }
+    if e.text[id] == "close" {
+        shadow i = 0
+        while i < size * 2 / 3 {
+            fusion_fill_rounded(e, cx - size / 3 + i, cy - size / 3 + i, t, t, 1, color, alpha)
+            fusion_fill_rounded(e, cx + size / 3 - i, cy - size / 3 + i, t, t, 1, color, alpha)
+            i += 1
+        }
+        return
+    }
+    if e.text[id] == "menu" {
+        fusion_fill_rounded(e, cx - size / 3, cy - size / 4, size * 2 / 3, t, 1, color, alpha)
+        fusion_fill_rounded(e, cx - size / 3, cy - t / 2, size * 2 / 3, t, 1, color, alpha)
+        fusion_fill_rounded(e, cx - size / 3, cy + size / 4 - t, size * 2 / 3, t, 1, color, alpha)
+        return
+    }
+    if e.text[id] == "back" {
+        fusion_fill_rounded(e, cx - size / 3, cy - t / 2, size * 2 / 3, t, 1, color, alpha)
+        shadow i = 0
+        while i < size / 3 {
+            fusion_fill_rounded(e, cx - size / 3 + i, cy - i, t, t, 1, color, alpha)
+            fusion_fill_rounded(e, cx - size / 3 + i, cy + i, t, t, 1, color, alpha)
+            i += 1
+        }
+        return
+    }
+    if e.text[id] == "plus" {
+        fusion_fill_rounded(e, cx - t / 2, cy - size / 3, t, size * 2 / 3, 1, color, alpha)
+        fusion_fill_rounded(e, cx - size / 3, cy - t / 2, size * 2 / 3, t, 1, color, alpha)
+        return
+    }
+    if e.text[id] == "bell" {
+        fusion_fill_rounded(e, cx - size / 4, cy - size / 3, size / 2, size / 2, size / 4, color, alpha)
+        fusion_fill_rounded(e, cx - size / 3, cy + size / 6, size * 2 / 3, t, 1, color, alpha)
+        fusion_fill_rounded(e, cx - t / 2, cy + size / 4, t, t, t / 2, color, alpha)
+        return
+    }
+    if e.text[id] == "user" {
+        fusion_fill_rounded(e, cx - size / 6, cy - size / 3, size / 3, size / 3, size / 6, color, alpha)
+        fusion_fill_rounded(e, cx - size / 3, cy + size / 12, size * 2 / 3, size / 4, size / 8, color, alpha)
+        return
+    }
+    if e.text[id] == "settings" {
+        fusion_fill_rounded(e, cx - size / 4, cy - size / 4, size / 2, size / 2, size / 4, color, alpha)
+        fusion_fill_rounded(e, cx - size / 8, cy - size / 8, size / 4, size / 4, size / 8, e.th_bg, alpha)
+        fusion_fill_rounded(e, cx - t / 2, cy - size / 3, t, size / 6, 1, color, alpha)
+        fusion_fill_rounded(e, cx - t / 2, cy + size / 6, t, size / 6, 1, color, alpha)
+        fusion_fill_rounded(e, cx - size / 3, cy - t / 2, size / 6, t, 1, color, alpha)
+        fusion_fill_rounded(e, cx + size / 6, cy - t / 2, size / 6, t, 1, color, alpha)
+        return
+    }
+    // Unknown glyph: hollow square (honest placeholder).
+    fusion_fill_rounded(e, cx - size / 3, cy - size / 3, size * 2 / 3, size * 2 / 3, 3, color, alpha)
+    fusion_fill_rounded(e, cx - size / 3 + t, cy - size / 3 + t, size * 2 / 3 - t * 2, size * 2 / 3 - t * 2, 2, e.th_bg, alpha)
 }
