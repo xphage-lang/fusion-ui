@@ -1,0 +1,68 @@
+// capsid.xui -- Capsid mobile, declarative .xui.
+// The whole screen is Fusion UI built from .xui: BeamBar,
+// Probe search, Stream project files, editor card, NavOrbit.
+// Compiled by the XPhage compiler's native .xui lowering.
+
+flux runs: int = 0
+flux show_build: bool = true
+
+atom card = weave().fill_width().corner_radius(16).padding(14, 16).theme(surface).elevation(2)
+
+forge FileRow(name: str, kind: str) {
+    OrbitH {
+        Glyph("menu", size: 20)
+        Spacer(10)
+        Orbit {
+            Vision(name).type(body, semibold)
+            Vision(kind).type(caption).color("#8A8AA3")
+        }
+        Spacer(weight: 1)
+        Beacon(">")
+    }.align(center)
+}
+
+fusion CapsidMobile {
+    Scaffold {
+        top_bar: BeamBar("Capsid") {
+            Spacer(weight: 1)
+            Trigger("Run") { emit "run" }
+        }
+        content: Orbit(weave().padding(16, 20).gap(12).theme(background)) {
+            Probe("Search files...") { absorb "on_search" }.fill_width()
+            Signal(card) {
+                Orbit {
+                    Vision("main.xp").type(subtitle, semibold)
+                    Vision("pulse main() {").type(body).color("#A8D8FF")
+                    Vision("    beam \"Hello, XPhage\"").type(body).color("#C9C9D6")
+                    Vision("}").type(body).color("#A8D8FF")
+                }
+            }
+            probe show_build {
+                Orbit {
+                    Vision(f"Builds run: {runs}").type(body, semibold)
+                    PulseBar(value: 100).fill_width()
+                }
+            } diverge {
+                Vision("Build hidden").type(body)
+            }
+            Tick("Auto-save", true) { absorb "autosave" }
+            Choice("Capsid Dark", group: 1, on: true) { absorb "theme_dark" }
+            Choice("Capsid Light", group: 1) { absorb "theme_light" }
+            Stream(row_h: 52) {
+                Vision("main.xp")
+                Vision("app.xui")
+                Vision("xpm.toml")
+                Vision("README.md")
+                Vision("tests/golden.xp")
+            }.weight(1)
+        }
+        bottom_bar: NavOrbit {
+            Trigger("Files") { emit "nav_files" }
+            Trigger("Editor") { emit "nav_editor" }
+            Trigger("Run") { emit "run" }
+            Trigger("Settings") { emit "nav_settings" }
+        }
+    }
+}
+
+absorb "run" { runs = runs + 1 }
