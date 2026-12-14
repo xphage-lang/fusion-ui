@@ -1,0 +1,41 @@
+// fusion.xp -- Fusion UI engine index. This file contains no code.
+//
+// The engine is split into modules (one responsibility each, header
+// in every file); XPhage has no include/import mechanism for this
+// yet, so a build lists every engine file explicitly, entry first:
+//
+//   $XPHAGE build <entry>.xp src/fusion.xp src/font.xp src/core.xp \
+//       src/widgets.xp src/text.xp src/layout.xp src/input.xp \
+//       src/animation.xp src/render.xp
+//
+// That list is canonical in src/MODULES.md -- update it there, in
+// tests/run_tests.sh, and in tools/xui_compile.py together, never
+// in one place only. This index file stays in the list so the
+// module map travels with every build and cannot silently rot.
+//
+// Modules, in build order:
+//   src/font.xp       generated 9x16 bitmap glyphs (tools/gen_font.py)
+//   src/core.xp       Fusion forge, constants, colours, node arena
+//   src/widgets.xp    builders (Orbit/Vision/Trigger/widgets) + weave_*
+//   src/text.xp       text measure / wrap / paint text
+//   src/layout.xp     flex/box layout, scroll offsets
+//   src/input.xp      pointer + keyboard focus, event queue
+//   src/animation.xp  strand tweens on an injected clock
+//   src/render.xp     software rasteriser, paint, PPM/PNG screenshots
+//
+// What the engine is: a retained scene graph (flat arena: node =
+// integer id, parallel arrays, first-child/next-sibling links),
+// flex/box layout, bitmap text, pointer + keyboard-focus input,
+// strand tween animation on a deterministic injected clock, and a
+// software rasteriser framebuffer with PPM/PNG screenshot output --
+// the golden oracle every future GPU backend (GLES first, then
+// Vulkan, same display list seam) must match.
+//
+// Honest scope: this is the engine under the .xui target API, driven
+// through a builder API that mirrors the .xui names (fusion_orbit /
+// fusion_vision / fusion_trigger / weave_*), plus the real widget
+// set: text field, toggle, slider and (procedural, seeded) image.
+// No GPU, no window in the engine itself; ASCII bitmap text only.
+// SPEC.md section 5 lists the limits.
+//
+// Colours are packed ints 0xRRGGBBAA, -1 means "none".
