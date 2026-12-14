@@ -45,9 +45,9 @@ against v0.2.0), which is also why the engine itself uses only
 | `src/widgets.xp` | Builder API mirroring the `.xui` vocabulary: Orbit/OrbitH/Signal/Vision/Trigger/Spacer/Scroll, text field/toggle/slider/image + accessors, all `weave_*` modifiers. | core, input (caret re-clamp on programmatic text set) |
 | `src/text.xp` | Text measurement, word-aware wrap line counting, glyph-run drawing, node text paint (wrap/ellipsis/clip). | core, font, render (`fusion_set_pixel` sink) |
 | `src/layout.xp` | Deterministic integer flex/box layout, scroll offset clamping. | core, text, input (caret re-clamp after layout) |
-| `src/input.xp` | Hit-testing, hover/pressed/focus, pointer + keyboard semantics per widget, action-id event queue. | core, font |
-| `src/animation.xp` | `strand` tweens (alpha/offset, easings) on a deterministic injected clock. | core |
-| `src/render.xp` | Software rasteriser + golden oracle: blending, rounded rects, clip, widget/tree paint, frame render, PPM/PNG screenshots. | core, text, layout, input (slider geometry) |
+| `src/input.xp` | Hit-testing (inverse-mapped through the transform stack), hover/pressed/focus, pointer + keyboard semantics per widget, action-id event queue, IME composition/sync, accessibility semantic tree + actions. | core, font, layout (scroll action) |
+| `src/animation.xp` | `strand` tweens + springs (alpha/offset/scale/rotate, easings) on a deterministic injected clock. | core |
+| `src/render.xp` | Software rasteriser + golden oracle: blending, SDF rounded rects/shadows, transform-aware paint, clip, widget/tree paint, display list, PPM/PNG screenshots, PNG/JPEG/BMP decoding. | core, text, layout, input (slider geometry) |
 
 Each module file header repeats its responsibility, dependencies,
 and public API. "Public" means app/shell-facing; pulses marked
