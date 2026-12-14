@@ -1,0 +1,239 @@
+// layout.xp -- Fusion UI flex/box layout.
+//
+// Responsibility: deterministic integer geometry for the retained
+// tree. Orbit stacks vertically, OrbitH horizontally, Signal is a
+// card column, Scroll clamps its offset against content height.
+// Children get natural, fixed, fill, or weight-share sizes; align
+// positions on the cross axis, justify on the main axis. Golden
+// tests compare exact pixels, so layout never uses float rounding.
+// Depends on: src/core.xp, src/text.xp (fusion_text_w/h/lines for
+// leaf measurement), and fusion_text_field_ensure_caret in
+// src/input.xp (a laid-out field re-clamps its caret scroll).
+// Public API: fusion_layout, fusion_scroll_by, fusion_scroll_to.
+// Internal: fusion_layout_node, fusion_pick.
+// Module map + canonical build list: src/MODULES.md.
+
+// ============================================================ layout
+// Flex/box: Orbit stacks vertically, OrbitH horizontally, Signal is
+// a card column. Children get natural size, fixed size, fill, or a
+// weight share of the leftover main-axis space; align positions on
+// the cross axis, justify on the main axis when no weight eats the
+// leftover. Deterministic integer geometry -- golden tests compare
+// exact pixels, so layout must never depend on float rounding.
+
+pulse fusion_layout(e: mut_ref Fusion) {
+    if e.root >= 0 {
+        fusion_layout_node(e, e.root, 0, 0, e.fb_w, e.fb_h, e.fb_w, e.fb_h)
+    }
+}
+
+pulse fusion_pick(force: int, fixed: int, fill: int, avail: int, natural: int) -> int {
+    if force >= 0 { return force }
+    if fixed >= 0 { return fixed }
+    if fill == 1 { return avail }
+    return natural
+}
+
+pulse fusion_layout_node(e: mut_ref Fusion, id: int, x: int, y: int, force_w: int, force_h: int, avail_w: int, avail_h: int) {
+    atom kind = e.kind[id]
+    if kind == FUSION_VISION {
+        shadow text_avail = avail_w - e.pad_x[id] * 2
+        if e.fixed_w[id] >= 0 { text_avail = e.fixed_w[id] - e.pad_x[id] * 2 }
+        if force_w >= 0 { text_avail = force_w - e.pad_x[id] * 2 }
+        if text_avail < FUSION_FONT_W * e.font_scale[id] { text_avail = FUSION_FONT_W * e.font_scale[id] }
+        atom lines = fusion_text_lines(e, id, text_avail)
+        shadow tw = fusion_text_w(e, id)
+        if tw > text_avail { tw = text_avail }
+        atom nw = tw + e.pad_x[id] * 2
+        atom nh = lines * fusion_text_h(e, id) + e.pad_y[id] * 2
+        e.x[id] = x
+        e.y[id] = y
+        e.w[id] = fusion_pick(force_w, e.fixed_w[id], e.fill_w[id], avail_w, nw)
+        e.h[id] = fusion_pick(force_h, e.fixed_h[id], e.fill_h[id], avail_h, nh)
+        return
+    }
+    if kind == FUSION_TRIGGER {
+        atom nw = fusion_text_w(e, id) + e.pad_x[id] * 2
+        atom nh = fusion_text_h(e, id) + e.pad_y[id] * 2
+        e.x[id] = x
+        e.y[id] = y
+        e.w[id] = fusion_pick(force_w, e.fixed_w[id], e.fill_w[id], avail_w, nw)
+        e.h[id] = fusion_pick(force_h, e.fixed_h[id], e.fill_h[id], avail_h, nh)
+        return
+    }
+    if kind == FUSION_TEXT_FIELD {
+        // Natural width fits the placeholder (min 140); the value
+        // itself scrolls, so typing never resizes the field.
+        shadow nw = e.placeholder[id].len() * FUSION_FONT_W * e.font_scale[id] + e.pad_x[id] * 2
+        if nw < 140 { nw = 140 }
+        atom nh = fusion_text_h(e, id) + e.pad_y[id] * 2
+        e.x[id] = x
+        e.y[id] = y
+        e.w[id] = fusion_pick(force_w, e.fixed_w[id], e.fill_w[id], avail_w, nw)
+        e.h[id] = fusion_pick(force_h, e.fixed_h[id], e.fill_h[id], avail_h, nh)
+        fusion_text_field_ensure_caret(e, id)
+        return
+    }
+    if kind == FUSION_TOGGLE {
+        // 44x24 track + 8 gap + label.
+        atom nw = 44 + 8 + fusion_text_w(e, id) + e.pad_x[id] * 2
+        shadow nh = fusion_text_h(e, id)
+        if nh < 24 { nh = 24 }
+        nh = nh + e.pad_y[id] * 2
+        e.x[id] = x
+        e.y[id] = y
+        e.w[id] = fusion_pick(force_w, e.fixed_w[id], e.fill_w[id], avail_w, nw)
+        e.h[id] = fusion_pick(force_h, e.fixed_h[id], e.fill_h[id], avail_h, nh)
+        return
+    }
+    if kind == FUSION_SLIDER {
+        e.x[id] = x
+        e.y[id] = y
+        e.w[id] = fusion_pick(force_w, e.fixed_w[id], e.fill_w[id], avail_w, 180)
+        e.h[id] = fusion_pick(force_h, e.fixed_h[id], e.fill_h[id], avail_h, 28)
+        return
+    }
+    if kind == FUSION_IMAGE {
+        e.x[id] = x
+        e.y[id] = y
+        e.w[id] = fusion_pick(force_w, e.fixed_w[id], e.fill_w[id], avail_w, 96)
+        e.h[id] = fusion_pick(force_h, e.fixed_h[id], e.fill_h[id], avail_h, 64)
+        return
+    }
+    if kind == FUSION_SPACER {
+        e.x[id] = x
+        e.y[id] = y
+        e.w[id] = fusion_pick(force_w, e.fixed_w[id], e.fill_w[id], avail_w, 0)
+        e.h[id] = fusion_pick(force_h, e.fixed_h[id], e.fill_h[id], avail_h, 0)
+        return
+    }
+    // Containers: Orbit / OrbitH / Signal.
+    shadow horizontal = 0
+    if kind == FUSION_ORBIT_H { horizontal = 1 }
+    atom pad_x = e.pad_x[id]
+    atom pad_y = e.pad_y[id]
+    // Upper bound for content while measuring (shrink-wrap containers
+    // measure against what the parent offered).
+    atom bound_w = fusion_pick(force_w, e.fixed_w[id], e.fill_w[id], avail_w, avail_w)
+    atom bound_h = fusion_pick(force_h, e.fixed_h[id], e.fill_h[id], avail_h, avail_h)
+    atom inner_bound_w = fusion_max(bound_w - pad_x * 2, 0)
+    atom inner_bound_h = fusion_max(bound_h - pad_y * 2, 0)
+    // Pass 1: measure children at natural size.
+    shadow content_main = 0
+    shadow content_cross = 0
+    shadow total_weight = 0
+    shadow count = 0
+    shadow child = e.first_child[id]
+    while child != -1 {
+        fusion_layout_node(e, child, 0, 0, -1, -1, inner_bound_w, inner_bound_h)
+        if horizontal == 1 {
+            content_main = content_main + e.w[child]
+            content_cross = fusion_max(content_cross, e.h[child])
+        } else {
+            content_main = content_main + e.h[child]
+            content_cross = fusion_max(content_cross, e.w[child])
+        }
+        total_weight = total_weight + e.weight[child]
+        count = count + 1
+        child = e.next_sibling[child]
+    }
+    if count > 1 {
+        content_main = content_main + e.gap[id] * (count - 1)
+    }
+    shadow natural_w = content_cross + pad_x * 2
+    shadow natural_h = content_main + pad_y * 2
+    if horizontal == 1 {
+        natural_w = content_main + pad_x * 2
+        natural_h = content_cross + pad_y * 2
+    }
+    atom own_w = fusion_pick(force_w, e.fixed_w[id], e.fill_w[id], avail_w, natural_w)
+    atom own_h = fusion_pick(force_h, e.fixed_h[id], e.fill_h[id], avail_h, natural_h)
+    e.x[id] = x
+    e.y[id] = y
+    e.w[id] = own_w
+    e.h[id] = own_h
+    if kind == FUSION_SCROLL {
+        e.content_h[id] = content_main + pad_y * 2
+        shadow max_scroll = e.content_h[id] - own_h
+        if max_scroll < 0 { max_scroll = 0 }
+        if e.scroll_y[id] > max_scroll { e.scroll_y[id] = max_scroll }
+        if e.scroll_y[id] < 0 { e.scroll_y[id] = 0 }
+    }
+    atom inner_w = fusion_max(own_w - pad_x * 2, 0)
+    atom inner_h = fusion_max(own_h - pad_y * 2, 0)
+    shadow inner_main = inner_h
+    shadow inner_cross = inner_w
+    if horizontal == 1 {
+        inner_main = inner_w
+        inner_cross = inner_h
+    }
+    // Leftover space exists only when this container's main size was
+    // determined from outside (forced / fixed / fill). A shrink-wrap
+    // container is exactly its content: weight children get nothing
+    // extra, or measuring against the parent's bound would inflate it.
+    shadow main_determined = 0
+    if horizontal == 1 {
+        if force_w >= 0 { main_determined = 1 }
+        if e.fixed_w[id] >= 0 { main_determined = 1 }
+        if e.fill_w[id] == 1 { main_determined = 1 }
+    } else {
+        if force_h >= 0 { main_determined = 1 }
+        if e.fixed_h[id] >= 0 { main_determined = 1 }
+        if e.fill_h[id] == 1 { main_determined = 1 }
+    }
+    shadow extra = 0
+    if main_determined == 1 { extra = inner_main - content_main }
+    if extra < 0 { extra = 0 }
+    // Justify only moves children when no weight child consumes extra.
+    shadow cursor = 0
+    if kind == FUSION_SCROLL { cursor = 0 - e.scroll_y[id] }
+    if total_weight == 0 {
+        if e.justify[id] == FUSION_CENTER { cursor = extra / 2 }
+        if e.justify[id] == FUSION_END { cursor = extra }
+    }
+    // Pass 2: arrange at real positions with weight/stretch forces.
+    shadow seen = 0
+    child = e.first_child[id]
+    while child != -1 {
+        shadow child_force_main = -1
+        if e.weight[child] > 0 {
+            if total_weight > 0 {
+                shadow nat_main = e.h[child]
+                if horizontal == 1 { nat_main = e.w[child] }
+                child_force_main = nat_main + extra * e.weight[child] / total_weight
+            }
+        }
+        shadow child_force_cross = -1
+        if e.align[id] == FUSION_STRETCH { child_force_cross = inner_cross }
+        shadow nat_cross = e.w[child]
+        if horizontal == 1 { nat_cross = e.h[child] }
+        shadow cross_off = 0
+        if e.align[id] == FUSION_CENTER {
+            cross_off = (inner_cross - nat_cross) / 2
+        }
+        if e.align[id] == FUSION_END {
+            cross_off = inner_cross - nat_cross
+        }
+        if cross_off < 0 { cross_off = 0 }
+        if horizontal == 1 {
+            fusion_layout_node(e, child, x + pad_x + cursor, y + pad_y + cross_off, child_force_main, child_force_cross, inner_w, inner_h)
+            cursor = cursor + e.w[child] + e.gap[id]
+        } else {
+            fusion_layout_node(e, child, x + pad_x + cross_off, y + pad_y + cursor, child_force_cross, child_force_main, inner_w, inner_h)
+            cursor = cursor + e.h[child] + e.gap[id]
+        }
+        seen = seen + 1
+        child = e.next_sibling[child]
+    }
+}
+
+pulse fusion_scroll_by(e: mut_ref Fusion, id: int, dy: int) -> int {
+    shadow max_scroll = e.content_h[id] - e.h[id]
+    if max_scroll < 0 { max_scroll = 0 }
+    e.scroll_y[id] = fusion_clamp(e.scroll_y[id] + dy, 0, max_scroll)
+    return e.scroll_y[id]
+}
+
+pulse fusion_scroll_to(e: mut_ref Fusion, id: int, y: int) -> int {
+    return fusion_scroll_by(e, id, y - e.scroll_y[id])
+}
