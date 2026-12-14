@@ -1,0 +1,217 @@
+// text.xp -- Fusion UI text measurement, wrapping and text paint.
+//
+// Responsibility: measuring Vision/Trigger text against the bitmap
+// font cell, word-aware line counting for wrap mode, drawing glyph
+// runs, and painting a node's text inside its box (wrap / ellipsis /
+// clip, align-aware, never outside the node rect). The glyph table
+// itself stays in generated src/font.xp.
+// Depends on: src/core.xp (state, fusion_byte_str), src/font.xp
+// (FUSION_FONT_W/H/SS, fusion_font_cov), and fusion_set_pixel in
+// src/render.xp as the pixel sink (render in turn calls
+// fusion_paint_text / fusion_draw_text: text and render are the one
+// mutually-referencing pair, joined at that pixel sink).
+// Public API: fusion_text_w, fusion_text_h, fusion_text_lines
+// (shared with layout). Internal: fusion_draw_text, fusion_paint_text.
+// Module map + canonical build list: src/MODULES.md.
+
+pulse fusion_text_w(e: ref Fusion, id: int) -> int {
+    return e.text[id].len() * FUSION_FONT_W * e.font_scale[id]
+}
+
+pulse fusion_text_h(e: ref Fusion, id: int) -> int {
+    return FUSION_FONT_H * e.font_scale[id]
+}
+
+pulse fusion_text_lines(e: ref Fusion, id: int, avail_w: int) -> int {
+    atom cw = FUSION_FONT_W * e.font_scale[id]
+    if cw <= 0 { return 1 }
+    shadow per = avail_w / cw
+    if per < 1 { per = 1 }
+    if e.text_overflow[id] != FUSION_TEXT_WRAP { return 1 }
+    // Word-aware line count: words longer than a line hard-break.
+    shadow lines = 1
+    shadow col = 0
+    shadow i = 0
+    while i < e.text[id].len() {
+        atom code = cast(e.text[id].byte_at(i), int)
+        if code == 10 { lines = lines + 1
+            col = 0
+            i += 1
+        } else {
+            shadow wlen = 0
+            while i + wlen < e.text[id].len() {
+                atom c2 = cast(e.text[id].byte_at(i + wlen), int)
+                if c2 == 32 { break }
+                if c2 == 10 { break }
+                wlen += 1
+            }
+            if wlen == 0 { wlen = 1 }
+            if col > 0 {
+                if col + 1 + wlen > per { lines = lines + 1
+                    col = 0 }
+            }
+            shadow take = wlen
+            while take > per {
+                lines = lines + 1
+                take = take - per
+            }
+            col = col + take
+            if col > 0 { col = col + 1 }
+            i = i + wlen
+            if i < e.text[id].len() {
+                if cast(e.text[id].byte_at(i), int) == 32 { i += 1 }
+            }
+        }
+    }
+    return lines
+}
+
+// ============================================================ glyph runs
+// Anti-aliased text: the atlas (src/font.xp) holds 2x supersampled
+// 4-bit coverage per glyph. GPU path emits ONE quad per glyph cell
+// (FUSION_DL_GLYPH, seed = char code); the shell samples the atlas
+// texture with linear filtering, so text is smooth at any scale
+// and a whole label costs one command per character instead of
+// one per glyph run. Software oracle averages each 2x2 coverage
+// block into alpha -- same glyphs, same metrics, matched pixels
+// within filtering tolerance (tests/test_fusion.xp).
+pulse fusion_draw_text(e: mut_ref Fusion, x: int, y: int, text: str, scale: int, color: int, alpha: int) {
+    if e.dl_on == 1 {
+        shadow gi = 0
+        while gi < text.len() {
+            atom gcode = cast(text.byte_at(gi), int)
+            if gcode != 32 {
+                fusion_dl_emit(e, FUSION_DL_GLYPH, x + gi * FUSION_FONT_W * scale, y, FUSION_FONT_W * scale, FUSION_FONT_H * scale, 0, color, color, alpha, gcode)
+            }
+            gi += 1
+        }
+        return
+    }
+    shadow i = 0
+    while i < text.len() {
+        atom code = cast(text.byte_at(i), int)
+        shadow row = 0
+        while row < FUSION_FONT_H {
+            shadow col = 0
+            while col < FUSION_FONT_W {
+                // Average the 2x2 supersamples of this logical
+                // pixel into a coverage alpha (0..255).
+                atom cov = fusion_font_cov(e.font, code, col * 2, row * 2) + fusion_font_cov(e.font, code, col * 2 + 1, row * 2) + fusion_font_cov(e.font, code, col * 2, row * 2 + 1) + fusion_font_cov(e.font, code, col * 2 + 1, row * 2 + 1)
+                if cov > 0 {
+                    shadow sy = 0
+                    while sy < scale {
+                        shadow sx = 0
+                        while sx < scale {
+                            fusion_set_pixel(e, x + (i * FUSION_FONT_W + col) * scale + sx, y + row * scale + sy, color, alpha * cov / 60)
+                            sx += 1
+                        }
+                        sy += 1
+                    }
+                }
+                col += 1
+            }
+            row += 1
+        }
+        i += 1
+    }
+}
+
+// ============================================================ node text paint
+// Paint Vision/Trigger text inside its box: wrap (word-aware),
+// ellipsis (single line, trailing ...), or clip. Never paints
+// outside the node rect -- the phone-proof overflow fix.
+pulse fusion_paint_text(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha: int) {
+    atom cw = FUSION_FONT_W * e.font_scale[id]
+    atom lh = fusion_text_h(e, id)
+    shadow avail = e.w[id] - e.pad_x[id] * 2
+    if avail < cw { avail = cw }
+    shadow per = avail / cw
+    if per < 1 { per = 1 }
+    shadow saved_x = e.clip_x
+    shadow saved_y = e.clip_y
+    shadow saved_w = e.clip_w
+    shadow saved_h = e.clip_h
+    // Intersect clip with node rect.
+    shadow cx0 = nx
+    if saved_x > cx0 { cx0 = saved_x }
+    shadow cy0 = ny
+    if saved_y > cy0 { cy0 = saved_y }
+    shadow cx1 = nx + e.w[id]
+    if saved_x + saved_w < cx1 { cx1 = saved_x + saved_w }
+    shadow cy1 = ny + e.h[id]
+    if saved_y + saved_h < cy1 { cy1 = saved_y + saved_h }
+    e.clip_x = cx0
+    e.clip_y = cy0
+    e.clip_w = fusion_max(cx1 - cx0, 0)
+    e.clip_h = fusion_max(cy1 - cy0, 0)
+    atom text = e.text[id]
+    if e.text_overflow[id] == FUSION_TEXT_WRAP {
+        if e.kind[id] == FUSION_VISION {
+            shadow line = 0
+            shadow i = 0
+            while i < text.len() {
+                shadow start = i
+                shadow col = 0
+                shadow last_space = -1
+                while i < text.len() {
+                    atom code = cast(text.byte_at(i), int)
+                    if code == 10 { break }
+                    if code == 32 { last_space = i }
+                    if col >= per { break }
+                    col = col + 1
+                    i += 1
+                }
+                shadow end = i
+                if i < text.len() {
+                    if cast(text.byte_at(i), int) != 10 {
+                        if last_space > start {
+                            end = last_space
+                            i = last_space + 1
+                        }
+                    } else { i += 1 }
+                }
+                shadow line_text = ""
+                shadow j = start
+                while j < end {
+                    line_text += fusion_byte_str(cast(text.byte_at(j), int))
+                    j += 1
+                }
+                shadow tx = nx + e.pad_x[id]
+                if e.align[id] == FUSION_CENTER { tx = nx + (e.w[id] - line_text.len() * cw) / 2 }
+                if e.align[id] == FUSION_END { tx = nx + e.w[id] - e.pad_x[id] - line_text.len() * cw }
+                fusion_draw_text(e, tx, ny + e.pad_y[id] + line * lh, line_text, e.font_scale[id], e.fg[id], alpha)
+                line = line + 1
+                if i <= start { i = start + 1 }
+            }
+            e.clip_x = saved_x
+            e.clip_y = saved_y
+            e.clip_w = saved_w
+            e.clip_h = saved_h
+            return
+        }
+    }
+    shadow shown = text
+    if e.text_overflow[id] == FUSION_TEXT_ELLIPSIS {
+        if text.len() > per {
+            shown = ""
+            shadow keep = per - 3
+            if keep < 0 { keep = 0 }
+            shadow j = 0
+            while j < keep {
+                shown += fusion_byte_str(cast(text.byte_at(j), int))
+                j += 1
+            }
+            if per >= 3 { shown += "..." }
+        }
+    }
+    shadow tx2 = nx + (e.w[id] - shown.len() * cw) / 2
+    if e.kind[id] == FUSION_VISION {
+        if e.align[id] == FUSION_START { tx2 = nx + e.pad_x[id] }
+        if e.align[id] == FUSION_END { tx2 = nx + e.w[id] - e.pad_x[id] - shown.len() * cw }
+    }
+    fusion_draw_text(e, tx2, ny + (e.h[id] - lh) / 2, shown, e.font_scale[id], e.fg[id], alpha)
+    e.clip_x = saved_x
+    e.clip_y = saved_y
+    e.clip_w = saved_w
+    e.clip_h = saved_h
+}
