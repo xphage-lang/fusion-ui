@@ -2245,6 +2245,12 @@ pulse main() -> int {
     check_eq("units bangla word", fusion_text_units("বাংলা"), 4)
     check_eq("units mixed", fusion_text_units("Hi বাংলা!"), 8)
     check_eq("units prefix caret bytes", fusion_text_units_prefix("বাংলা", 9), 2)
+    // Pixel advance: shaped cluster 13px, NOT 2 cells (18px) --
+    // 18px made typed Bangla look auto-spaced on the phone.
+    check_eq("width bangla word px", fusion_text_width("বাংলা", 1), FUSION_SHAPED_W * 2)
+    check_eq("width mixed px", fusion_text_width("Hi বাংলা!", 1), FUSION_FONT_W * 4 + FUSION_SHAPED_W * 2)
+    check_eq("width prefix caret px", fusion_text_width_prefix("বাংলা", 9, 1), FUSION_SHAPED_W)
+    check("shaped advance tighter than 2 cells", FUSION_SHAPED_W < FUSION_FONT_W * 2)
     shadow e27 = fusion_new(260, 80)
     atom col27 = fusion_orbit(e27)
     fusion_set_root(e27, col27)
@@ -2259,7 +2265,7 @@ pulse main() -> int {
         if e27.dl_kind[di27] == FUSION_DL_TEXT {
             text_cmds27 = text_cmds27 + 1
             if text_cmds27 == 1 { first_cluster27 = e27.dl_text[di27] }
-            check_eq("dl text cluster 2 cells", e27.dl_w[di27], FUSION_FONT_W * 2)
+            check_eq("dl text cluster shaped width", e27.dl_w[di27], FUSION_SHAPED_W)
         }
         if e27.dl_kind[di27] == FUSION_DL_GLYPH {
             if e27.dl_seed[di27] == 63 { qmark27 = qmark27 + 1 }
