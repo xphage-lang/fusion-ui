@@ -119,8 +119,8 @@ echo "== packaging APK"
 MANIFEST=app/src/main/AndroidManifest.xml
 if [ "${APP_XUI:-0}" = "1" ]; then
     MANIFEST="$WORK/AndroidManifest.xml"
-    sed -e 's/android:versionCode="12"/android:versionCode="14"/' \
-        -e 's/android:versionName="0.1.11-proof"/android:versionName="0.1.13-xui-proof"/' \
+    sed -e 's/android:versionCode="12"/android:versionCode="15"/' \
+        -e 's/android:versionName="0.1.11-proof"/android:versionName="0.1.14-xui-proof"/' \
         -e 's/android:label="Fusion UI Proof"/android:label="Fusion .xui Proof"/' \
         app/src/main/AndroidManifest.xml > "$MANIFEST"
 fi
