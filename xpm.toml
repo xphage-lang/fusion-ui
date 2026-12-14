@@ -1,0 +1,6 @@
+[package]
+name        = "fusion-ui"
+version     = "0.0.0"
+description = "Fusion UI - XPhage cross-platform UI framework (Stage 1 core proof, not a release)"
+license     = "AGPL-3.0"
+edition     = "2025"
