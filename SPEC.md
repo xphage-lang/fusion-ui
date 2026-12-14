@@ -1,11 +1,14 @@
 # Fusion UI — Specification (Stage 0)
 
-Status: **Stage 0 (this spec) + Stage 1 (core engine proof) — internal
-development, not a release.** Nothing in this repository is a public
-claim: no GPU backend exists yet, no `.xui` program compiles yet, and
-the only renderer that runs today is the software rasteriser used as
-the reference/golden oracle. This document records the decisions so
-later stages build on them instead of re-litigating them.
+Status: **Stage 0 (this spec) + Stage 1 (core engine proof) —
+internal development, not a release.** This document records the
+decisions so later stages build on them instead of re-litigating
+them. Later stages have since landed (GLES3 display-list backend
+on a real phone, `.xui`/`flux` compiler lowering, widget set, SDF
+shadows + transform stack, PNG/JPEG/BMP decoding, Android system
+IME + accessibility bridges); README.md "What is verified" and
+"Honest limits" are the current-state record, and §5 below stays
+as the Stage 1 limit list it was written as.
 
 Fusion UI is XPhage's own cross-platform UI framework: no JVM, no
 Jetpack Compose, no SwiftUI, no HTML. One `.xui` source, the same
