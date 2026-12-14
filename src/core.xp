@@ -121,6 +121,15 @@ forge Fusion {
     alpha: Vec<int>
     offset_x: Vec<int>
     offset_y: Vec<int>
+    // Shadow + scale transform (weave_shadow / weave_scale).
+    // shadow_alpha 0 = no shadow; scale_milli 1000 = 1.0, applied
+    // to the node background/shadow rect around its centre
+    // (children/text keep layout geometry — honest limit).
+    shadow_dx: Vec<int>
+    shadow_dy: Vec<int>
+    shadow_blur: Vec<int>
+    shadow_alpha: Vec<int>
+    scale_milli: Vec<int>
     text_overflow: Vec<int>
     scroll_y: Vec<int>
     content_h: Vec<int>
@@ -130,6 +139,7 @@ forge Fusion {
     // seed), min_i/max_i/step_i (slider), caret + text_scroll in
     // pixels (field horizontal scroll so the caret stays visible).
     placeholder: Vec<str>
+    a11y_label: Vec<str>
     value_i: Vec<int>
     min_i: Vec<int>
     max_i: Vec<int>
@@ -155,6 +165,10 @@ forge Fusion {
     // (white box around the tapped button/toggle, phone proof).
     focus_visible: int
     events: Vec<int>
+    // IME composition (system input method): preedit text shown
+    // in the focused field, committed via fusion_ime_commit.
+    ime_active: int
+    ime_preedit: str
     // Animation clock + strands.
     now_ms: int
     anim_node: Vec<int>
@@ -164,6 +178,14 @@ forge Fusion {
     anim_start: Vec<int>
     anim_dur: Vec<int>
     anim_easing: Vec<int>
+    // Springs (fusion_spring): kind 0 = strand tween, 1 = spring.
+    // anim_value/anim_vel are the spring's live state; anim_start
+    // doubles as its last-tick timestamp.
+    anim_kind: Vec<int>
+    anim_value: Vec<float>
+    anim_vel: Vec<float>
+    anim_stiff: Vec<float>
+    anim_damp: Vec<float>
     // Display list (GPU backend): one command per rect/gradient,
     // clip captured at emit time. dl_on=1 makes paint emit here
     // instead of writing the framebuffer (fusion_render_dl).
@@ -182,6 +204,12 @@ forge Fusion {
     dl_clip_y: Vec<int>
     dl_clip_w: Vec<int>
     dl_clip_h: Vec<int>
+    // Decoded image asset (fusion_png_decode): packed RGBA pixels.
+    // One asset per engine for now; an IMAGE node with seed -2
+    // paints it (nearest-neighbour) instead of the procedural art.
+    img_w: int
+    img_h: int
+    img_pixels: Vec<int>
 }
 
 pulse fusion_new(fb_w: int, fb_h: int) -> Fusion {
@@ -199,9 +227,14 @@ pulse fusion_new(fb_w: int, fb_h: int) -> Fusion {
         justify: spawn Vec<int> { }, x: spawn Vec<int> { },
         y: spawn Vec<int> { }, w: spawn Vec<int> { }, h: spawn Vec<int> { },
         alpha: spawn Vec<int> { }, offset_x: spawn Vec<int> { },
-        offset_y: spawn Vec<int> { }, text_overflow: spawn Vec<int> { },
+        offset_y: spawn Vec<int> { },
+        shadow_dx: spawn Vec<int> { }, shadow_dy: spawn Vec<int> { },
+        shadow_blur: spawn Vec<int> { }, shadow_alpha: spawn Vec<int> { },
+        scale_milli: spawn Vec<int> { },
+        text_overflow: spawn Vec<int> { },
         scroll_y: spawn Vec<int> { }, content_h: spawn Vec<int> { },
-        placeholder: spawn Vec<str> { }, value_i: spawn Vec<int> { },
+        placeholder: spawn Vec<str> { }, a11y_label: spawn Vec<str> { },
+        value_i: spawn Vec<int> { },
         min_i: spawn Vec<int> { }, max_i: spawn Vec<int> { },
         step_i: spawn Vec<int> { }, caret: spawn Vec<int> { },
         text_scroll: spawn Vec<int> { },
@@ -209,18 +242,23 @@ pulse fusion_new(fb_w: int, fb_h: int) -> Fusion {
         fb: spawn Vec<int> { }, fb_w: fb_w, fb_h: fb_h,
         font: fusion_font_build(), hover: -1, pressed: -1, focus: -1,
         focus_visible: 0,
-        events: spawn Vec<int> { }, now_ms: 0,
+        events: spawn Vec<int> { }, ime_active: 0, ime_preedit: "",
+        now_ms: 0,
         anim_node: spawn Vec<int> { }, anim_prop: spawn Vec<int> { },
         anim_from: spawn Vec<float> { }, anim_to: spawn Vec<float> { },
         anim_start: spawn Vec<int> { }, anim_dur: spawn Vec<int> { },
         anim_easing: spawn Vec<int> { },
+        anim_kind: spawn Vec<int> { }, anim_value: spawn Vec<float> { },
+        anim_vel: spawn Vec<float> { }, anim_stiff: spawn Vec<float> { },
+        anim_damp: spawn Vec<float> { },
         dl_on: 0, dl_kind: spawn Vec<int> { }, dl_x: spawn Vec<int> { },
         dl_y: spawn Vec<int> { }, dl_w: spawn Vec<int> { },
         dl_h: spawn Vec<int> { }, dl_radius: spawn Vec<int> { },
         dl_color: spawn Vec<int> { }, dl_color2: spawn Vec<int> { },
         dl_alpha: spawn Vec<int> { }, dl_seed: spawn Vec<int> { },
         dl_clip_x: spawn Vec<int> { }, dl_clip_y: spawn Vec<int> { },
-        dl_clip_w: spawn Vec<int> { }, dl_clip_h: spawn Vec<int> { }
+        dl_clip_w: spawn Vec<int> { }, dl_clip_h: spawn Vec<int> { },
+        img_w: 0, img_h: 0, img_pixels: spawn Vec<int> { }
     }
     shadow i = 0
     while i < fb_w * fb_h {
@@ -302,10 +340,16 @@ pulse fusion_node(e: mut_ref Fusion, kind: int, text: str) -> int {
     e.alpha.push(255)
     e.offset_x.push(0)
     e.offset_y.push(0)
+    e.shadow_dx.push(0)
+    e.shadow_dy.push(0)
+    e.shadow_blur.push(0)
+    e.shadow_alpha.push(0)
+    e.scale_milli.push(1000)
     e.text_overflow.push(FUSION_TEXT_WRAP)
     e.scroll_y.push(0)
     e.content_h.push(0)
     e.placeholder.push("")
+    e.a11y_label.push("")
     e.value_i.push(0)
     e.min_i.push(0)
     e.max_i.push(0)

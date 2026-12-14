@@ -139,21 +139,29 @@ $XPHAGE build examples/counter.xp src/fusion.xp src/font.xp src/core.xp src/widg
 Note the file order: the entry file comes first, then the engine
 modules in the canonical order from `src/MODULES.md` (the same
 list `tests/run_tests.sh` and `tools/xui_compile.py` use). The engine uses
-only `extern "C"` xprt primitives and no stdlib `~link`, because the
-compiler currently resolves `~link` only for the entry file of a
-multi-file build (verified against v0.2.0) — a library cannot rely
-on it yet. That is a compiler limitation to fix in the `.xui`
-lowering stage, recorded here rather than worked around silently.
+only `extern "C"` xprt primitives and no stdlib `~link` by
+choice (zero-dependency engine); `~link` itself now resolves in
+every file of a multi-file build.
 
 ## Honest limits
 
 SPEC.md §5 in full. Short version: the software rasteriser is
 the golden oracle; Android renders the same tree through the
-display-list GLES3 backend (Vulkan/Metal/WebGPU still roadmap). ASCII bitmap text with
-wrap/ellipsis/clip (no shaping/kerning/Bangla yet); Image is
-procedural (no PNG/JPEG decoding); no shadow/transforms/springs
-yet; no system IME/accessibility; `.xui` compiles through the
-prototype tool, not yet the XPhage compiler itself.
+display-list GLES3 backend (Vulkan/Metal/WebGPU still roadmap).
+Text: ASCII bitmap glyphs with wrap/ellipsis/clip, plus
+cluster-correct segmentation (Bangla conjuncts/vowel signs count
+as one cell) and bidi-lite visual order — non-ASCII clusters
+paint as tofu boxes until the shaped SDF/MSDF atlas lands, so
+correct Bangla glyphs are not claimed yet. PNG decoding is
+pure XPhage (inflate + all filters, colour types 0/2/3/4/6,
+8/16-bit; interlaced rejected loudly); JPEG not yet. Shadow
+(layered-blur), scale transform (background rect; layout/text
+unscaled) and spring animation are in. IME composition state
+(begin/update/commit/cancel + preedit paint) and the
+accessibility semantic tree (`fusion_a11y_tree`) are engine-side;
+the platform bridges (Android InputConnection /
+AccessibilityNodeInfo) are not wired yet. `.xui` + `flux` lower
+natively in the compiler; the Python prototype is a test oracle.
 
 ## Layout of this repo
 

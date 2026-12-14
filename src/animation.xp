@@ -23,6 +23,48 @@ pulse fusion_strand(e: mut_ref Fusion, node: int, prop: int, from: float, to: fl
     e.anim_start.push(e.now_ms)
     e.anim_dur.push(fusion_max(dur_ms, 1))
     e.anim_easing.push(easing)
+    e.anim_kind.push(0)
+    e.anim_value.push(from)
+    e.anim_vel.push(0.0)
+    e.anim_stiff.push(0.0)
+    e.anim_damp.push(0.0)
+}
+
+// Spring animation: damped harmonic oscillator toward `to`,
+// integrated with semi-implicit Euler in fixed 1ms substeps on
+// the injected clock, so a frame at t is reproducible. stiffness
+// k and damping c are in per-second units (a = -k(x-to) - c*v);
+// c < 2*sqrt(k) overshoots, c = 2*sqrt(k) is critically damped.
+// Settles (snaps to `to`, stops counting as active) when both
+// displacement and velocity are tiny.
+pulse fusion_spring(e: mut_ref Fusion, node: int, prop: int, from: float, to: float, stiffness: float, damping: float) {
+    e.anim_node.push(node)
+    e.anim_prop.push(prop)
+    e.anim_from.push(from)
+    e.anim_to.push(to)
+    e.anim_start.push(e.now_ms)
+    e.anim_dur.push(0)
+    e.anim_easing.push(FUSION_EASE_LINEAR)
+    e.anim_kind.push(1)
+    e.anim_value.push(from)
+    e.anim_vel.push(0.0)
+    e.anim_stiff.push(stiffness)
+    e.anim_damp.push(damping)
+}
+
+pulse fusion_apply_anim(e: mut_ref Fusion, i: int, value: float) {
+    atom node = e.anim_node[i]
+    if e.anim_prop[i] == FUSION_PROP_ALPHA {
+        e.alpha[node] = fusion_clamp(cast(value * 255.0 + 0.5, int), 0, 255)
+    }
+    if e.anim_prop[i] == FUSION_PROP_OFFSET_X {
+        e.offset_x[node] = cast(value + 0.5, int)
+        if value < 0.0 { e.offset_x[node] = cast(value - 0.5, int) }
+    }
+    if e.anim_prop[i] == FUSION_PROP_OFFSET_Y {
+        e.offset_y[node] = cast(value + 0.5, int)
+        if value < 0.0 { e.offset_y[node] = cast(value - 0.5, int) }
+    }
 }
 
 pulse fusion_ease(easing: int, t: float) -> float {
@@ -44,25 +86,40 @@ pulse fusion_tick(e: mut_ref Fusion, now_ms: int) -> int {
     shadow active = 0
     shadow i = 0
     while i < e.anim_node.len() {
+        if e.anim_kind[i] == 1 {
+            shadow dt_ms = now_ms - e.anim_start[i]
+            if dt_ms < 0 { dt_ms = 0 }
+            if dt_ms > 100 { dt_ms = 100 }
+            e.anim_start[i] = now_ms
+            shadow step = 0
+            while step < dt_ms {
+                atom accel = 0.0 - e.anim_stiff[i] * (e.anim_value[i] - e.anim_to[i]) - e.anim_damp[i] * e.anim_vel[i]
+                e.anim_vel[i] = e.anim_vel[i] + accel * 0.001
+                e.anim_value[i] = e.anim_value[i] + e.anim_vel[i] * 0.001
+                step += 1
+            }
+            shadow disp = e.anim_value[i] - e.anim_to[i]
+            if disp < 0.0 { disp = 0.0 - disp }
+            shadow spd = e.anim_vel[i]
+            if spd < 0.0 { spd = 0.0 - spd }
+            if disp < 0.01 {
+                if spd < 0.01 {
+                    e.anim_value[i] = e.anim_to[i]
+                    e.anim_vel[i] = 0.0
+                } else { active = active + 1 }
+            } else { active = active + 1 }
+            fusion_apply_anim(e, i, e.anim_value[i])
+            i += 1
+        } else {
         shadow t = cast(now_ms - e.anim_start[i], float) / cast(e.anim_dur[i], float)
         if t < 0.0 { t = 0.0 }
         if t > 1.0 { t = 1.0 }
         if t < 1.0 { active = active + 1 }
         atom eased = fusion_ease(e.anim_easing[i], t)
         atom value = e.anim_from[i] + (e.anim_to[i] - e.anim_from[i]) * eased
-        atom node = e.anim_node[i]
-        if e.anim_prop[i] == FUSION_PROP_ALPHA {
-            e.alpha[node] = fusion_clamp(cast(value * 255.0 + 0.5, int), 0, 255)
-        }
-        if e.anim_prop[i] == FUSION_PROP_OFFSET_X {
-            e.offset_x[node] = cast(value + 0.5, int)
-            if value < 0.0 { e.offset_x[node] = cast(value - 0.5, int) }
-        }
-        if e.anim_prop[i] == FUSION_PROP_OFFSET_Y {
-            e.offset_y[node] = cast(value + 0.5, int)
-            if value < 0.0 { e.offset_y[node] = cast(value - 0.5, int) }
-        }
+        fusion_apply_anim(e, i, value)
         i += 1
+        }
     }
     return active
 }

@@ -441,3 +441,91 @@ pulse fusion_poll_event(e: mut_ref Fusion) -> int {
     e.events = rest
     return first
 }
+
+// ============================================================ IME
+// System input-method composition for the focused text field.
+// The platform shell (Android InputConnection / desktop IME)
+// drives begin/update/commit/cancel; the engine owns preedit
+// state and inserts committed UTF-8 at the caret. While composing,
+// fusion_key printable input is the shell's business, not ours.
+pulse fusion_ime_begin(e: mut_ref Fusion) -> int {
+    if e.focus < 0 { return 0 }
+    if e.kind[e.focus] != FUSION_TEXT_FIELD { return 0 }
+    e.ime_active = 1
+    e.ime_preedit = ""
+    return 1
+}
+
+pulse fusion_ime_update(e: mut_ref Fusion, preedit: str) {
+    if e.ime_active == 1 { e.ime_preedit = preedit }
+}
+
+pulse fusion_ime_commit(e: mut_ref Fusion, text: str) -> int {
+    if e.focus < 0 { return 0 }
+    if e.kind[e.focus] != FUSION_TEXT_FIELD { return 0 }
+    atom id = e.focus
+    shadow out = ""
+    shadow i = 0
+    while i < e.caret[id] {
+        out += fusion_byte_str(cast(e.text[id].byte_at(i), int))
+        i += 1
+    }
+    out += text
+    while i < e.text[id].len() {
+        out += fusion_byte_str(cast(e.text[id].byte_at(i), int))
+        i += 1
+    }
+    e.text[id] = out
+    e.caret[id] = e.caret[id] + text.len()
+    e.ime_active = 0
+    e.ime_preedit = ""
+    fusion_text_field_ensure_caret(e, id)
+    return 1
+}
+
+pulse fusion_ime_cancel(e: mut_ref Fusion) {
+    e.ime_active = 0
+    e.ime_preedit = ""
+}
+
+// ============================================================ accessibility
+// Role names follow the platform accessibility vocabularies
+// (Android AccessibilityNodeInfo class names / ARIA roles): the
+// shell maps these 1:1. fusion_a11y_tree serialises the semantic
+// tree (one line per node: role, label, bounds, focus state) --
+// the exact data a screen-reader bridge consumes, testable
+// without a device.
+pulse fusion_a11y_role(e: ref Fusion, id: int) -> str {
+    if e.kind[id] == FUSION_TRIGGER { return "button" }
+    if e.kind[id] == FUSION_TEXT_FIELD { return "textfield" }
+    if e.kind[id] == FUSION_TOGGLE { return "switch" }
+    if e.kind[id] == FUSION_SLIDER { return "slider" }
+    if e.kind[id] == FUSION_VISION { return "text" }
+    if e.kind[id] == FUSION_IMAGE { return "image" }
+    if e.kind[id] == FUSION_SCROLL { return "scroll" }
+    return "container"
+}
+
+pulse fusion_a11y_label_of(e: ref Fusion, id: int) -> str {
+    if e.a11y_label[id].len() > 0 { return e.a11y_label[id] }
+    if e.text[id].len() > 0 { return e.text[id] }
+    return e.placeholder[id]
+}
+
+pulse fusion_a11y_walk(e: ref Fusion, id: int, acc: str) -> str {
+    shadow out = acc
+    shadow focused = 0
+    if e.focus == id { focused = 1 }
+    out += f"{fusion_a11y_role(e, id)} \"{fusion_a11y_label_of(e, id)}\" {e.x[id]} {e.y[id]} {e.w[id]} {e.h[id]} focusable={fusion_is_focusable(e, id)} focused={focused}\n"
+    shadow child = e.first_child[id]
+    while child != -1 {
+        out = fusion_a11y_walk(e, child, out)
+        child = e.next_sibling[child]
+    }
+    return out
+}
+
+pulse fusion_a11y_tree(e: ref Fusion) -> str {
+    if e.root < 0 { return "" }
+    return fusion_a11y_walk(e, e.root, "")
+}

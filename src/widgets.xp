@@ -287,3 +287,38 @@ pulse weave_justify(e: mut_ref Fusion, id: int, justify: int) -> int {
     e.justify[id] = justify
     return id
 }
+
+// Drop shadow: offset + blur radius + alpha (0..255). Painted as
+// layered rounded rects under the node background (software and
+// display-list backends share the same rect commands).
+pulse weave_shadow(e: mut_ref Fusion, id: int, dx: int, dy: int, blur: int, alpha: int) -> int {
+    e.shadow_dx[id] = dx
+    e.shadow_dy[id] = dy
+    e.shadow_blur[id] = fusion_max(blur, 0)
+    e.shadow_alpha[id] = fusion_clamp(alpha, 0, 255)
+    return id
+}
+
+// Scale transform in per-mille (1000 = 1.0, 1500 = 1.5x), applied
+// to the background/shadow rect around the node centre. Layout,
+// children and text keep their geometry (honest limit until a
+// full transform stack lands).
+pulse weave_scale(e: mut_ref Fusion, id: int, milli: int) -> int {
+    e.scale_milli[id] = fusion_max(milli, 1)
+    return id
+}
+
+// Accessibility label override (screen reader name); empty means
+// fall back to the node text/placeholder.
+pulse weave_a11y_label(e: mut_ref Fusion, id: int, label: str) -> int {
+    e.a11y_label[id] = label
+    return id
+}
+
+// Image node painting the decoded asset (fusion_png_decode),
+// nearest-neighbour scaled to the node box.
+pulse fusion_image_decoded(e: mut_ref Fusion) -> int {
+    atom id = fusion_node(e, FUSION_IMAGE, "")
+    e.value_i[id] = -2
+    return id
+}

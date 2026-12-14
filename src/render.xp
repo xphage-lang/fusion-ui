@@ -158,10 +158,22 @@ pulse fusion_paint_text_field(e: mut_ref Fusion, id: int, nx: int, ny: int, alph
     shadow saved_w = e.clip_w
     shadow saved_h = e.clip_h
     fusion_clip_to(e, nx + e.pad_x[id], ny, e.w[id] - e.pad_x[id] * 2, e.h[id])
-    if e.text[id].len() == 0 {
+    shadow shown_text = e.text[id]
+    if e.ime_active == 1 {
+        if e.focus == id { shown_text = shown_text + e.ime_preedit }
+    }
+    if shown_text.len() == 0 {
         fusion_draw_text(e, nx + e.pad_x[id], ny + (e.h[id] - lh) / 2, e.placeholder[id], e.font_scale[id], fusion_color("#8A8AA3"), alpha)
     } else {
-        fusion_draw_text(e, nx + e.pad_x[id] - e.text_scroll[id], ny + (e.h[id] - lh) / 2, e.text[id], e.font_scale[id], e.fg[id], alpha)
+        fusion_draw_text(e, nx + e.pad_x[id] - e.text_scroll[id], ny + (e.h[id] - lh) / 2, shown_text, e.font_scale[id], e.fg[id], alpha)
+        if e.ime_active == 1 {
+            if e.focus == id {
+                // Composition underline under the preedit run.
+                atom pre_x = nx + e.pad_x[id] - e.text_scroll[id] + fusion_cluster_count(e.text[id]) * cw
+                atom pre_w = fusion_cluster_count(e.ime_preedit) * cw
+                fusion_fill_rounded(e, pre_x, ny + e.h[id] - 5, pre_w, 2, 0, fusion_color("#8B84FF"), alpha)
+            }
+        }
     }
     if e.focus == id {
         if (e.now_ms / 500) % 2 == 0 {
@@ -273,6 +285,28 @@ pulse fusion_paint_image(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha: in
         fusion_fill_rounded(e, nx, ny, e.w[id], e.h[id], e.radius[id], e.bg[id], alpha)
     }
     atom seed = e.value_i[id]
+    if seed == -2 {
+        // Decoded asset: nearest-neighbour sample, alpha blended.
+        if e.img_w > 0 {
+            if e.dl_on == 1 {
+                fusion_dl_emit(e, FUSION_DL_GRADIENT, nx, ny, e.w[id], e.h[id], e.radius[id], fusion_color("#888888"), fusion_color("#444444"), alpha, seed)
+                return
+            }
+            shadow ly2 = 0
+            while ly2 < e.h[id] {
+                shadow lx2 = 0
+                while lx2 < e.w[id] {
+                    atom sx = lx2 * e.img_w / fusion_max(e.w[id], 1)
+                    atom sy = ly2 * e.img_h / fusion_max(e.h[id], 1)
+                    atom pix = e.img_pixels[sy * e.img_w + sx]
+                    fusion_set_pixel(e, nx + lx2, ny + ly2, pix, alpha * (pix & 255) / 255)
+                    lx2 += 1
+                }
+                ly2 += 1
+            }
+            return
+        }
+    }
     atom col_a = fusion_image_color_a(seed)
     atom col_b = fusion_image_color_b(seed)
     if e.dl_on == 1 {
@@ -352,6 +386,25 @@ pulse fusion_paint(e: mut_ref Fusion, id: int, dx: int, dy: int, alpha: int) {
     if e.kind[id] == FUSION_TOGGLE { widget = 1 }
     if e.kind[id] == FUSION_SLIDER { widget = 1 }
     if e.kind[id] == FUSION_IMAGE { widget = 1 }
+    // Scale transform: background/shadow rect scaled around the
+    // node centre (layout/children/text unscaled, see weave_scale).
+    shadow pw = e.w[id] * e.scale_milli[id] / 1000
+    shadow ph = e.h[id] * e.scale_milli[id] / 1000
+    shadow px = nx + (e.w[id] - pw) / 2
+    shadow py = ny + (e.h[id] - ph) / 2
+    if e.shadow_alpha[id] > 0 {
+        // Layered rounded rects approximate blur: each outer layer
+        // is fainter. Same rect commands on both backends.
+        shadow layer = e.shadow_blur[id]
+        while layer >= 0 {
+            shadow la = e.shadow_alpha[id] * own_alpha / 255
+            if e.shadow_blur[id] > 0 {
+                la = la * (e.shadow_blur[id] + 1 - layer) / (e.shadow_blur[id] + 1)
+            }
+            fusion_fill_rounded(e, px + e.shadow_dx[id] - layer, py + e.shadow_dy[id] - layer, pw + layer * 2, ph + layer * 2, e.radius[id] + layer, fusion_color("#000000"), la)
+            layer -= 1
+        }
+    }
     if widget == 0 {
         if e.bg[id] >= 0 {
             shadow color = e.bg[id]
@@ -361,7 +414,7 @@ pulse fusion_paint(e: mut_ref Fusion, id: int, dx: int, dy: int, alpha: int) {
                     if e.pressed != id { color = fusion_shade(color, 115) }
                 }
             }
-            fusion_fill_rounded(e, nx, ny, e.w[id], e.h[id], e.radius[id], color, own_alpha)
+            fusion_fill_rounded(e, px, py, pw, ph, e.radius[id] * e.scale_milli[id] / 1000, color, own_alpha)
         }
     }
     if e.focus == id {
@@ -639,4 +692,547 @@ pulse fusion_save_png(e: ref Fusion, path: str) -> int {
     png += fusion_png_chunk("IDAT", idat)
     png += fusion_png_chunk("IEND", "")
     return fusion_write_file(path, png)
+}
+
+// ============================================================ PNG decode
+// Pure-XPhage PNG decoder (Stage 2): zlib/DEFLATE inflate
+// (stored, fixed-Huffman and dynamic-Huffman blocks), all five
+// scanline filters, colour types 0/2/3/4/6 at bit depth 8
+// (16-bit takes the high byte; palette + tRNS-free). Interlaced
+// (Adam7) and sub-byte depths are explicit failures (return 0),
+// never silent wrong pixels. JPEG is not decoded yet — stated
+// limit. Decoded pixels land in e.img_pixels (packed RGBA);
+// fusion_image_decoded makes a node that paints them.
+
+pulse fusion_bits(state: mut_ref Vec<int>, data: Vec<int>, n: int) -> int {
+    // state = [byte_pos, bit_buffer, bit_count]
+    while state[2] < n {
+        shadow b = 0
+        if state[0] < data.len() { b = data[state[0]] }
+        state[0] = state[0] + 1
+        state[1] = state[1] | (b << state[2])
+        state[2] = state[2] + 8
+    }
+    atom v = state[1] & ((1 << n) - 1)
+    state[1] = state[1] >> n
+    state[2] = state[2] - n
+    return v
+}
+
+// Canonical Huffman decode: counts[len], symbols in code order.
+pulse fusion_huff(state: mut_ref Vec<int>, data: Vec<int>, counts: Vec<int>, symbols: Vec<int>) -> int {
+    shadow code = 0
+    shadow first = 0
+    shadow index = 0
+    shadow len = 1
+    while len <= 15 {
+        code = code | fusion_bits(state, data, 1)
+        atom count = counts[len]
+        if code - first < count {
+            return symbols[index + (code - first)]
+        }
+        index = index + count
+        first = (first + count) * 2
+        code = code * 2
+        len += 1
+    }
+    return -1
+}
+
+pulse fusion_huff_build(lengths: Vec<int>, counts: mut_ref Vec<int>, symbols: mut_ref Vec<int>) {
+    shadow i = 0
+    while i < 16 { counts.push(0)
+        i += 1 }
+    i = 0
+    while i < lengths.len() {
+        counts[lengths[i]] = counts[lengths[i]] + 1
+        i += 1
+    }
+    counts[0] = 0
+    shadow offsets: Vec<int> = spawn Vec<int> { }
+    shadow off = 0
+    i = 0
+    while i < 16 { offsets.push(0)
+        i += 1 }
+    i = 1
+    while i < 16 {
+        offsets[i] = off
+        off = off + counts[i]
+        i += 1
+    }
+    i = 0
+    while i < off { symbols.push(0)
+        i += 1 }
+    i = 0
+    while i < lengths.len() {
+        if lengths[i] != 0 {
+            symbols[offsets[lengths[i]]] = i
+            offsets[lengths[i]] = offsets[lengths[i]] + 1
+        }
+        i += 1
+    }
+}
+
+pulse fusion_inflate_block(state: mut_ref Vec<int>, data: Vec<int>, lit_counts: Vec<int>, lit_syms: Vec<int>, dist_counts: Vec<int>, dist_syms: Vec<int>, out: mut_ref Vec<int>) -> int {
+    shadow len_base: Vec<int> = spawn Vec<int> { }
+    shadow len_extra: Vec<int> = spawn Vec<int> { }
+    shadow dist_base: Vec<int> = spawn Vec<int> { }
+    shadow dist_extra: Vec<int> = spawn Vec<int> { }
+    shadow lb: Vec<int> = spawn Vec<int> { }
+    lb.push(3)
+    lb.push(4)
+    lb.push(5)
+    lb.push(6)
+    lb.push(7)
+    lb.push(8)
+    lb.push(9)
+    lb.push(10)
+    lb.push(11)
+    lb.push(13)
+    lb.push(15)
+    lb.push(17)
+    lb.push(19)
+    lb.push(23)
+    lb.push(27)
+    lb.push(31)
+    lb.push(35)
+    lb.push(43)
+    lb.push(51)
+    lb.push(59)
+    lb.push(67)
+    lb.push(83)
+    lb.push(99)
+    lb.push(115)
+    lb.push(131)
+    lb.push(163)
+    lb.push(195)
+    lb.push(227)
+    lb.push(258)
+    shadow le: Vec<int> = spawn Vec<int> { }
+    le.push(0)
+    le.push(0)
+    le.push(0)
+    le.push(0)
+    le.push(0)
+    le.push(0)
+    le.push(0)
+    le.push(0)
+    le.push(1)
+    le.push(1)
+    le.push(1)
+    le.push(1)
+    le.push(2)
+    le.push(2)
+    le.push(2)
+    le.push(2)
+    le.push(3)
+    le.push(3)
+    le.push(3)
+    le.push(3)
+    le.push(4)
+    le.push(4)
+    le.push(4)
+    le.push(4)
+    le.push(5)
+    le.push(5)
+    le.push(5)
+    le.push(5)
+    le.push(0)
+    shadow db: Vec<int> = spawn Vec<int> { }
+    db.push(1)
+    db.push(2)
+    db.push(3)
+    db.push(4)
+    db.push(5)
+    db.push(7)
+    db.push(9)
+    db.push(13)
+    db.push(17)
+    db.push(25)
+    db.push(33)
+    db.push(49)
+    db.push(65)
+    db.push(97)
+    db.push(129)
+    db.push(193)
+    db.push(257)
+    db.push(385)
+    db.push(513)
+    db.push(769)
+    db.push(1025)
+    db.push(1537)
+    db.push(2049)
+    db.push(3073)
+    db.push(4097)
+    db.push(6145)
+    db.push(8193)
+    db.push(12289)
+    db.push(16385)
+    db.push(24577)
+    shadow de: Vec<int> = spawn Vec<int> { }
+    de.push(0)
+    de.push(0)
+    de.push(0)
+    de.push(0)
+    de.push(1)
+    de.push(1)
+    de.push(2)
+    de.push(2)
+    de.push(3)
+    de.push(3)
+    de.push(4)
+    de.push(4)
+    de.push(5)
+    de.push(5)
+    de.push(6)
+    de.push(6)
+    de.push(7)
+    de.push(7)
+    de.push(8)
+    de.push(8)
+    de.push(9)
+    de.push(9)
+    de.push(10)
+    de.push(10)
+    de.push(11)
+    de.push(11)
+    de.push(12)
+    de.push(12)
+    de.push(13)
+    de.push(13)
+    shadow t = 0
+    while t < 29 { len_base.push(lb[t])
+        len_extra.push(le[t])
+        t += 1 }
+    t = 0
+    while t < 30 { dist_base.push(db[t])
+        dist_extra.push(de[t])
+        t += 1 }
+    while 1 == 1 {
+        atom sym = fusion_huff(state, data, lit_counts, lit_syms)
+        if sym < 0 { return 0 }
+        if sym < 256 {
+            out.push(sym)
+        } else {
+            if sym == 256 { return 1 }
+            atom li = sym - 257
+            if li >= 29 { return 0 }
+            shadow length = len_base[li]
+            if len_extra[li] > 0 { length = length + fusion_bits(state, data, len_extra[li]) }
+            atom dsym = fusion_huff(state, data, dist_counts, dist_syms)
+            if dsym < 0 { return 0 }
+            if dsym >= 30 { return 0 }
+            shadow dist = dist_base[dsym]
+            if dist_extra[dsym] > 0 { dist = dist + fusion_bits(state, data, dist_extra[dsym]) }
+            if dist > out.len() { return 0 }
+            shadow k = 0
+            while k < length {
+                out.push(out[out.len() - dist])
+                k += 1
+            }
+        }
+    }
+    return 0
+}
+
+// Inflate a raw DEFLATE stream starting at byte `start`.
+pulse fusion_inflate(data: Vec<int>, start: int, out: mut_ref Vec<int>) -> int {
+    shadow state: Vec<int> = spawn Vec<int> { }
+    state.push(start)
+    state.push(0)
+    state.push(0)
+    while 1 == 1 {
+        atom bfinal = fusion_bits(state, data, 1)
+        atom btype = fusion_bits(state, data, 2)
+        if btype == 0 {
+            // Stored: align to byte, LEN/NLEN, copy.
+            state[1] = 0
+            state[2] = 0
+            if state[0] + 4 > data.len() { return 0 }
+            atom len = data[state[0]] | (data[state[0] + 1] << 8)
+            state[0] = state[0] + 4
+            shadow k = 0
+            while k < len {
+                if state[0] >= data.len() { return 0 }
+                out.push(data[state[0]])
+                state[0] = state[0] + 1
+                k += 1
+            }
+        } else {
+            shadow lit_lengths: Vec<int> = spawn Vec<int> { }
+            shadow dist_lengths: Vec<int> = spawn Vec<int> { }
+            if btype == 1 {
+                shadow i = 0
+                while i < 288 {
+                    if i < 144 { lit_lengths.push(8) }
+                    if i >= 144 { if i < 256 { lit_lengths.push(9) } }
+                    if i >= 256 { if i < 280 { lit_lengths.push(7) } }
+                    if i >= 280 { lit_lengths.push(8) }
+                    i += 1
+                }
+                i = 0
+                while i < 32 { dist_lengths.push(5)
+                    i += 1 }
+            } else {
+                if btype != 2 { return 0 }
+                atom hlit = fusion_bits(state, data, 5) + 257
+                atom hdist = fusion_bits(state, data, 5) + 1
+                atom hclen = fusion_bits(state, data, 4) + 4
+                shadow order: Vec<int> = spawn Vec<int> { }
+    order.push(16)
+    order.push(17)
+    order.push(18)
+    order.push(0)
+    order.push(8)
+    order.push(7)
+    order.push(9)
+    order.push(6)
+    order.push(10)
+    order.push(5)
+    order.push(11)
+    order.push(4)
+    order.push(12)
+    order.push(3)
+    order.push(13)
+    order.push(2)
+    order.push(14)
+    order.push(1)
+    order.push(15)
+                shadow cl_lengths: Vec<int> = spawn Vec<int> { }
+                shadow i = 0
+                while i < 19 { cl_lengths.push(0)
+                    i += 1 }
+                i = 0
+                while i < hclen {
+                    cl_lengths[order[i]] = fusion_bits(state, data, 3)
+                    i += 1
+                }
+                shadow cl_counts: Vec<int> = spawn Vec<int> { }
+                shadow cl_syms: Vec<int> = spawn Vec<int> { }
+                fusion_huff_build(cl_lengths, cl_counts, cl_syms)
+                shadow all_lengths: Vec<int> = spawn Vec<int> { }
+                while all_lengths.len() < hlit + hdist {
+                    atom sym = fusion_huff(state, data, cl_counts, cl_syms)
+                    if sym < 0 { return 0 }
+                    if sym < 16 {
+                        all_lengths.push(sym)
+                    } else {
+                        if sym == 16 {
+                            if all_lengths.len() == 0 { return 0 }
+                            atom prev = all_lengths[all_lengths.len() - 1]
+                            atom rep = 3 + fusion_bits(state, data, 2)
+                            shadow k = 0
+                            while k < rep { all_lengths.push(prev)
+                                k += 1 }
+                        }
+                        if sym == 17 {
+                            atom rep = 3 + fusion_bits(state, data, 3)
+                            shadow k = 0
+                            while k < rep { all_lengths.push(0)
+                                k += 1 }
+                        }
+                        if sym == 18 {
+                            atom rep = 11 + fusion_bits(state, data, 7)
+                            shadow k = 0
+                            while k < rep { all_lengths.push(0)
+                                k += 1 }
+                        }
+                    }
+                }
+                shadow i2 = 0
+                while i2 < hlit { lit_lengths.push(all_lengths[i2])
+                    i2 += 1 }
+                while i2 < hlit + hdist { dist_lengths.push(all_lengths[i2])
+                    i2 += 1 }
+            }
+            shadow lit_counts: Vec<int> = spawn Vec<int> { }
+            shadow lit_syms: Vec<int> = spawn Vec<int> { }
+            shadow dist_counts: Vec<int> = spawn Vec<int> { }
+            shadow dist_syms: Vec<int> = spawn Vec<int> { }
+            fusion_huff_build(lit_lengths, lit_counts, lit_syms)
+            fusion_huff_build(dist_lengths, dist_counts, dist_syms)
+            if fusion_inflate_block(state, data, lit_counts, lit_syms, dist_counts, dist_syms, out) == 0 { return 0 }
+        }
+        if bfinal == 1 { return 1 }
+    }
+    return 0
+}
+
+pulse fusion_be32_at(data: Vec<int>, i: int) -> int {
+    return (data[i] << 24) | (data[i + 1] << 16) | (data[i + 2] << 8) | data[i + 3]
+}
+
+pulse fusion_paeth(a: int, b: int, c: int) -> int {
+    atom p = a + b - c
+    shadow pa = p - a
+    if pa < 0 { pa = 0 - pa }
+    shadow pb = p - b
+    if pb < 0 { pb = 0 - pb }
+    shadow pc = p - c
+    if pc < 0 { pc = 0 - pc }
+    if pa <= pb { if pa <= pc { return a } }
+    if pb <= pc { return b }
+    return c
+}
+
+// Decode PNG bytes (as a str, byte_at semantics) into
+// e.img_pixels. Returns 1 on success, 0 on any unsupported or
+// corrupt input (engine image state then unchanged).
+pulse fusion_png_decode(e: mut_ref Fusion, png: str) -> int {
+    shadow data: Vec<int> = spawn Vec<int> { }
+    shadow i = 0
+    while i < png.len() {
+        data.push(cast(png.byte_at(i), int))
+        i += 1
+    }
+    if data.len() < 8 { return 0 }
+    shadow sig: Vec<int> = spawn Vec<int> { }
+    sig.push(137)
+    sig.push(80)
+    sig.push(78)
+    sig.push(71)
+    sig.push(13)
+    sig.push(10)
+    sig.push(26)
+    sig.push(10)
+    i = 0
+    while i < 8 {
+        if data[i] != sig[i] { return 0 }
+        i += 1
+    }
+    shadow w = 0
+    shadow h = 0
+    shadow depth = 0
+    shadow ctype = -1
+    shadow interlace = 0
+    shadow palette: Vec<int> = spawn Vec<int> { }
+    shadow idat: Vec<int> = spawn Vec<int> { }
+    shadow pos = 8
+    while pos + 8 <= data.len() {
+        atom clen = fusion_be32_at(data, pos)
+        shadow ctype_str = ""
+        shadow k = 0
+        while k < 4 {
+            ctype_str += fusion_byte_str(data[pos + 4 + k])
+            k += 1
+        }
+        if pos + 12 + clen > data.len() { return 0 }
+        if ctype_str == "IHDR" {
+            w = fusion_be32_at(data, pos + 8)
+            h = fusion_be32_at(data, pos + 12)
+            depth = data[pos + 16]
+            ctype = data[pos + 17]
+            interlace = data[pos + 20]
+        }
+        if ctype_str == "PLTE" {
+            k = 0
+            while k < clen {
+                palette.push(data[pos + 8 + k])
+                k += 1
+            }
+        }
+        if ctype_str == "IDAT" {
+            k = 0
+            while k < clen {
+                idat.push(data[pos + 8 + k])
+                k += 1
+            }
+        }
+        if ctype_str == "IEND" { pos = data.len() }
+        pos = pos + 12 + clen
+    }
+    if w <= 0 { return 0 }
+    if h <= 0 { return 0 }
+    if interlace != 0 { return 0 }
+    if depth != 8 { if depth != 16 { return 0 } }
+    shadow channels = 0
+    if ctype == 0 { channels = 1 }
+    if ctype == 2 { channels = 3 }
+    if ctype == 3 { channels = 1 }
+    if ctype == 4 { channels = 2 }
+    if ctype == 6 { channels = 4 }
+    if channels == 0 { return 0 }
+    if idat.len() < 2 { return 0 }
+    // zlib header: CMF/FLG, deflate starts at byte 2 (no preset dict).
+    if idat[1] & 32 { return 0 }
+    shadow raw: Vec<int> = spawn Vec<int> { }
+    if fusion_inflate(idat, 2, raw) == 0 { return 0 }
+    atom bytes_per_chan = depth / 8
+    atom bpp = channels * bytes_per_chan
+    atom stride = w * bpp
+    if raw.len() < h * (stride + 1) { return 0 }
+    shadow pixels: Vec<int> = spawn Vec<int> { }
+    shadow prev_row: Vec<int> = spawn Vec<int> { }
+    i = 0
+    while i < stride { prev_row.push(0)
+        i += 1 }
+    shadow y = 0
+    while y < h {
+        atom filter = raw[y * (stride + 1)]
+        shadow row: Vec<int> = spawn Vec<int> { }
+        shadow x = 0
+        while x < stride {
+            atom v = raw[y * (stride + 1) + 1 + x]
+            shadow a = 0
+            if x >= bpp { a = row[x - bpp] }
+            atom b = prev_row[x]
+            shadow c = 0
+            if x >= bpp { c = prev_row[x - bpp] }
+            shadow recon = v
+            if filter == 1 { recon = (v + a) & 255 }
+            if filter == 2 { recon = (v + b) & 255 }
+            if filter == 3 { recon = (v + (a + b) / 2) & 255 }
+            if filter == 4 { recon = (v + fusion_paeth(a, b, c)) & 255 }
+            if filter > 4 { return 0 }
+            row.push(recon)
+            x += 1
+        }
+        // Expand to packed RGBA.
+        shadow px = 0
+        while px < w {
+            atom base = px * bpp
+            shadow r = 0
+            shadow g = 0
+            shadow bl = 0
+            shadow al = 255
+            if ctype == 0 {
+                r = row[base]
+                g = r
+                bl = r
+            }
+            if ctype == 2 {
+                r = row[base]
+                g = row[base + bytes_per_chan]
+                bl = row[base + bytes_per_chan * 2]
+            }
+            if ctype == 3 {
+                atom pi = row[base] * 3
+                if pi + 2 < palette.len() {
+                    r = palette[pi]
+                    g = palette[pi + 1]
+                    bl = palette[pi + 2]
+                }
+            }
+            if ctype == 4 {
+                r = row[base]
+                g = r
+                bl = r
+                al = row[base + bytes_per_chan]
+            }
+            if ctype == 6 {
+                r = row[base]
+                g = row[base + bytes_per_chan]
+                bl = row[base + bytes_per_chan * 2]
+                al = row[base + bytes_per_chan * 3]
+            }
+            pixels.push((r << 24) | (g << 16) | (bl << 8) | al)
+            px += 1
+        }
+        prev_row = row
+        y += 1
+    }
+    e.img_w = w
+    e.img_h = h
+    e.img_pixels = pixels
+    return 1
 }
