@@ -61,7 +61,11 @@ mkdir -p "$WORK/lib"
 echo "== emitting XPhage app + engine (transpiler)"
 mkdir -p "$WORK/gen"
 ROOT="$(pwd)"
-if [ "${APP_XUI:-0}" = "1" ]; then
+if [ "${APP_CAPSID:-0}" = "1" ]; then
+    ENTRY1="$ROOT/app_capsid/capsid.xui"
+    ENTRY2="$ROOT/app_capsid/glue.xp0"
+    echo "== Capsid mobile .xui scene (compiler-native lowering)"
+elif [ "${APP_XUI:-0}" = "1" ]; then
     ENTRY1="$ROOT/app_xui/proof.xui"
     ENTRY2="$ROOT/app_xui/glue.xp0"
     echo "== .xui proof scene (compiler-native lowering)"
@@ -117,7 +121,14 @@ ls -lh "$WORK/dex/classes.dex"
 # --- 2. Package: aapt2 links the manifest, then add native libs ---
 echo "== packaging APK"
 MANIFEST=app/src/main/AndroidManifest.xml
-if [ "${APP_XUI:-0}" = "1" ]; then
+if [ "${APP_CAPSID:-0}" = "1" ]; then
+    MANIFEST="$WORK/AndroidManifest.xml"
+    sed -e 's/android:versionCode="12"/android:versionCode="16"/' \
+        -e 's/android:versionName="0.1.11-proof"/android:versionName="0.1.0-capsid-mobile"/' \
+        -e 's/android:label="Fusion UI Proof"/android:label="Capsid"/' \
+        -e 's/package="org.aeoncorex.fusionui.proof"/package="org.aeoncorex.capsid"/' \
+        app/src/main/AndroidManifest.xml > "$MANIFEST"
+elif [ "${APP_XUI:-0}" = "1" ]; then
     MANIFEST="$WORK/AndroidManifest.xml"
     sed -e 's/android:versionCode="12"/android:versionCode="15"/' \
         -e 's/android:versionName="0.1.11-proof"/android:versionName="0.1.14-xui-proof"/' \
