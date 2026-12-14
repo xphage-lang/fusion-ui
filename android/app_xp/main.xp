@@ -1,0 +1,338 @@
+// main.xp -- Fusion UI Android app, written in XPhage.
+//
+// This is the real engine on the phone: the scene below is built
+// with the Fusion builder API, laid out / hit-tested / painted by
+// the XPhage engine modules (src/*.xp), and painted into a display
+// list (fusion_render_dl) that the thin GLES3 shell
+// (app/src/main/cpp/shell.cpp.inc) turns into GPU triangles.
+// The shell owns only the window, EGL, touch/key forwarding and
+// the frame clock -- no widget logic lives in C++ any more.
+//
+// Overlap fixes from the widget phone proof are structural here:
+// the slider percent sits in the same row as its label (never
+// under the toggle), the toggle state sits beside the switch,
+// and the scroll header is a separate row above a clipped Scroll
+// node whose rows have real gap/padding.
+//
+// Entry file first, then the canonical engine list (src/MODULES.md):
+//   $XPHAGE --emit=cpp android/app_xp/main.xp src/fusion.xp \
+//     src/font.xp src/core.xp src/widgets.xp src/text.xp \
+//     src/layout.xp src/input.xp src/animation.xp src/render.xp
+
+atom ACTION_TAP: int = 1
+atom ACTION_FIELD: int = 2
+atom ACTION_TOGGLE: int = 3
+atom ACTION_SLIDER: int = 4
+
+// flux reactive state: bound labels re-evaluate in app_frame.
+flux tap_count: int = 0
+flux slider_pct: int = 65
+flux anim_on: int = 1
+
+shadow count_label: int = -1
+shadow pct_label: int = -1
+shadow state_label: int = -1
+shadow image_node: int = -1
+shadow scroll_node: int = -1
+shadow field_node: int = -1
+shadow fps_label: int = -1
+shadow dragging_scroll: int = 0
+shadow last_touch_y: int = 0
+shadow shown_count: int = -1
+shadow shown_pct: int = -1
+shadow shown_state: int = -1
+
+pulse app_build(e: mut_ref Fusion) {
+    atom root = fusion_orbit(e)
+    weave_background(e, root, "#0D0D1A")
+    weave_align(e, root, FUSION_STRETCH)
+    weave_padding(e, root, 16, 12)
+    weave_gap(e, root, 10)
+    fusion_set_root(e, root)
+
+    atom title = fusion_vision(e, "FUSION UI")
+    weave_font_scale(e, title, 2)
+    weave_align(e, title, FUSION_CENTER)
+    fusion_add(e, root, title)
+    atom subtitle = fusion_vision(e, "XPHAGE ENGINE - GLES3 GPU")
+    weave_foreground(e, subtitle, "#00E5FF")
+    weave_align(e, subtitle, FUSION_CENTER)
+    fusion_add(e, root, subtitle)
+
+    // Counter card.
+    atom card = fusion_signal(e)
+    weave_background(e, card, "#171736")
+    weave_corner_radius(e, card, 14)
+    weave_padding(e, card, 14, 12)
+    weave_gap(e, card, 10)
+    weave_align(e, card, FUSION_STRETCH)
+    fusion_add(e, root, card)
+    atom taps_row = fusion_orbit_h(e)
+    weave_align(e, taps_row, FUSION_CENTER)
+    fusion_add(e, card, taps_row)
+    atom taps_word = fusion_vision(e, "TAPS")
+    weave_foreground(e, taps_word, "#A8A8C8")
+    fusion_add(e, taps_row, taps_word)
+    fusion_add(e, taps_row, fusion_spacer_weight(e, 1))
+    count_label = fusion_vision(e, "0")
+    weave_font_scale(e, count_label, 2)
+    weave_foreground(e, count_label, "#00E5C7")
+    fusion_add(e, taps_row, count_label)
+    atom tap_btn = fusion_trigger(e, "TAP BUTTON", ACTION_TAP)
+    weave_background(e, tap_btn, "#6C63FF")
+    weave_corner_radius(e, tap_btn, 10)
+    weave_padding(e, tap_btn, 16, 11)
+    weave_fill_width(e, tap_btn)
+    fusion_add(e, card, tap_btn)
+
+    // Text field.
+    atom field_word = fusion_vision(e, "TEXT FIELD")
+    weave_foreground(e, field_word, "#A8D8FF")
+    fusion_add(e, root, field_word)
+    field_node = fusion_text_field(e, "Tap to type", ACTION_FIELD)
+    weave_corner_radius(e, field_node, 10)
+    weave_padding(e, field_node, 12, 11)
+    weave_fill_width(e, field_node)
+    fusion_add(e, root, field_node)
+
+    // Toggle + state in ONE row (state beside the switch, never
+    // underneath it where the slider label used to collide).
+    atom toggle_row = fusion_orbit_h(e)
+    weave_align(e, toggle_row, FUSION_CENTER)
+    weave_gap(e, toggle_row, 10)
+    fusion_add(e, root, toggle_row)
+    atom tog = fusion_toggle(e, "Animation", 1, ACTION_TOGGLE)
+    weave_weight(e, tog, 1)
+    fusion_add(e, toggle_row, tog)
+    state_label = fusion_vision(e, "ON")
+    weave_foreground(e, state_label, "#00E5C7")
+    fusion_add(e, toggle_row, state_label)
+
+    // Slider label + percent in ONE row, slider below with gap.
+    atom slider_row = fusion_orbit_h(e)
+    weave_align(e, slider_row, FUSION_CENTER)
+    fusion_add(e, root, slider_row)
+    atom slider_word = fusion_vision(e, "Image hue")
+    weave_foreground(e, slider_word, "#A8D8FF")
+    fusion_add(e, slider_row, slider_word)
+    fusion_add(e, slider_row, fusion_spacer_weight(e, 1))
+    pct_label = fusion_vision(e, "65%")
+    weave_foreground(e, pct_label, "#FFFFFF")
+    fusion_add(e, slider_row, pct_label)
+    atom sld = fusion_slider(e, 0, 100, 65, ACTION_SLIDER)
+    weave_fill_width(e, sld)
+    fusion_add(e, root, sld)
+
+    image_node = fusion_image(e, 0)
+    weave_fill_width(e, image_node)
+    weave_height(e, image_node, 84)
+    weave_corner_radius(e, image_node, 12)
+    fusion_add(e, root, image_node)
+
+    // Scroll header is its own row; rows live inside the clipped
+    // Scroll node with gap, so row text never touches the header.
+    atom scroll_word = fusion_vision(e, "SCROLL LIST - DRAG")
+    weave_foreground(e, scroll_word, "#A8D8FF")
+    fusion_add(e, root, scroll_word)
+    scroll_node = fusion_scroll(e)
+    weave_background(e, scroll_node, "#111126")
+    weave_corner_radius(e, scroll_node, 12)
+    weave_padding(e, scroll_node, 10, 8)
+    weave_gap(e, scroll_node, 6)
+    weave_align(e, scroll_node, FUSION_STRETCH)
+    weave_height(e, scroll_node, 140)
+    weave_weight(e, scroll_node, 1)
+    fusion_add(e, root, scroll_node)
+    shadow i = 1
+    while i <= 20 {
+        atom row_card = fusion_signal(e)
+        weave_background(e, row_card, "#1C1C38")
+        weave_corner_radius(e, row_card, 8)
+        weave_padding(e, row_card, 12, 8)
+        fusion_add(e, scroll_node, row_card)
+        fusion_add(e, row_card, fusion_vision(e, f"Widget row {i}"))
+        i += 1
+    }
+
+    fps_label = fusion_vision(e, "FPS --")
+    weave_foreground(e, fps_label, "#7DE8A8")
+    weave_align(e, fps_label, FUSION_CENTER)
+    fusion_add(e, root, fps_label)
+}
+
+pulse app_drain(e: mut_ref Fusion) {
+    shadow ev = fusion_poll_event(e)
+    while ev != -1 {
+        if ev == ACTION_TAP { tap_count = tap_count + 1 }
+        if ev == ACTION_TOGGLE {
+            if anim_on == 1 { anim_on = 0 } else { anim_on = 1 }
+        }
+        ev = fusion_poll_event(e)
+    }
+    // Slider value is read live (drag emits continuously).
+    shadow pct = -1
+    shadow n = 0
+    while n < e.kind.len() {
+        if e.kind[n] == FUSION_SLIDER { pct = e.value_i[n] }
+        n += 1
+    }
+    if pct >= 0 {
+        slider_pct = pct
+        fusion_set_image_seed(e, image_node, pct / 17)
+    }
+}
+
+// One frame: tick animation, absorb events, refresh flux-bound
+// labels, paint the display list. Returns the DL command count.
+pulse app_frame(e: mut_ref Fusion, now_ms: int) -> int {
+    fusion_tick(e, now_ms)
+    app_drain(e)
+    if shown_count != tap_count {
+        shown_count = tap_count
+        fusion_set_text(e, count_label, f"{tap_count}")
+    }
+    if shown_pct != slider_pct {
+        shown_pct = slider_pct
+        fusion_set_text(e, pct_label, f"{slider_pct}%")
+    }
+    if shown_state != anim_on {
+        shown_state = anim_on
+        if anim_on == 1 {
+            fusion_set_text(e, state_label, "ON")
+        } else {
+            fusion_set_text(e, state_label, "OFF")
+        }
+    }
+    return fusion_render_dl(e, fusion_color("#0D0D1A"))
+}
+
+pulse app_set_fps(e: mut_ref Fusion, fps: int, ms10: int, cmds: int) {
+    fusion_set_text(e, fps_label, f"FPS {fps}  {ms10 / 10}.{ms10 % 10} MS  DL {cmds}")
+}
+
+pulse app_field_focused(e: ref Fusion) -> int {
+    if e.focus == field_node { return 1 }
+    return 0
+}
+
+pulse app_unfocus(e: mut_ref Fusion) {
+    e.focus = -1
+}
+
+// kind: 0 down, 1 move, 2 up. Scroll drag is app-level: a press
+// inside the Scroll node that hits no widget drags the list.
+pulse app_pointer(e: mut_ref Fusion, kind: int, px: int, py: int) {
+    if kind == 0 {
+        last_touch_y = py
+        dragging_scroll = 0
+        if scroll_node >= 0 {
+            if px >= e.x[scroll_node] {
+                if px < e.x[scroll_node] + e.w[scroll_node] {
+                    if py >= e.y[scroll_node] {
+                        if py < e.y[scroll_node] + e.h[scroll_node] {
+                            dragging_scroll = 1
+                        }
+                    }
+                }
+            }
+        }
+        fusion_pointer_down(e, px, py)
+    }
+    if kind == 1 {
+        if dragging_scroll == 1 {
+            fusion_scroll_by(e, scroll_node, last_touch_y - py)
+            last_touch_y = py
+        }
+        fusion_pointer_move(e, px, py)
+    }
+    if kind == 2 {
+        dragging_scroll = 0
+        fusion_pointer_up(e, px, py)
+    }
+    app_drain(e)
+}
+
+pulse app_key(e: mut_ref Fusion, code: int) -> int {
+    atom handled = fusion_key(e, code)
+    app_drain(e)
+    return handled
+}
+
+// ------------------------------------------------------------ keyboard
+// On-screen keyboard as its own engine scene (NativeActivity has
+// no IME yet): Trigger action ids ARE the key codes.
+pulse app_build_keyboard(e: mut_ref Fusion) {
+    atom root = fusion_orbit(e)
+    weave_background(e, root, "#14142A")
+    weave_align(e, root, FUSION_STRETCH)
+    weave_padding(e, root, 8, 8)
+    weave_gap(e, root, 6)
+    fusion_set_root(e, root)
+    app_kb_row(e, root, "ABCDEFGHIJ")
+    app_kb_row(e, root, "KLMNOPQRST")
+    atom row3 = fusion_orbit_h(e)
+    weave_gap(e, row3, 6)
+    weave_align(e, row3, FUSION_STRETCH)
+    fusion_add(e, root, row3)
+    shadow i = 0
+    while i < 6 {
+        atom ch = fusion_byte_str(85 + i)
+        atom key = fusion_trigger(e, ch, 85 + i)
+        app_kb_style(e, key, 1)
+        fusion_add(e, row3, key)
+        i += 1
+    }
+    atom del = fusion_trigger(e, "DEL", 8)
+    app_kb_style(e, del, 4)
+    fusion_add(e, row3, del)
+    atom row4 = fusion_orbit_h(e)
+    weave_gap(e, row4, 6)
+    weave_align(e, row4, FUSION_STRETCH)
+    fusion_add(e, root, row4)
+    atom space = fusion_trigger(e, "SPACE", 32)
+    app_kb_style(e, space, 7)
+    fusion_add(e, row4, space)
+    atom done = fusion_trigger(e, "DONE", 13)
+    app_kb_style(e, done, 3)
+    weave_background(e, done, "#0E6E63")
+    fusion_add(e, row4, done)
+}
+
+pulse app_kb_style(e: mut_ref Fusion, key: int, weight: int) {
+    weave_background(e, key, "#23233C")
+    weave_corner_radius(e, key, 6)
+    weave_padding(e, key, 0, 10)
+    weave_weight(e, key, weight)
+}
+
+pulse app_kb_row(e: mut_ref Fusion, root: int, letters: str) {
+    atom row = fusion_orbit_h(e)
+    weave_gap(e, row, 6)
+    weave_align(e, row, FUSION_STRETCH)
+    fusion_add(e, root, row)
+    shadow i = 0
+    while i < letters.len() {
+        atom code = cast(letters.byte_at(i), int)
+        atom key = fusion_trigger(e, fusion_byte_str(code), code)
+        app_kb_style(e, key, 1)
+        fusion_add(e, row, key)
+        i += 1
+    }
+}
+
+// Returns the tapped key code, or -1. kind: 0 down, 2 up.
+pulse app_keyboard_pointer(e: mut_ref Fusion, kind: int, px: int, py: int) -> int {
+    if kind == 0 { fusion_pointer_down(e, px, py) }
+    if kind == 2 { fusion_pointer_up(e, px, py) }
+    atom ev = fusion_poll_event(e)
+    if ev != -1 { return ev }
+    return -1
+}
+
+pulse app_keyboard_frame(e: mut_ref Fusion) -> int {
+    return fusion_render_dl(e, fusion_color("#14142A"))
+}
+
+pulse main() -> int {
+    return 0
+}
