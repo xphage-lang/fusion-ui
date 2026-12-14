@@ -1,0 +1,157 @@
+extern "C" {
+    pulse xprt_arg_count() -> int
+    pulse xprt_arg_get(i: int) -> str
+}
+// counter.xp -- Fusion UI Stage 1 counter demo.
+//
+// The runnable spelling of examples/counter.xui (the README target
+// API, which does not compile yet): same screen, built with the
+// builder API that mirrors the .xui names. It drives the engine the
+// way a platform shell will -- layout, pointer input, strand
+// animation on an injected clock, render -- then writes PPM + PNG
+// screenshots. Deterministic: fixed clock, simulated clicks, so the
+// output is a golden image (tests/golden/).
+//
+// Run (from the repo root, compiler binary in $XPHAGE):
+//   $XPHAGE build examples/counter.xp src/fusion.xp src/font.xp src/core.xp src/widgets.xp src/text.xp src/layout.xp src/input.xp src/animation.xp src/render.xp
+//   ./a.out [output-dir]        (default: current directory)
+
+
+atom ACTION_DECREMENT: int = 1
+atom ACTION_INCREMENT: int = 2
+
+pulse click(e: mut_ref Fusion, node: int) {
+    atom cx = e.x[node] + e.w[node] / 2
+    atom cy = e.y[node] + e.h[node] / 2
+    fusion_pointer_move(e, cx, cy)
+    fusion_pointer_down(e, cx, cy)
+    fusion_pointer_up(e, cx, cy)
+}
+
+pulse main() -> int {
+    shadow out_dir = "."
+    if xprt_arg_count() > 1 { out_dir = xprt_arg_get(1) }
+
+    shadow e = fusion_new(320, 240)
+    shadow count = 0
+
+    // Scaffold: top bar + content column.
+    atom root = fusion_orbit(e)
+    weave_background(e, root, "#12121E")
+    weave_align(e, root, FUSION_STRETCH)
+    fusion_set_root(e, root)
+
+    atom top_bar = fusion_orbit_h(e)
+    weave_background(e, top_bar, "#6C63FF")
+    weave_padding(e, top_bar, 16, 12)
+    weave_align(e, top_bar, FUSION_CENTER)
+    fusion_add(e, root, top_bar)
+    atom hello = fusion_vision(e, "Hello Guest")
+    fusion_add(e, top_bar, hello)
+    fusion_add(e, top_bar, fusion_spacer_weight(e, 1))
+    atom score = fusion_vision(e, "Score: 0")
+    fusion_add(e, top_bar, score)
+
+    atom content = fusion_orbit(e)
+    weave_padding(e, content, 16, 12)
+    weave_gap(e, content, 10)
+    weave_align(e, content, FUSION_STRETCH)
+    weave_weight(e, content, 1)
+    fusion_add(e, root, content)
+
+    // Signal card with the counter row.
+    atom card = fusion_signal(e)
+    weave_background(e, card, "#1A1A2E")
+    weave_padding(e, card, 20, 12)
+    weave_corner_radius(e, card, 16)
+    weave_align(e, card, FUSION_STRETCH)
+    fusion_add(e, content, card)
+    atom card_col = fusion_orbit(e)
+    weave_gap(e, card_col, 12)
+    weave_align(e, card_col, FUSION_CENTER)
+    fusion_add(e, card, card_col)
+    atom title = fusion_vision(e, "Counter Demo")
+    fusion_add(e, card_col, title)
+    atom row = fusion_orbit_h(e)
+    weave_align(e, row, FUSION_CENTER)
+    weave_gap(e, row, 16)
+    fusion_add(e, card_col, row)
+    atom minus = fusion_trigger(e, "-", ACTION_DECREMENT)
+    fusion_add(e, row, minus)
+    atom count_label = fusion_vision(e, "0")
+    weave_font_scale(e, count_label, 2)
+    weave_align(e, count_label, FUSION_CENTER)
+    fusion_add(e, row, count_label)
+    atom plus = fusion_trigger(e, "+", ACTION_INCREMENT)
+    fusion_add(e, row, plus)
+
+    // Stats row: two Signal cards, weight-shared width.
+    atom stats = fusion_orbit_h(e)
+    weave_gap(e, stats, 12)
+    fusion_add(e, content, stats)
+    atom stat_a = fusion_signal(e)
+    weave_background(e, stat_a, "#1A1A2E")
+    weave_padding(e, stat_a, 14, 12)
+    weave_weight(e, stat_a, 1)
+    fusion_add(e, stats, stat_a)
+    fusion_add(e, stat_a, fusion_vision(e, "Users: 1,234"))
+    atom stat_b = fusion_signal(e)
+    weave_background(e, stat_b, "#1A1A2E")
+    weave_padding(e, stat_b, 14, 12)
+    weave_weight(e, stat_b, 1)
+    fusion_add(e, stats, stat_b)
+    fusion_add(e, stat_b, fusion_vision(e, "Rating: 4.9"))
+
+    fusion_add(e, content, fusion_spacer_weight(e, 1))
+    atom hint = fusion_vision(e, "Fusion UI Stage 1")
+    weave_foreground(e, hint, "#8A8AA3")
+    weave_align(e, hint, FUSION_CENTER)
+    fusion_add(e, content, hint)
+
+    // Entrance strand: card fades/slides in (tween, ease-out).
+    fusion_tick(e, 0)
+    fusion_strand(e, card, FUSION_PROP_ALPHA, 0.0, 1.0, 300, FUSION_EASE_OUT)
+    fusion_strand(e, card, FUSION_PROP_OFFSET_Y, 24.0, 0.0, 300, FUSION_EASE_OUT)
+
+    // First frame mid-animation, then settle.
+    fusion_render(e, fusion_color("#12121E"))
+    fusion_tick(e, 150)
+    fusion_render(e, fusion_color("#12121E"))
+    beam f"mid-animation: card alpha={e.alpha[card]} offset_y={e.offset_y[card]}"
+
+    // Simulated taps: + + + -  =>  count 2. Each click goes through
+    // real hit-testing; the app absorbs the emitted action ids.
+    fusion_tick(e, 300)
+    fusion_render(e, fusion_color("#12121E"))
+    shadow taps = 0
+    while taps < 4 {
+        if taps < 3 {
+            click(e, plus)
+        } else {
+            click(e, minus)
+        }
+        shadow ev = fusion_poll_event(e)
+        while ev != -1 {
+            if ev == ACTION_INCREMENT { count = count + 1 }
+            if ev == ACTION_DECREMENT {
+                if count > 0 { count = count - 1 }
+            }
+            ev = fusion_poll_event(e)
+        }
+        fusion_set_text(e, count_label, f"{count}")
+        fusion_set_text(e, score, f"Score: {count}")
+        fusion_render(e, fusion_color("#12121E"))
+        taps += 1
+    }
+    beam f"count={count}"
+    beam f"plus button at x={e.x[plus]} y={e.y[plus]} w={e.w[plus]} h={e.h[plus]}"
+    beam f"card at x={e.x[card]} y={e.y[card]} w={e.w[card]} h={e.h[card]}"
+
+    atom ppm = fusion_save_ppm(e, out_dir + "/counter.ppm")
+    atom png = fusion_save_png(e, out_dir + "/counter.png")
+    beam f"screenshot ppm={ppm} png={png} -> {out_dir}/counter.ppm, {out_dir}/counter.png"
+    if ppm == 0 { return 1 }
+    if png == 0 { return 1 }
+    if count != 2 { return 1 }
+    return 0
+}
