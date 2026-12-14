@@ -44,9 +44,18 @@ python3 "$ROOT/tools/xui_compile.py" "$ROOT/examples/widgets.xui" -o "$WORK/widg
 test -s "$WORK/out/widgets.png"
 
 echo "== .xui professional screen (compiler-native lowering) =="
-(cd "$WORK" && "$BIN" build "$ROOT/examples/pro.xui" "$@")
-(cd "$WORK" && ./a.out "$WORK/out")
-test -s "$WORK/out/pro.png"
+# Needs the unreleased compiler vocabulary (forge/BeamBar/...).
+# On a released compiler without it, XP2100 means skip, not fail:
+# CI tracks the latest release until the next one ships it.
+if (cd "$WORK" && "$BIN" build "$ROOT/examples/pro.xui" "$@" >pro.log 2>&1); then
+    (cd "$WORK" && ./a.out "$WORK/out")
+    test -s "$WORK/out/pro.png"
+elif grep -q "XP2100" "$WORK/pro.log"; then
+    echo "skip: compiler lacks professional .xui vocabulary (unreleased)"
+else
+    cat "$WORK/pro.log"
+    exit 1
+fi
 
 echo "== counter demo + golden screenshot =="
 (cd "$WORK" && "$BIN" build "$ROOT/examples/counter.xp" "$@")
