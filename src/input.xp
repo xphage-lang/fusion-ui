@@ -21,16 +21,6 @@
 // queues its action id; the app drains with fusion_poll_event and
 // absorbs it -- the Stage 1 spelling of emit/absorb.
 
-pulse fusion_contains(e: ref Fusion, id: int, px: int, py: int, dx: int, dy: int) -> int {
-    atom nx = e.x[id] + dx + e.offset_x[id]
-    atom ny = e.y[id] + dy + e.offset_y[id]
-    if px < nx { return 0 }
-    if py < ny { return 0 }
-    if px >= nx + e.w[id] { return 0 }
-    if py >= ny + e.h[id] { return 0 }
-    return 1
-}
-
 // Focusable = interactive: Trigger, text field, toggle, slider.
 // Vision/image/spacer/containers never take focus or hits.
 pulse fusion_is_focusable(e: ref Fusion, id: int) -> int {
@@ -63,9 +53,52 @@ pulse fusion_abs_y(e: ref Fusion, id: int) -> int {
     return total
 }
 
-// Deepest focusable widget under the point, later siblings on top.
-pulse fusion_hit(e: ref Fusion, id: int, px: int, py: int, dx: int, dy: int) -> int {
-    if fusion_contains(e, id, px, py, dx, dy) == 0 { return -1 }
+// Accumulated layout->screen transform for a node: compose each
+// ancestor's node transform root-first (each pivoting on its own
+// painted origin, fusion_abs_x/y). Paint composes the same way,
+// so hit-testing and pixels agree under rotate/scale/translate.
+pulse fusion_node_total_xf(e: ref Fusion, id: int) -> Vec<float> {
+    shadow chain: Vec<int> = spawn Vec<int> { }
+    shadow cur = id
+    while cur != -1 {
+        chain.push(cur)
+        cur = e.parent[cur]
+    }
+    shadow count = 0
+    while count < chain.len() { count = count + 1 }
+    shadow total = fusion_xf_identity()
+    shadow i = count
+    while i > 0 {
+        i = i - 1
+        atom node = chain[i]
+        total = fusion_xf_compose(total, fusion_node_xf(e, node, fusion_abs_x(e, node), fusion_abs_y(e, node)))
+    }
+    return total
+}
+
+// Inverse-map a screen point into the node's layout space
+// (out = [lx, ly] floats). Returns 0 on a singular transform.
+pulse fusion_local_point(e: ref Fusion, id: int, px: int, py: int, out: mut_ref Vec<float>) -> int {
+    atom total = fusion_node_total_xf(e, id)
+    return fusion_xf_inverse_apply(total, cast(px, float), cast(py, float), out)
+}
+
+// Deepest focusable widget under the point, later siblings on
+// top. (px, py) is screen space; each node inverse-maps it
+// through its accumulated transform before the box test, so a
+// rotated/scaled widget is hit exactly where it is painted.
+pulse fusion_hit(e: ref Fusion, id: int, px: int, py: int, dx: int, dy: int, xf: Vec<float>) -> int {
+    atom nx = e.x[id] + dx + e.offset_x[id]
+    atom ny = e.y[id] + dy + e.offset_y[id]
+    atom total = fusion_xf_compose(xf, fusion_node_xf(e, id, nx, ny))
+    shadow pt: Vec<float> = spawn Vec<float> { }
+    pt.push(0.0)
+    pt.push(0.0)
+    if fusion_xf_inverse_apply(total, cast(px, float), cast(py, float), pt) == 0 { return -1 }
+    if pt[0] < cast(nx, float) { return -1 }
+    if pt[1] < cast(ny, float) { return -1 }
+    if pt[0] >= cast(nx + e.w[id], float) { return -1 }
+    if pt[1] >= cast(ny + e.h[id], float) { return -1 }
     shadow kids: Vec<int> = spawn Vec<int> { }
     shadow child = e.first_child[id]
     while child != -1 {
@@ -77,7 +110,7 @@ pulse fusion_hit(e: ref Fusion, id: int, px: int, py: int, dx: int, dy: int) -> 
     shadow i = kids.len()
     while i > 0 {
         i = i - 1
-        atom hit = fusion_hit(e, kids[i], px, py, dx + e.offset_x[id], dy + e.offset_y[id])
+        atom hit = fusion_hit(e, kids[i], px, py, dx + e.offset_x[id], dy + e.offset_y[id], total)
         if hit != -1 { return hit }
     }
     if fusion_is_focusable(e, id) == 1 { return id }
@@ -86,7 +119,7 @@ pulse fusion_hit(e: ref Fusion, id: int, px: int, py: int, dx: int, dy: int) -> 
 
 pulse fusion_hit_root(e: ref Fusion, px: int, py: int) -> int {
     if e.root < 0 { return -1 }
-    return fusion_hit(e, e.root, px, py, 0, 0)
+    return fusion_hit(e, e.root, px, py, 0, 0, fusion_xf_identity())
 }
 
 // Queue a widget's action id (the emit the app absorbs).
@@ -138,7 +171,16 @@ pulse fusion_slider_thumb_x(e: ref Fusion, id: int) -> int {
 
 // Map a pointer x onto the slider value (clamped at both ends, so
 // dragging past the track pins to min/max instead of losing it).
-pulse fusion_slider_pointer(e: mut_ref Fusion, id: int, px: int) {
+pulse fusion_slider_pointer(e: mut_ref Fusion, id: int, px: int, py: int) {
+    // px arrives in screen space; the track geometry is layout
+    // space, so inverse-map through the node's transform first
+    // (identity when untransformed -- the common case).
+    shadow pt: Vec<float> = spawn Vec<float> { }
+    pt.push(cast(px, float))
+    pt.push(0.0)
+    if fusion_local_point(e, id, px, py, pt) == 1 {
+        px = fusion_floor_int(pt[0] + 0.5)
+    }
     atom x0 = fusion_slider_track_x0(e, id)
     atom x1 = fusion_slider_track_x1(e, id)
     atom range = e.max_i[id] - e.min_i[id]
@@ -204,7 +246,13 @@ pulse fusion_text_field_delete(e: mut_ref Fusion, id: int, index: int) {
 }
 
 // Click in a field places the caret at the nearest character edge.
-pulse fusion_text_field_pointer(e: mut_ref Fusion, id: int, px: int) {
+pulse fusion_text_field_pointer(e: mut_ref Fusion, id: int, px: int, py: int) {
+    shadow pt: Vec<float> = spawn Vec<float> { }
+    pt.push(cast(px, float))
+    pt.push(cast(py, float))
+    if fusion_local_point(e, id, px, py, pt) == 1 {
+        px = fusion_floor_int(pt[0] + 0.5)
+    }
     atom cw = FUSION_FONT_W * e.font_scale[id]
     atom rel = px - (fusion_abs_x(e, id) + e.pad_x[id]) + e.text_scroll[id]
     shadow col = 0
@@ -219,7 +267,7 @@ pulse fusion_pointer_move(e: mut_ref Fusion, px: int, py: int) {
     // the track (value clamps), like a real thumb drag.
     if e.pressed >= 0 {
         if e.kind[e.pressed] == FUSION_SLIDER {
-            fusion_slider_pointer(e, e.pressed, px)
+            fusion_slider_pointer(e, e.pressed, px, py)
         }
     }
 }
@@ -230,10 +278,10 @@ pulse fusion_pointer_down(e: mut_ref Fusion, px: int, py: int) {
     if e.pressed >= 0 {
         e.focus = e.pressed
         if e.kind[e.pressed] == FUSION_SLIDER {
-            fusion_slider_pointer(e, e.pressed, px)
+            fusion_slider_pointer(e, e.pressed, px, py)
         }
         if e.kind[e.pressed] == FUSION_TEXT_FIELD {
-            fusion_text_field_pointer(e, e.pressed, px)
+            fusion_text_field_pointer(e, e.pressed, px, py)
         }
     } else {
         // Clicking empty space drops keyboard focus.
@@ -245,7 +293,7 @@ pulse fusion_pointer_up(e: mut_ref Fusion, px: int, py: int) {
     if e.pressed >= 0 {
         if e.kind[e.pressed] == FUSION_SLIDER {
             // Release ends the drag at the release position.
-            fusion_slider_pointer(e, e.pressed, px)
+            fusion_slider_pointer(e, e.pressed, px, py)
         } else {
             atom hit = fusion_hit_root(e, px, py)
             if hit == e.pressed {
@@ -488,6 +536,60 @@ pulse fusion_ime_cancel(e: mut_ref Fusion) {
     e.ime_preedit = ""
 }
 
+// Whole-text sync from the platform editor (Android EditText
+// bridge): the system IME owns autocorrect/composition, so the
+// bridge sends the editor's full text + selection after every
+// non-composing change. Caret is a byte offset, clamped.
+pulse fusion_ime_set_text(e: mut_ref Fusion, text: str, caret: int) -> int {
+    if e.focus < 0 { return 0 }
+    if e.kind[e.focus] != FUSION_TEXT_FIELD { return 0 }
+    atom id = e.focus
+    e.text[id] = text
+    e.caret[id] = fusion_clamp(caret, 0, text.len())
+    e.ime_active = 0
+    e.ime_preedit = ""
+    fusion_text_field_ensure_caret(e, id)
+    return 1
+}
+
+// Delete `before` bytes before the caret and `after` bytes after
+// it (InputConnection.deleteSurroundingText semantics, byte
+// counts -- the bridge converts from UTF-16 units).
+pulse fusion_ime_delete_surrounding(e: mut_ref Fusion, before: int, after: int) -> int {
+    if e.focus < 0 { return 0 }
+    if e.kind[e.focus] != FUSION_TEXT_FIELD { return 0 }
+    atom id = e.focus
+    shadow start = e.caret[id] - fusion_max(before, 0)
+    if start < 0 { start = 0 }
+    shadow end = e.caret[id] + fusion_max(after, 0)
+    if end > e.text[id].len() { end = e.text[id].len() }
+    shadow out = ""
+    shadow i = 0
+    while i < e.text[id].len() {
+        if i < start { out += fusion_byte_str(cast(e.text[id].byte_at(i), int)) }
+        if i >= end { out += fusion_byte_str(cast(e.text[id].byte_at(i), int)) }
+        i += 1
+    }
+    e.text[id] = out
+    e.caret[id] = start
+    fusion_text_field_ensure_caret(e, id)
+    return 1
+}
+
+// Focused field's text ("" when no field is focused): the bridge
+// seeds its editor with this when the field gains focus.
+pulse fusion_ime_text(e: ref Fusion) -> str {
+    if e.focus < 0 { return "" }
+    if e.kind[e.focus] != FUSION_TEXT_FIELD { return "" }
+    return e.text[e.focus]
+}
+
+pulse fusion_ime_caret(e: ref Fusion) -> int {
+    if e.focus < 0 { return 0 }
+    if e.kind[e.focus] != FUSION_TEXT_FIELD { return 0 }
+    return e.caret[e.focus]
+}
+
 // ============================================================ accessibility
 // Role names follow the platform accessibility vocabularies
 // (Android AccessibilityNodeInfo class names / ARIA roles): the
@@ -512,11 +614,79 @@ pulse fusion_a11y_label_of(e: ref Fusion, id: int) -> str {
     return e.placeholder[id]
 }
 
+// Labels are serialised inside double quotes, so quotes and
+// newlines in a label become inert characters for the bridge
+// parser (the on-screen text itself is untouched).
+pulse fusion_a11y_escape(text: str) -> str {
+    shadow out = ""
+    shadow i = 0
+    while i < text.len() {
+        atom c = cast(text.byte_at(i), int)
+        if c == 34 { out += "'" }
+        if c == 10 { out += " " }
+        if c != 34 {
+            if c != 10 { out += fusion_byte_str(c) }
+        }
+        i += 1
+    }
+    return out
+}
+
+// One line per node:
+//   role "label" x y w h focusable=F focused=F id=N value=V
+//       checked=C min=LO max=HI
+// Bounds are the screen-space AABB of the painted (transformed)
+// node rect in logical px; the bridge scales to device px.
+// value: slider value / text-field byte length is NOT used --
+// text fields report value=0 and carry their text as the label
+// fallback only when no a11y label is set; checked: toggle 0/1.
 pulse fusion_a11y_walk(e: ref Fusion, id: int, acc: str) -> str {
     shadow out = acc
     shadow focused = 0
     if e.focus == id { focused = 1 }
-    out += f"{fusion_a11y_role(e, id)} \"{fusion_a11y_label_of(e, id)}\" {e.x[id]} {e.y[id]} {e.w[id]} {e.h[id]} focusable={fusion_is_focusable(e, id)} focused={focused}\n"
+    atom total = fusion_node_total_xf(e, id)
+    shadow pt: Vec<float> = spawn Vec<float> { }
+    pt.push(0.0)
+    pt.push(0.0)
+    atom ax = fusion_abs_x(e, id)
+    atom ay = fusion_abs_y(e, id)
+    shadow bx0 = 0.0
+    shadow by0 = 0.0
+    shadow bx1 = 0.0
+    shadow by1 = 0.0
+    shadow ci = 0
+    while ci < 4 {
+        shadow lx = cast(ax, float)
+        shadow ly = cast(ay, float)
+        if ci == 1 { lx = cast(ax + e.w[id], float) }
+        if ci == 2 { ly = cast(ay + e.h[id], float) }
+        if ci == 3 {
+            lx = cast(ax + e.w[id], float)
+            ly = cast(ay + e.h[id], float)
+        }
+        fusion_xf_apply(total, lx, ly, pt)
+        if ci == 0 {
+            bx0 = pt[0]
+            by0 = pt[1]
+            bx1 = pt[0]
+            by1 = pt[1]
+        } else {
+            if pt[0] < bx0 { bx0 = pt[0] }
+            if pt[1] < by0 { by0 = pt[1] }
+            if pt[0] > bx1 { bx1 = pt[0] }
+            if pt[1] > by1 { by1 = pt[1] }
+        }
+        ci += 1
+    }
+    atom sx = fusion_floor_int(bx0)
+    atom sy = fusion_floor_int(by0)
+    atom sw = fusion_ceil_int(bx1) - sx
+    atom sh = fusion_ceil_int(by1) - sy
+    shadow checked = 0
+    if e.kind[id] == FUSION_TOGGLE {
+        if e.value_i[id] != 0 { checked = 1 }
+    }
+    out += f"{fusion_a11y_role(e, id)} \"{fusion_a11y_escape(fusion_a11y_label_of(e, id))}\" {sx} {sy} {sw} {sh} focusable={fusion_is_focusable(e, id)} focused={focused} id={id} value={e.value_i[id]} checked={checked} min={e.min_i[id]} max={e.max_i[id]}\n"
     shadow child = e.first_child[id]
     while child != -1 {
         out = fusion_a11y_walk(e, child, out)
@@ -528,4 +698,77 @@ pulse fusion_a11y_walk(e: ref Fusion, id: int, acc: str) -> str {
 pulse fusion_a11y_tree(e: ref Fusion) -> str {
     if e.root < 0 { return "" }
     return fusion_a11y_walk(e, e.root, "")
+}
+
+// Perform an accessibility action on a node (screen-reader
+// activation). Returns 1 when handled. CLICK on a Trigger queues
+// its action exactly like a tap; on a toggle flips it; on a text
+// field focuses it (the bridge then raises the system IME).
+// INCREMENT/DECREMENT step a slider by its step. SCROLL_* move a
+// Scroll node by half its height.
+pulse fusion_a11y_action(e: mut_ref Fusion, id: int, action: int) -> int {
+    if id < 0 { return 0 }
+    if id >= e.kind.len() { return 0 }
+    if action == FUSION_A11Y_FOCUS {
+        if fusion_is_focusable(e, id) == 0 { return 0 }
+        e.focus = id
+        e.focus_visible = 1
+        return 1
+    }
+    if action == FUSION_A11Y_CLICK {
+        if e.kind[id] == FUSION_TRIGGER {
+            e.focus = id
+            fusion_emit(e, id)
+            return 1
+        }
+        if e.kind[id] == FUSION_TOGGLE {
+            e.focus = id
+            fusion_toggle_flip(e, id)
+            return 1
+        }
+        if e.kind[id] == FUSION_TEXT_FIELD {
+            e.focus = id
+            e.focus_visible = 1
+            return 1
+        }
+        if e.kind[id] == FUSION_SLIDER {
+            e.focus = id
+            e.focus_visible = 1
+            return 1
+        }
+        return 0
+    }
+    if action == FUSION_A11Y_INCREMENT {
+        if e.kind[id] == FUSION_SLIDER {
+            fusion_slider_user_set(e, id, e.value_i[id] + e.step_i[id])
+            return 1
+        }
+        if e.kind[id] == FUSION_TOGGLE {
+            if e.value_i[id] == 0 { fusion_toggle_flip(e, id) }
+            return 1
+        }
+        return 0
+    }
+    if action == FUSION_A11Y_DECREMENT {
+        if e.kind[id] == FUSION_SLIDER {
+            fusion_slider_user_set(e, id, e.value_i[id] - e.step_i[id])
+            return 1
+        }
+        if e.kind[id] == FUSION_TOGGLE {
+            if e.value_i[id] != 0 { fusion_toggle_flip(e, id) }
+            return 1
+        }
+        return 0
+    }
+    if action == FUSION_A11Y_SCROLL_FORWARD {
+        if e.kind[id] != FUSION_SCROLL { return 0 }
+        fusion_scroll_by(e, id, fusion_max(e.h[id] / 2, 1))
+        return 1
+    }
+    if action == FUSION_A11Y_SCROLL_BACKWARD {
+        if e.kind[id] != FUSION_SCROLL { return 0 }
+        fusion_scroll_by(e, id, 0 - fusion_max(e.h[id] / 2, 1))
+        return 1
+    }
+    return 0
 }
