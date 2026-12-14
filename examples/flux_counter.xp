@@ -1,0 +1,190 @@
+extern "C" {
+    pulse xprt_arg_count() -> int
+    pulse xprt_arg_get(i: int) -> str
+}
+// flux_counter.xp -- Fusion UI reactive-state counter demo.
+//
+// The flux/emit/absorb spelling of examples/counter.xp: state lives
+// in a real `flux` variable, Trigger taps `emit`, `absorb` handlers
+// mutate the flux, and the bound Vision texts ("{count}" and
+// "Score: {count}", the counter.xui target expressions) re-render
+// with NO fusion_set_text at any call site and none in absorb.
+//
+// What is automatic today, honestly:
+//   - `flux`, `emit` and `absorb` are real compiler features
+//     (v0.2.0); the absorb handlers below are exactly the target
+//     .xui authoring model: mutate state, touch no UI.
+//   - The binding re-evaluation is DEMO GLUE standing in for the
+//     Stage 4 .xui lowering (SPEC.md section 4): flux_ui_frame()
+//     is the generated-style update pulse a lowering would emit --
+//     it dirty-checks the flux against the last bound value and,
+//     only on change, re-evaluates every bound Vision expression
+//     and calls fusion_render. It is the ONLY place fusion_set_text
+//     appears in this file.
+//   - There is NO compiler-level flux observer yet: writing `count`
+//     does not itself repaint anything. The shell loop must call
+//     flux_ui_frame() once per frame (the same slot a platform
+//     shell's vsync tick occupies); a flux write then shows up on
+//     that next frame, and an unchanged flux costs one comparison.
+//     When the lowering lands, it generates this pulse and the
+//     shell call; the absorb handlers do not change.
+//
+// Run (from the repo root, compiler binary in $XPHAGE):
+//   $XPHAGE build examples/flux_counter.xp src/fusion.xp src/font.xp src/core.xp src/widgets.xp src/text.xp src/layout.xp src/input.xp src/animation.xp src/render.xp
+//   ./a.out [output-dir]        (default: current directory)
+
+
+flux count: int = 0
+
+// Binding registry (generated-style glue): node ids of the Visions
+// whose text expressions read `count`, plus the last value they
+// were evaluated against and an evaluation counter for the log.
+flux bound_label: int = -1
+flux bound_score: int = -1
+flux last_bound_count: int = -1
+flux binding_evals: int = 0
+
+atom ACTION_DECREMENT: int = 1
+atom ACTION_INCREMENT: int = 2
+
+// Absorb side: pure state mutation, exactly as in counter.xui.
+// No UI call of any kind lives here.
+absorb "increment" { count = count + 1 }
+absorb "decrement" { if count > 0 { count = count - 1 } }
+
+// Generated-style binding update (see header): re-evaluate the
+// bound Vision expressions and render, but only when the flux
+// actually changed since the last frame. Returns 1 when it
+// re-rendered, 0 when the frame was already up to date.
+pulse flux_ui_frame(e: mut_ref Fusion) -> int {
+    // Snapshot to plain ints: flux == flux is ambiguous in the
+    // transpiler backend (Flux<T> overloads), int == int is not.
+    atom current: int = count
+    atom last: int = last_bound_count
+    if current == last { return 0 }
+    last_bound_count = current
+    binding_evals = binding_evals + 1
+    fusion_set_text(e, bound_label, f"{current}")
+    fusion_set_text(e, bound_score, f"Score: {current}")
+    fusion_render(e, fusion_color("#12121E"))
+    return 1
+}
+
+pulse click(e: mut_ref Fusion, node: int) {
+    atom cx = e.x[node] + e.w[node] / 2
+    atom cy = e.y[node] + e.h[node] / 2
+    fusion_pointer_move(e, cx, cy)
+    fusion_pointer_down(e, cx, cy)
+    fusion_pointer_up(e, cx, cy)
+}
+
+// Shell event dispatch: drain the engine's action queue and turn
+// each action back into the emit the .xui Trigger declares. This
+// is the one place action ids meet event names; absorb does the
+// rest. No text is set here either.
+pulse dispatch_events(e: mut_ref Fusion) {
+    shadow ev = fusion_poll_event(e)
+    while ev != -1 {
+        if ev == ACTION_INCREMENT { emit "increment" {} }
+        if ev == ACTION_DECREMENT { emit "decrement" {} }
+        ev = fusion_poll_event(e)
+    }
+}
+
+pulse main() -> int {
+    shadow out_dir = "."
+    if xprt_arg_count() > 1 { out_dir = xprt_arg_get(1) }
+
+    shadow e = fusion_new(320, 240)
+
+    // Scaffold: top bar + content column (same screen as counter.xp).
+    atom root = fusion_orbit(e)
+    weave_background(e, root, "#12121E")
+    weave_align(e, root, FUSION_STRETCH)
+    fusion_set_root(e, root)
+
+    atom top_bar = fusion_orbit_h(e)
+    weave_background(e, top_bar, "#6C63FF")
+    weave_padding(e, top_bar, 16, 12)
+    weave_align(e, top_bar, FUSION_CENTER)
+    fusion_add(e, root, top_bar)
+    atom hello = fusion_vision(e, "Hello Guest")
+    fusion_add(e, top_bar, hello)
+    fusion_add(e, top_bar, fusion_spacer_weight(e, 1))
+    // Bound Vision f"Score: {count}" -- created empty on purpose:
+    // the binding, not the builder call, owns its text.
+    bound_score = fusion_vision(e, "")
+    fusion_add(e, top_bar, bound_score)
+
+    atom content = fusion_orbit(e)
+    weave_padding(e, content, 16, 12)
+    weave_gap(e, content, 10)
+    weave_align(e, content, FUSION_STRETCH)
+    weave_weight(e, content, 1)
+    fusion_add(e, root, content)
+
+    atom card = fusion_signal(e)
+    weave_background(e, card, "#1A1A2E")
+    weave_padding(e, card, 20, 12)
+    weave_corner_radius(e, card, 16)
+    weave_align(e, card, FUSION_STRETCH)
+    fusion_add(e, content, card)
+    atom card_col = fusion_orbit(e)
+    weave_gap(e, card_col, 12)
+    weave_align(e, card_col, FUSION_CENTER)
+    fusion_add(e, card, card_col)
+    atom title = fusion_vision(e, "Flux Counter")
+    fusion_add(e, card_col, title)
+    atom row = fusion_orbit_h(e)
+    weave_align(e, row, FUSION_CENTER)
+    weave_gap(e, row, 16)
+    fusion_add(e, card_col, row)
+    atom minus = fusion_trigger(e, "-", ACTION_DECREMENT)
+    fusion_add(e, row, minus)
+    // Bound Vision f"{count}", also created empty (see above).
+    bound_label = fusion_vision(e, "")
+    weave_font_scale(e, bound_label, 2)
+    weave_align(e, bound_label, FUSION_CENTER)
+    fusion_add(e, row, bound_label)
+    atom plus = fusion_trigger(e, "+", ACTION_INCREMENT)
+    fusion_add(e, row, plus)
+
+    fusion_add(e, content, fusion_spacer_weight(e, 1))
+    atom hint = fusion_vision(e, "flux + emit/absorb")
+    weave_foreground(e, hint, "#8A8AA3")
+    weave_align(e, hint, FUSION_CENTER)
+    fusion_add(e, content, hint)
+
+    // First shell frame: the binding fills both Visions from the
+    // flux (count = 0) and renders. A second frame with no flux
+    // change re-renders nothing.
+    atom first = flux_ui_frame(e)
+    atom idle = flux_ui_frame(e)
+    beam f"initial: count={count} label={e.text[bound_label]} score={e.text[bound_score]} rendered={first} idle_rendered={idle} evals={binding_evals}"
+
+    // Simulated taps: + + + -  =>  count 2. Each tap goes through
+    // real hit-testing, emits, absorb mutates the flux, and the
+    // next shell frame re-evaluates the bindings. Note what is
+    // absent from this loop: any fusion_set_text.
+    shadow taps = 0
+    while taps < 4 {
+        if taps < 3 {
+            click(e, plus)
+        } else {
+            click(e, minus)
+        }
+        dispatch_events(e)
+        atom rendered = flux_ui_frame(e)
+        beam f"tap {taps}: count={count} label={e.text[bound_label]} score={e.text[bound_score]} rendered={rendered} evals={binding_evals}"
+        taps += 1
+    }
+
+    atom ppm = fusion_save_ppm(e, out_dir + "/flux_counter.ppm")
+    atom png = fusion_save_png(e, out_dir + "/flux_counter.png")
+    beam f"screenshot ppm={ppm} png={png} -> {out_dir}/flux_counter.ppm, {out_dir}/flux_counter.png"
+    if ppm == 0 { return 1 }
+    if png == 0 { return 1 }
+    if count != 2 { return 1 }
+    if e.text[bound_label] != "2" { return 1 }
+    return 0
+}
