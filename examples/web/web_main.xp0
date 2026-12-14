@@ -1,0 +1,42 @@
+// web_main.xp0 -- browser shell entry for the Fusion web demo.
+//
+// The declarative screen is examples/widgets.xui, lowered by the
+// compiler itself (flux observer included); this file is the thin
+// host bridge a browser needs:
+//   main()        builds the screen and renders frame.png
+//   web_pointer() forwards pointer events, drains emit/absorb
+//                 actions, re-renders frame.png
+// The JS shell (index.html) runs the .wasm with a minimal WASI
+// shim whose in-memory filesystem holds frame.png, shows it in an
+// <img>, and forwards taps/clicks to web_pointer. Every frame is
+// the engine's own software rasteriser output — the same pixels
+// the native screenshot produces.
+flux app: Fusion = fusion_new(420, 760)
+
+pulse web_render() -> int {
+    fusion_render(app, fusion_color("#12121E"))
+    return fusion_save_png(app, "frame.png")
+}
+
+pulse web_pointer(px: int, py: int, kind: int) -> int {
+    if kind == 0 { fusion_pointer_move(app, px, py) }
+    if kind == 1 { fusion_pointer_down(app, px, py) }
+    if kind == 2 {
+        fusion_pointer_up(app, px, py)
+        shadow ev = fusion_poll_event(app)
+        while ev != -1 {
+            absorb_event(app, ev)
+            ev = fusion_poll_event(app)
+        }
+    }
+    return web_render()
+}
+
+pulse main() -> int {
+    atom root = build_Widgets(app)
+    fusion_set_root(app, root)
+    atom png = web_render()
+    beam f"Fusion web demo: root={root} png={png}"
+    if png == 0 { return 1 }
+    return 0
+}
