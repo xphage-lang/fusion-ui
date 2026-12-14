@@ -1,0 +1,124 @@
+// widgets.xui -- declarative .xui prototype in vision-book
+// vocabulary (Ch. 16-17) + README Fusion section, compiled by
+// tools/xui_compile.py to examples/widgets.xp (builder API), which
+// renders examples/widgets.png via the software rasteriser.
+//
+//   python3 tools/xui_compile.py examples/widgets.xui \
+//       -o examples/widgets.xp --demo-clicks
+//   $XPHAGE build examples/widgets.xp src/fusion.xp src/font.xp src/core.xp src/widgets.xp src/text.xp src/layout.xp src/input.xp src/animation.xp src/render.xp
+//   ./a.out [output-dir]
+//
+// emit/absorb event names map to action ids (ACTION_* constants in
+// the generated file). flux is reactive: Vision(f"Count: {count}")
+// is bound, the absorb handlers at the bottom mutate count, and the
+// generated update_Widgets/absorb_event pulses re-render the bound
+// text. --demo-clicks makes main() click "-" then "+" once each
+// (decrement is guarded at 0), so the screenshot shows Count: 1,
+// proving the re-render; without it the initial Count: 0 renders.
+// Image(seed:) is the prototype spelling until the engine can load
+// Image("assets/logo.png", ...) files; sizing uses weave .width()/
+// .height() exactly as the vision book spells it.
+
+~link "fusion-ui"
+
+flux title: str = "Fusion"
+flux version: str = "v0.1"
+flux count: int = 0
+
+atom card = weave()
+    .fill_width()
+    .corner_radius(16)
+    .padding(14, 16)
+    .background("#1A1A2E")
+
+fusion Widgets {
+    Scaffold {
+        top_bar: OrbitH(weave().background("#6C63FF").padding(12, 16)) {
+            Vision(f"{title} Widgets").font_scale(2).color("#FFFFFF")
+            Spacer(weight: 1)
+            Vision(f"{version}").color("#E6E4FF")
+        }
+
+        content: Orbit(weave().padding(16, 20).gap(14)
+                            .background("#12121E")) {
+            Signal(card) {
+                Orbit {
+                    Vision("Profile").color("#6C63FF")
+                    Spacer(8)
+                    Input("Your name") { absorb "name_changed" }
+                        .fill_width()
+                    Spacer(10)
+                    Input("Email address") { absorb "email_changed" }
+                        .fill_width()
+                }
+            }
+
+            Signal(card) {
+                Orbit {
+                    Vision("Settings").color("#6C63FF")
+                    Spacer(8)
+                    Toggle("Wi-Fi", true) { absorb "wifi_toggled" }
+                        .fill_width()
+                    Spacer(6)
+                    Toggle("Bluetooth", false) {
+                        absorb "bluetooth_toggled"
+                    }.fill_width()
+                    Spacer(10)
+                    Divider()
+                    Spacer(10)
+                    Vision("Brightness").color("#C9C9D6")
+                    Slider(0, 100, 65) { absorb "brightness_changed" }
+                        .fill_width()
+                    Spacer(6)
+                    Vision("Volume").color("#C9C9D6")
+                    Slider(0, 10, 4) { absorb "volume_changed" }
+                        .fill_width()
+                }
+            }
+
+            OrbitH {
+                Image(seed: 7).width(120).height(80).corner_radius(12)
+                Spacer(14)
+                Orbit {
+                    Vision("Generated art").color("#FFFFFF")
+                    Spacer(6)
+                    Vision("Seed 7, drawn by").color("#8A8AA3")
+                    Vision("the engine itself").color("#8A8AA3")
+                }.weight(1)
+            }.fill_width()
+
+            Signal(card) {
+                OrbitH {
+                    Vision("Counter").color("#6C63FF").weight(1)
+                    Trigger("-") { emit "decrement" }
+                    Spacer(14)
+                    Vision(f"Count: {count}").font_scale(2)
+                        .color("#FFFFFF")
+                    Spacer(14)
+                    Trigger("+") { emit "increment" }
+                }.align(center)
+            }
+
+            Mesh(cols: 2, gap: 12) {
+                Signal(card) { Vision("Users: 1,234") }
+                Signal(card) { Vision("Rating: 4.9") }
+            }
+        }
+
+        bottom_bar: OrbitH(weave().background("#1A1A2E")
+                                .padding(12, 20)) {
+            Trigger("Cancel", weave().background("#2A2A3E")
+                                     .color("#C9C9D6")) {
+                emit "cancel"
+            }
+            Spacer(weight: 1)
+            Trigger("Save", weave().padding(10, 28)) { emit "save" }
+        }
+    }
+}
+
+// main.xp0 side, lowered into the generated absorb_event dispatch:
+absorb "increment" { count = count + 1 }
+absorb "decrement" {
+    if count > 0 { count = count - 1 }
+}
