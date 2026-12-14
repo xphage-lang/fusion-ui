@@ -391,15 +391,15 @@ pulse fusion_paint_text_field(e: mut_ref Fusion, id: int, nx: int, ny: int, alph
         if e.ime_active == 1 {
             if e.focus == id {
                 // Composition underline under the preedit run.
-                atom pre_x = nx + e.pad_x[id] - e.text_scroll[id] + fusion_text_units(e.text[id]) * cw
-                atom pre_w = fusion_text_units(e.ime_preedit) * cw
+                atom pre_x = nx + e.pad_x[id] - e.text_scroll[id] + fusion_text_width(e.text[id], e.font_scale[id])
+                atom pre_w = fusion_text_width(e.ime_preedit, e.font_scale[id])
                 fusion_fill_rounded(e, pre_x, ny + e.h[id] - 5, pre_w, 2, 0, fusion_color("#8B84FF"), alpha)
             }
         }
     }
     if e.focus == id {
         if (e.now_ms / 500) % 2 == 0 {
-            atom caret_x = nx + e.pad_x[id] + fusion_text_units_prefix(e.text[id], e.caret[id]) * cw - e.text_scroll[id]
+            atom caret_x = nx + e.pad_x[id] + fusion_text_width_prefix(e.text[id], e.caret[id], e.font_scale[id]) - e.text_scroll[id]
             fusion_fill_rounded(e, caret_x, ny + 6, 2, e.h[id] - 12, 0, e.fg[id], alpha)
         }
     }
