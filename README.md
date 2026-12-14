@@ -139,13 +139,33 @@ headless and deterministic:
   Signal cards, Input/Toggle/Slider/Image, Mesh, weave styles,
   emit/absorb) compiles via `tools/xui_compile.py`, builds with the
   XPhage v0.2.0 compiler, and renders a verified screenshot.
+- Professional UI set (Stage A, `examples/pro.xui`): navigation
+  stack with deep links/query params and animated push, overlay
+  layer (dialog/bottom sheet/menu/toast with scrim, focus trap,
+  Escape/back dismiss), lazy virtualised list (10k rows, visible
+  window only, pull-to-refresh, drag-reorder), checkbox/radio/
+  progress (bar+ring)/chip/avatar/badge/divider/app bar/tabs/
+  search field, theme tokens with light/dark switching, fractional
+  typography (`.type(body, semibold)`), vector icon glyphs,
+  gestures (long-press/swipe/pinch), text-field depth (selection,
+  clipboard, keyboard types, password masking, validation,
+  multiline), multiple decoded image assets with cache, async
+  data states, date/time/colour pickers, lifecycle/safe-area/
+  RTL/breakpoints, platform hooks (haptics/share/notify) and
+  state save/restore. The `.xui` vocabulary is XPhage-style, not
+  a Compose clone: `forge` components with props, `probe`/
+  `diverge` conditionals, `repeat`, `BeamBar`, `NavOrbit`,
+  `Stream`, `Veil`, `Rise`, `Fan`, `Tick`, `Choice`, `PulseBar`,
+  `Tag`, `Halo`, `Beacon`, `Probe`, `Glyph` -- all lowered
+  natively by the compiler. `xpm new --template=fusion` scaffolds
+  a full `.xui` app and `xpm run` builds it end to end.
 - Android engine-on-GPU APK (`android/`, debug-signed): the
   XPhage app scene (counter card with SDF shadow, rotated SDF
   chip, text field on the system IME, toggle, slider, procedural
   + decoded-JPEG images, scroll list, live FPS + DL command
   count) rendered through the display-list GLES3 backend — for
   real-phone testing.
-- 249/249 unit + 57/57 flux assertions, `.xui` compile+run, and
+- 384/384 unit + 57/57 flux assertions, `.xui` compile+run, and
   byte-exact golden PPM/PNG comparison (`tests/run_tests.sh`).
 
 ## Run it
@@ -194,7 +214,15 @@ tree + actions are engine-side, and the Android bridges are
 wired: system IME via a transparent editor view, TalkBack via
 an AccessibilityNodeProvider over the tree snapshot — both
 awaiting real-phone verification. `.xui` + `flux` lower
-natively in the compiler; the Python prototype is a test oracle.
+natively in the compiler; the Python prototype is a test oracle
+for the original vocabulary only. Remaining honest limits:
+Vulkan/Metal/D3D12/WebGPU backends, own text shaping/SDF atlas
+(fractional sizes and weight double-strike the bitmap atlas),
+TalkBack real-phone verification, platform hook implementations
+(haptics/share/notify are engine hooks the shells perform),
+multi-asset GPU texture cache in the Android shell (oracle +
+DL contract carry asset ids), and `probe`/`repeat` evaluate at
+build time (bound Vision templates still re-render reactively).
 
 ## Layout of this repo
 
