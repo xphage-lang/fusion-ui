@@ -1,0 +1,142 @@
+# Fusion UI
+
+XPhage's own cross-platform UI framework — no JVM, no Jetpack
+Compose, no SwiftUI, no HTML. One `.xui` source, a retained scene
+graph, and Fusion's own rendering engine on each platform's native
+GPU API. This is its own repository, separate from the
+[XPhage compiler](https://github.com/xphage-lang/XPhage), as the
+compiler README planned.
+
+**Status: Stage 0 spec + Stage 1 core + Stage 2 phone GPU proof +
+Stage 3 widget set / `.xui` prototype + Stage 4 engine-on-GPU
+Android. Internal development, not a release, no public claims.**
+The Android app is now the XPhage engine itself
+(`android/app_xp/main.xp` + `src/*.xp`, transpiled and
+cross-compiled with the XPhage runtime): layout, widgets,
+hit-testing and paint run in XPhage, paint emits a display list
+(`fusion_render_dl`), and a thin GLES3 shell turns it into GPU
+triangles (rounded-rect SDF shader, per-command clip, gradient
+image command). The earlier native shell skeleton proof ran at
+60 FPS on a real phone (user-verified); the engine-on-GPU build
+user-verified on a real phone at 60 FPS. The `.xui`
+prototype compiler (`tools/xui_compile.py`, vision-book + README
+vocabulary) lowers declarative `.xui` to the builder API and renders;
+compiler-native lowering is still roadmap in [SPEC.md](SPEC.md).
+
+## Decisions (SPEC.md has the full rationale)
+
+- **GLES 3.0 first** for the mobile proof, **Vulkan second** behind
+  the same rendering abstraction (display list → RHI → backend);
+  Metal / DirectX 12 / WebGPU join the same seam later.
+- **Retained scene graph**, flat arena storage (node = integer id).
+- **Bitmap font first** (ASCII), real text shaping (bidi, Bangla /
+  Arabic conjuncts) as its own later stage — not faked, not claimed
+  until it lands.
+- **`.xui` syntax** is the README target API: `fusion`, `Vision`,
+  `Trigger`, `Orbit`/`OrbitH`, `Signal`, `Mesh`, `Spacer`, `weave()`
+  modifiers, `strand` animations, `flux` + `emit`/`absorb`, at a
+  medium learning curve.
+- The **software rasteriser is the golden oracle** every GPU backend
+  must match pixel-for-pixel in screenshot tests.
+
+## What is verified
+
+Written in XPhage (engine modules under `src/`, see
+`src/MODULES.md`, plus generated `src/font.xp`),
+headless and deterministic:
+
+- Retained scene graph + builder API mirroring the `.xui` names
+  (`fusion_orbit`, `fusion_vision`, `fusion_trigger`, `weave_*`).
+- Flex/box layout: row/column, padding, gap, fixed size, `weight`,
+  fill, align (incl. stretch), justify.
+- Anti-aliased atlas text (9×16 logical cell, 2x supersampled coverage atlas, ASCII 32–126).
+- Input: pointer hit-testing (deepest `Trigger`, drag-off cancels),
+  hover/pressed/focus states, Tab/Enter/Space keyboard focus,
+  action-id event queue (the Stage 1 spelling of `emit`/`absorb`).
+- `strand` tween animation (alpha/offset, linear/ease-out/
+  ease-in-out) on an injected deterministic clock.
+- Software rasteriser framebuffer: rounded rects, alpha blending,
+  focus ring; PPM (P6) and PNG (stored-deflate, pure XPhage)
+  screenshot output.
+- Counter demo (`examples/counter.xp`, the runnable spelling of
+  `examples/counter.xui`) driving simulated taps through real
+  hit-testing: `+ + + −` → count 2, entrance strand, golden
+  screenshot in `tests/golden/`.
+- Widget set: `Input` text field (focus/placeholder/typing/caret/
+  horizontal scroll), `Toggle`, `Slider` (click/drag/arrows), and
+  `Image` (procedural seeded gradient; no asset decoding yet), all
+  focusable/hit-tested flex leaves.
+- `flux` reactive state: bound `Vision(f"Count: {count}")` re-renders
+  automatically on flux change through the generated update pulse
+  (`examples/flux_counter.xp`, `examples/widgets.xui`); no
+  compiler-level flux observer yet — the shell frame pulse is the
+  honest mechanism until `.xui` lowering lands in the compiler.
+- `.xui` declarative compile: `examples/widgets.xui` (Scaffold,
+  Signal cards, Input/Toggle/Slider/Image, Mesh, weave styles,
+  emit/absorb) compiles via `tools/xui_compile.py`, builds with the
+  XPhage v0.2.0 compiler, and renders a verified screenshot.
+- Android engine-on-GPU APK (`android/`, debug-signed): the
+  XPhage app scene (counter, text field with engine-scene
+  on-screen keyboard, toggle, slider, procedural image, scroll
+  list, live FPS + DL command count) rendered through the
+  display-list GLES3 backend — for real-phone testing.
+- 158/158 unit + 57/57 flux assertions, `.xui` compile+run, and
+  byte-exact golden PPM/PNG comparison (`tests/run_tests.sh`).
+
+## Run it
+
+```sh
+# with an XPhage compiler binary in $XPHAGE (or on PATH as xphage)
+tests/run_tests.sh
+
+# or by hand:
+$XPHAGE build examples/counter.xp src/fusion.xp src/font.xp src/core.xp src/widgets.xp src/text.xp src/layout.xp src/input.xp src/animation.xp src/render.xp
+./a.out out        # writes out/counter.ppm and out/counter.png
+```
+
+Note the file order: the entry file comes first, then the engine
+modules in the canonical order from `src/MODULES.md` (the same
+list `tests/run_tests.sh` and `tools/xui_compile.py` use). The engine uses
+only `extern "C"` xprt primitives and no stdlib `~link`, because the
+compiler currently resolves `~link` only for the entry file of a
+multi-file build (verified against v0.2.0) — a library cannot rely
+on it yet. That is a compiler limitation to fix in the `.xui`
+lowering stage, recorded here rather than worked around silently.
+
+## Honest limits
+
+SPEC.md §5 in full. Short version: the software rasteriser is
+the golden oracle; Android renders the same tree through the
+display-list GLES3 backend (Vulkan/Metal/WebGPU still roadmap). ASCII bitmap text with
+wrap/ellipsis/clip (no shaping/kerning/Bangla yet); Image is
+procedural (no PNG/JPEG decoding); no shadow/transforms/springs
+yet; no system IME/accessibility; `.xui` compiles through the
+prototype tool, not yet the XPhage compiler itself.
+
+## Layout of this repo
+
+- `SPEC.md` — Stage 0 decisions, architecture, stages, limits.
+- `src/MODULES.md` — engine module map + canonical build list.
+- `src/fusion.xp` — engine index (no code; module map + build
+  command, kept in every build so it cannot rot).
+- `src/core.xp` — `Fusion` forge, constants, colours, node arena.
+- `src/widgets.xp` — builders + `weave_*` modifiers.
+- `src/text.xp` — text measure / wrap / paint text.
+- `src/layout.xp` — flex/box layout.
+- `src/input.xp` — pointer + keyboard focus, event queue.
+- `src/animation.xp` — `strand` tweens on an injected clock.
+- `src/render.xp` — software rasteriser, paint, screenshots.
+- `src/font.xp` — generated anti-aliased glyph atlas (`tools/gen_font.py`,
+  rasterised from DejaVu Sans Mono; see file header).
+- `examples/counter.xp` — runnable counter demo.
+- `examples/flux_counter.xp` — flux reactive counter demo.
+- `examples/widgets.xui` — declarative widget screen (compiles via
+  `tools/xui_compile.py` to `examples/widgets.xp`).
+- `examples/counter.xui` — README target syntax reference.
+- `android/` — engine-on-GPU APK build (`build-apk.sh`): XPhage app (`app_xp/main.xp`) + thin GLES3 shell (`app/src/main/cpp/shell.cpp.inc`); `main.c` is the retired Stage 2 skeleton proof.
+- `tests/test_fusion.xp`, `tests/run_tests.sh`, `tests/golden/` —
+  assertions + golden screenshot.
+
+## Licence
+
+AGPL-3.0 (see `LICENSE`), same as the compiler/XPM/xforge.
