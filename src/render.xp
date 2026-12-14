@@ -1,0 +1,642 @@
+// render.xp -- Fusion UI software rasteriser, paint, screenshots.
+//
+// Responsibility: the software backend and golden oracle (SPEC.md
+// D9): alpha blending, rounded-rect fills, clip intersection,
+// per-widget paint (text field, toggle, slider, procedural image),
+// tree paint with inherited alpha/offsets and hover/pressed/focus
+// states, one-frame render, and PPM/PNG screenshot output. Future
+// GLES/Vulkan backends consume the same tree as a display list and
+// must match these pixels.
+// Depends on: src/core.xp, src/text.xp (fusion_draw_text,
+// fusion_paint_text), src/layout.xp (fusion_layout, called by
+// fusion_render), src/input.xp (slider track/thumb geometry).
+// Public API: fusion_render, fusion_pixel, fusion_save_ppm,
+// fusion_save_png. Internal: fusion_blend, fusion_set_pixel,
+// fusion_fill_rounded, fusion_shade, fusion_clip_to, fusion_paint_*,
+// fusion_paint, and the screenshot encoders.
+// Module map + canonical build list: src/MODULES.md.
+
+// ============================================================ rasteriser
+// Software backend + golden oracle (SPEC.md D9). Paints the retained
+// tree into the framebuffer: rounded-rect backgrounds, bitmap text,
+// hover/pressed/focus states, per-node alpha and offsets inherited
+// down the tree. The GLES/Vulkan backends will consume the same
+// tree as a display list and must match these pixels.
+
+pulse fusion_blend(dst: int, src: int, alpha: int) -> int {
+    atom a = ((src & 255) * alpha) / 255
+    if a <= 0 { return dst }
+    if a >= 255 { return (src & 0xFFFFFF00) | 255 }
+    atom inv = 255 - a
+    atom r = (((src >> 24) & 255) * a + ((dst >> 24) & 255) * inv) / 255
+    atom g = (((src >> 16) & 255) * a + ((dst >> 16) & 255) * inv) / 255
+    atom b = (((src >> 8) & 255) * a + ((dst >> 8) & 255) * inv) / 255
+    return (r << 24) | (g << 16) | (b << 8) | 255
+}
+
+pulse fusion_set_pixel(e: mut_ref Fusion, px: int, py: int, color: int, alpha: int) {
+    if px < 0 { return }
+    if py < 0 { return }
+    if px >= e.fb_w { return }
+    if py >= e.fb_h { return }
+    if px < e.clip_x { return }
+    if py < e.clip_y { return }
+    if px >= e.clip_x + e.clip_w { return }
+    if py >= e.clip_y + e.clip_h { return }
+    atom idx = py * e.fb_w + px
+    e.fb[idx] = fusion_blend(e.fb[idx], color, alpha)
+}
+
+// Emit one display-list command (GPU backend). Clip is captured
+// from the current paint clip; the shell discards fragments
+// outside it, so scroll/text clipping matches the oracle.
+pulse fusion_dl_emit(e: mut_ref Fusion, kind: int, x: int, y: int, w: int, h: int, radius: int, color: int, color2: int, alpha: int, seed: int) {
+    if w <= 0 { return }
+    if h <= 0 { return }
+    if alpha <= 0 { return }
+    // Cull commands fully outside the clip (off-screen scroll rows).
+    if x + w <= e.clip_x { return }
+    if y + h <= e.clip_y { return }
+    if x >= e.clip_x + e.clip_w { return }
+    if y >= e.clip_y + e.clip_h { return }
+    e.dl_kind.push(kind)
+    e.dl_x.push(x)
+    e.dl_y.push(y)
+    e.dl_w.push(w)
+    e.dl_h.push(h)
+    e.dl_radius.push(radius)
+    e.dl_color.push(color)
+    e.dl_color2.push(color2)
+    e.dl_alpha.push(alpha)
+    e.dl_seed.push(seed)
+    e.dl_clip_x.push(e.clip_x)
+    e.dl_clip_y.push(e.clip_y)
+    e.dl_clip_w.push(e.clip_w)
+    e.dl_clip_h.push(e.clip_h)
+}
+
+pulse fusion_fill_rounded(e: mut_ref Fusion, x: int, y: int, w: int, h: int, radius: int, color: int, alpha: int) {
+    if e.dl_on == 1 {
+        fusion_dl_emit(e, FUSION_DL_RECT, x, y, w, h, radius, color, color, alpha, 0)
+        return
+    }
+    shadow r = radius
+    if r > w / 2 { r = w / 2 }
+    if r > h / 2 { r = h / 2 }
+    if r < 0 { r = 0 }
+    shadow py = y
+    while py < y + h {
+        shadow px = x
+        while px < x + w {
+            shadow inside = 1
+            if r > 0 {
+                shadow cx = -1
+                shadow cy = -1
+                if px < x + r { cx = x + r }
+                if px >= x + w - r { cx = x + w - r - 1 }
+                if py < y + r { cy = y + r }
+                if py >= y + h - r { cy = y + h - r - 1 }
+                if cx >= 0 {
+                    if cy >= 0 {
+                        atom dx = px - cx
+                        atom dy = py - cy
+                        if dx * dx + dy * dy > r * r { inside = 0 }
+                    }
+                }
+            }
+            if inside == 1 {
+                fusion_set_pixel(e, px, py, color, alpha)
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
+// ============================================================ widget paint
+// Lighten (hover) / darken (pressed) a packed colour by percent.
+pulse fusion_shade(color: int, percent: int) -> int {
+    atom r = fusion_clamp(((color >> 24) & 255) * percent / 100, 0, 255)
+    atom g = fusion_clamp(((color >> 16) & 255) * percent / 100, 0, 255)
+    atom b = fusion_clamp(((color >> 8) & 255) * percent / 100, 0, 255)
+    return (r << 24) | (g << 16) | (b << 8) | (color & 255)
+}
+
+// Intersect the current clip with a rect (caller saves/restores).
+pulse fusion_clip_to(e: mut_ref Fusion, nx: int, ny: int, w: int, h: int) {
+    shadow cx0 = nx
+    if e.clip_x > cx0 { cx0 = e.clip_x }
+    shadow cy0 = ny
+    if e.clip_y > cy0 { cy0 = e.clip_y }
+    shadow cx1 = nx + w
+    if e.clip_x + e.clip_w < cx1 { cx1 = e.clip_x + e.clip_w }
+    shadow cy1 = ny + h
+    if e.clip_y + e.clip_h < cy1 { cy1 = e.clip_y + e.clip_h }
+    e.clip_x = cx0
+    e.clip_y = cy0
+    e.clip_w = fusion_max(cx1 - cx0, 0)
+    e.clip_h = fusion_max(cy1 - cy0, 0)
+}
+
+// Text field: bordered box (accent border when focused), value or
+// dimmed placeholder clipped to the inner width and scrolled so
+// the caret is visible, blinking caret on the injected clock
+// (500ms phase, visible at t=0 -- deterministic for goldens).
+pulse fusion_paint_text_field(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha: int) {
+    shadow border = fusion_color("#3A3A55")
+    if e.focus == id { border = fusion_color("#6C63FF") }
+    fusion_fill_rounded(e, nx, ny, e.w[id], e.h[id], e.radius[id], border, alpha)
+    shadow fill = e.bg[id]
+    if fill < 0 { fill = fusion_color("#1A1A2E") }
+    shadow inner_r = e.radius[id] - 2
+    if inner_r < 0 { inner_r = 0 }
+    fusion_fill_rounded(e, nx + 2, ny + 2, e.w[id] - 4, e.h[id] - 4, inner_r, fill, alpha)
+    atom cw = FUSION_FONT_W * e.font_scale[id]
+    atom lh = fusion_text_h(e, id)
+    shadow saved_x = e.clip_x
+    shadow saved_y = e.clip_y
+    shadow saved_w = e.clip_w
+    shadow saved_h = e.clip_h
+    fusion_clip_to(e, nx + e.pad_x[id], ny, e.w[id] - e.pad_x[id] * 2, e.h[id])
+    if e.text[id].len() == 0 {
+        fusion_draw_text(e, nx + e.pad_x[id], ny + (e.h[id] - lh) / 2, e.placeholder[id], e.font_scale[id], fusion_color("#8A8AA3"), alpha)
+    } else {
+        fusion_draw_text(e, nx + e.pad_x[id] - e.text_scroll[id], ny + (e.h[id] - lh) / 2, e.text[id], e.font_scale[id], e.fg[id], alpha)
+    }
+    if e.focus == id {
+        if (e.now_ms / 500) % 2 == 0 {
+            atom caret_x = nx + e.pad_x[id] + e.caret[id] * cw - e.text_scroll[id]
+            fusion_fill_rounded(e, caret_x, ny + 6, 2, e.h[id] - 12, 0, e.fg[id], alpha)
+        }
+    }
+    e.clip_x = saved_x
+    e.clip_y = saved_y
+    e.clip_w = saved_w
+    e.clip_h = saved_h
+}
+
+// Toggle: pill track (accent on, grey off), white knob at the
+// matching end, label to the right.
+pulse fusion_paint_toggle(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha: int) {
+    if e.bg[id] >= 0 {
+        fusion_fill_rounded(e, nx, ny, e.w[id], e.h[id], e.radius[id], e.bg[id], alpha)
+    }
+    atom track_x = nx + e.pad_x[id]
+    atom track_y = ny + (e.h[id] - 24) / 2
+    shadow track = fusion_color("#3A3A55")
+    if e.value_i[id] != 0 { track = fusion_color("#6C63FF") }
+    if e.pressed == id { track = fusion_shade(track, 75) }
+    if e.hover == id {
+        if e.pressed != id { track = fusion_shade(track, 115) }
+    }
+    fusion_fill_rounded(e, track_x, track_y, 44, 24, 12, track, alpha)
+    shadow knob_x = track_x + 3
+    if e.value_i[id] != 0 { knob_x = track_x + 44 - 21 }
+    fusion_fill_rounded(e, knob_x, track_y + 3, 18, 18, 9, 0xFFFFFFFF, alpha)
+    atom lh = fusion_text_h(e, id)
+    shadow saved_x = e.clip_x
+    shadow saved_y = e.clip_y
+    shadow saved_w = e.clip_w
+    shadow saved_h = e.clip_h
+    fusion_clip_to(e, nx, ny, e.w[id], e.h[id])
+    fusion_draw_text(e, track_x + 52, ny + (e.h[id] - lh) / 2, e.text[id], e.font_scale[id], e.fg[id], alpha)
+    e.clip_x = saved_x
+    e.clip_y = saved_y
+    e.clip_w = saved_w
+    e.clip_h = saved_h
+}
+
+// Slider: grey track, accent fill up to the thumb, white thumb
+// with an accent centre dot.
+pulse fusion_paint_slider(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha: int) {
+    if e.bg[id] >= 0 {
+        fusion_fill_rounded(e, nx, ny, e.w[id], e.h[id], e.radius[id], e.bg[id], alpha)
+    }
+    atom track_x = nx + e.pad_x[id]
+    atom track_w = e.w[id] - e.pad_x[id] * 2
+    atom cy = ny + e.h[id] / 2
+    fusion_fill_rounded(e, track_x, cy - 3, track_w, 6, 3, fusion_color("#3A3A55"), alpha)
+    atom thumb_x = fusion_slider_thumb_x(e, id)
+    shadow fill = fusion_color("#6C63FF")
+    if e.pressed == id { fill = fusion_shade(fill, 75) }
+    if e.hover == id {
+        if e.pressed != id { fill = fusion_shade(fill, 115) }
+    }
+    shadow fill_w = thumb_x - track_x + 1
+    if fill_w > 0 {
+        fusion_fill_rounded(e, track_x, cy - 3, fill_w, 6, 3, fill, alpha)
+    }
+    fusion_fill_rounded(e, thumb_x - 10, cy - 10, 20, 20, 10, 0xFFFFFFFF, alpha)
+    fusion_fill_rounded(e, thumb_x - 4, cy - 4, 8, 8, 4, fill, alpha)
+}
+
+pulse fusion_seed_mod(seed: int, n: int) -> int {
+    shadow s = seed % n
+    if s < 0 { s = s + n }
+    return s
+}
+
+// Seeded palette pair for the procedural image.
+pulse fusion_image_color_a(seed: int) -> int {
+    atom s = fusion_seed_mod(seed, 6)
+    if s == 0 { return fusion_color("#6C63FF") }
+    if s == 1 { return fusion_color("#FF8A00") }
+    if s == 2 { return fusion_color("#00C853") }
+    if s == 3 { return fusion_color("#2979FF") }
+    if s == 4 { return fusion_color("#FFB300") }
+    return fusion_color("#00B8D4")
+}
+
+pulse fusion_image_color_b(seed: int) -> int {
+    atom s = fusion_seed_mod(seed, 6)
+    if s == 0 { return fusion_color("#00D4FF") }
+    if s == 1 { return fusion_color("#FF3D77") }
+    if s == 2 { return fusion_color("#00BFA5") }
+    if s == 3 { return fusion_color("#651FFF") }
+    if s == 4 { return fusion_color("#FF1744") }
+    return fusion_color("#76FF03")
+}
+
+// t in 0..255 from colour a to colour b.
+pulse fusion_lerp_color(a: int, b: int, t: int) -> int {
+    atom r = ((a >> 24) & 255) + (((b >> 24) & 255) - ((a >> 24) & 255)) * t / 255
+    atom g = ((a >> 16) & 255) + (((b >> 16) & 255) - ((a >> 16) & 255)) * t / 255
+    atom bl = ((a >> 8) & 255) + (((b >> 8) & 255) - ((a >> 8) & 255)) * t / 255
+    return fusion_rgb(r, g, bl)
+}
+
+// Image: diagonal gradient between the seeded palette pair with an
+// 8px checker pattern (phase also seeded) darkening alternate
+// cells, clipped to the rounded rect.
+pulse fusion_paint_image(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha: int) {
+    if e.bg[id] >= 0 {
+        fusion_fill_rounded(e, nx, ny, e.w[id], e.h[id], e.radius[id], e.bg[id], alpha)
+    }
+    atom seed = e.value_i[id]
+    atom col_a = fusion_image_color_a(seed)
+    atom col_b = fusion_image_color_b(seed)
+    if e.dl_on == 1 {
+        fusion_dl_emit(e, FUSION_DL_GRADIENT, nx, ny, e.w[id], e.h[id], e.radius[id], col_a, col_b, alpha, seed)
+        return
+    }
+    atom phase = fusion_seed_mod(seed, 8)
+    shadow r = e.radius[id]
+    if r > e.w[id] / 2 { r = e.w[id] / 2 }
+    if r > e.h[id] / 2 { r = e.h[id] / 2 }
+    if r < 0 { r = 0 }
+    shadow denom = e.w[id] + e.h[id]
+    if denom < 1 { denom = 1 }
+    shadow ly = 0
+    while ly < e.h[id] {
+        shadow lx = 0
+        while lx < e.w[id] {
+            shadow inside = 1
+            if r > 0 {
+                shadow cx = -1
+                shadow cy = -1
+                if lx < r { cx = r }
+                if lx >= e.w[id] - r { cx = e.w[id] - r - 1 }
+                if ly < r { cy = r }
+                if ly >= e.h[id] - r { cy = e.h[id] - r - 1 }
+                if cx >= 0 {
+                    if cy >= 0 {
+                        atom dx = lx - cx
+                        atom dy = ly - cy
+                        if dx * dx + dy * dy > r * r { inside = 0 }
+                    }
+                }
+            }
+            if inside == 1 {
+                atom t = (lx + ly) * 255 / denom
+                shadow color = fusion_lerp_color(col_a, col_b, t)
+                if ((lx + phase) / 8 + (ly + phase) / 8) % 2 == 1 {
+                    color = fusion_shade(color, 78)
+                }
+                fusion_set_pixel(e, nx + lx, ny + ly, color, alpha)
+            }
+            lx += 1
+        }
+        ly += 1
+    }
+}
+
+// Scroll edge fade: colour fading to transparent over h pixels.
+// dir 0 = opaque at top, 1 = opaque at bottom.
+pulse fusion_paint_fade(e: mut_ref Fusion, x: int, y: int, w: int, h: int, color: int, alpha: int, dir: int) {
+    if e.dl_on == 1 {
+        fusion_dl_emit(e, FUSION_DL_FADE, x, y, w, h, 0, color, color, alpha, dir)
+        return
+    }
+    shadow py = 0
+    while py < h {
+        shadow a = alpha * (h - py) / h
+        if dir == 1 { a = alpha * py / h }
+        shadow px = 0
+        while px < w {
+            fusion_set_pixel(e, x + px, y + py, color, a)
+            px += 1
+        }
+        py += 1
+    }
+}
+
+pulse fusion_paint(e: mut_ref Fusion, id: int, dx: int, dy: int, alpha: int) {
+    atom own_alpha = alpha * e.alpha[id] / 255
+    atom nx = e.x[id] + dx + e.offset_x[id]
+    atom ny = e.y[id] + dy + e.offset_y[id]
+    // Widgets paint their own background (field border/fill, toggle
+    // and slider tracks, image pixels); everything else gets the
+    // plain rounded-rect background here.
+    shadow widget = 0
+    if e.kind[id] == FUSION_TEXT_FIELD { widget = 1 }
+    if e.kind[id] == FUSION_TOGGLE { widget = 1 }
+    if e.kind[id] == FUSION_SLIDER { widget = 1 }
+    if e.kind[id] == FUSION_IMAGE { widget = 1 }
+    if widget == 0 {
+        if e.bg[id] >= 0 {
+            shadow color = e.bg[id]
+            if e.kind[id] == FUSION_TRIGGER {
+                if e.pressed == id { color = fusion_shade(color, 75) }
+                if e.hover == id {
+                    if e.pressed != id { color = fusion_shade(color, 115) }
+                }
+            }
+            fusion_fill_rounded(e, nx, ny, e.w[id], e.h[id], e.radius[id], color, own_alpha)
+        }
+    }
+    if e.focus == id {
+        // Focus ring for trigger/toggle/slider; the text field
+        // shows focus through its accent border instead. Keyboard
+        // focus only (focus_visible): a pointer tap must not paint
+        // a box around the button. Rounded accent outline just
+        // outside the node edge, following its corner radius.
+        shadow ring = 0
+        if e.focus_visible == 1 { ring = 1 }
+        if e.kind[id] == FUSION_TEXT_FIELD { ring = 0 }
+        if e.kind[id] == FUSION_VISION { ring = 0 }
+        if e.kind[id] == FUSION_IMAGE { ring = 0 }
+        if ring == 1 {
+            shadow rr = e.radius[id] + 3
+            fusion_fill_rounded(e, nx - 3, ny - 3, e.w[id] + 6, e.h[id] + 6, rr, fusion_color("#8B84FF"), own_alpha * 220 / 255)
+            shadow inner = e.bg[id]
+            if inner < 0 { inner = fusion_color("#0D0D1A") }
+            fusion_fill_rounded(e, nx - 1, ny - 1, e.w[id] + 2, e.h[id] + 2, e.radius[id] + 1, inner, own_alpha)
+            if widget == 0 {
+                if e.bg[id] >= 0 {
+                    fusion_fill_rounded(e, nx, ny, e.w[id], e.h[id], e.radius[id], e.bg[id], own_alpha)
+                }
+            }
+        }
+    }
+    if e.kind[id] == FUSION_VISION {
+        fusion_paint_text(e, id, nx, ny, own_alpha)
+    }
+    if e.kind[id] == FUSION_TRIGGER {
+        fusion_paint_text(e, id, nx, ny, own_alpha)
+    }
+    if e.kind[id] == FUSION_TEXT_FIELD {
+        fusion_paint_text_field(e, id, nx, ny, own_alpha)
+    }
+    if e.kind[id] == FUSION_TOGGLE {
+        fusion_paint_toggle(e, id, nx, ny, own_alpha)
+    }
+    if e.kind[id] == FUSION_SLIDER {
+        fusion_paint_slider(e, id, nx, ny, own_alpha)
+    }
+    if e.kind[id] == FUSION_IMAGE {
+        fusion_paint_image(e, id, nx, ny, own_alpha)
+    }
+    shadow saved_x = e.clip_x
+    shadow saved_y = e.clip_y
+    shadow saved_w = e.clip_w
+    shadow saved_h = e.clip_h
+    if e.kind[id] == FUSION_SCROLL {
+        shadow cx0 = nx
+        if saved_x > cx0 { cx0 = saved_x }
+        shadow cy0 = ny
+        if saved_y > cy0 { cy0 = saved_y }
+        shadow cx1 = nx + e.w[id]
+        if saved_x + saved_w < cx1 { cx1 = saved_x + saved_w }
+        shadow cy1 = ny + e.h[id]
+        if saved_y + saved_h < cy1 { cy1 = saved_y + saved_h }
+        e.clip_x = cx0
+        e.clip_y = cy0
+        e.clip_w = fusion_max(cx1 - cx0, 0)
+        e.clip_h = fusion_max(cy1 - cy0, 0)
+    }
+    shadow child = e.first_child[id]
+    while child != -1 {
+        fusion_paint(e, child, dx + e.offset_x[id], dy + e.offset_y[id], own_alpha)
+        child = e.next_sibling[child]
+    }
+    if e.kind[id] == FUSION_SCROLL {
+        // Edge fades over the clipped rows: partial rows dissolve
+        // into the scroll background instead of ghosting at the
+        // clip boundary while dragging.
+        shadow fade_bg = e.bg[id]
+        if fade_bg < 0 { fade_bg = fusion_color("#0D0D1A") }
+        shadow fade_h = 16
+        if fade_h > e.h[id] / 3 { fade_h = e.h[id] / 3 }
+        if fade_h > 0 {
+            fusion_paint_fade(e, nx, ny, e.w[id], fade_h, fade_bg, own_alpha, 0)
+            fusion_paint_fade(e, nx, ny + e.h[id] - fade_h, e.w[id], fade_h, fade_bg, own_alpha, 1)
+        }
+    }
+    e.clip_x = saved_x
+    e.clip_y = saved_y
+    e.clip_w = saved_w
+    e.clip_h = saved_h
+}
+
+// Layout + paint one frame over a solid background colour.
+pulse fusion_render(e: mut_ref Fusion, background: int) {
+    e.clip_x = 0
+    e.clip_y = 0
+    e.clip_w = e.fb_w
+    e.clip_h = e.fb_h
+    fusion_layout(e)
+    shadow i = 0
+    while i < e.fb.len() {
+        e.fb[i] = background
+        i += 1
+    }
+    if e.root >= 0 {
+        fusion_paint(e, e.root, 0, 0, 255)
+    }
+}
+
+// GPU backend frame: layout + paint into the display list
+// (dl_* arrays) instead of the framebuffer. Returns the command
+// count. The platform shell turns each command into GPU
+// triangles; the software fusion_render stays the pixel oracle
+// this list must match.
+pulse fusion_render_dl(e: mut_ref Fusion, background: int) -> int {
+    e.clip_x = 0
+    e.clip_y = 0
+    e.clip_w = e.fb_w
+    e.clip_h = e.fb_h
+    fusion_layout(e)
+    e.dl_kind = spawn Vec<int> { }
+    e.dl_x = spawn Vec<int> { }
+    e.dl_y = spawn Vec<int> { }
+    e.dl_w = spawn Vec<int> { }
+    e.dl_h = spawn Vec<int> { }
+    e.dl_radius = spawn Vec<int> { }
+    e.dl_color = spawn Vec<int> { }
+    e.dl_color2 = spawn Vec<int> { }
+    e.dl_alpha = spawn Vec<int> { }
+    e.dl_seed = spawn Vec<int> { }
+    e.dl_clip_x = spawn Vec<int> { }
+    e.dl_clip_y = spawn Vec<int> { }
+    e.dl_clip_w = spawn Vec<int> { }
+    e.dl_clip_h = spawn Vec<int> { }
+    e.dl_on = 1
+    fusion_dl_emit(e, FUSION_DL_RECT, 0, 0, e.fb_w, e.fb_h, 0, background, background, 255, 0)
+    if e.root >= 0 {
+        fusion_paint(e, e.root, 0, 0, 255)
+    }
+    e.dl_on = 0
+    return e.dl_kind.len()
+}
+
+pulse fusion_pixel(e: ref Fusion, px: int, py: int) -> int {
+    if px < 0 { return -1 }
+    if py < 0 { return -1 }
+    if px >= e.fb_w { return -1 }
+    if py >= e.fb_h { return -1 }
+    return e.fb[py * e.fb_w + px]
+}
+
+// ============================================================ screenshots
+// PPM (P6) and PNG (stored-deflate, no compression library needed)
+// written from the framebuffer in pure XPhage. These are the golden
+// screenshot formats: PPM for trivial diffing, PNG for humans.
+
+pulse fusion_write_file(path: str, data: str) -> int {
+    atom r = xprt_fs_write_len(path, data, data.len())
+    if r >= 0 { return 1 }
+    return 0
+}
+
+pulse fusion_save_ppm(e: ref Fusion, path: str) -> int {
+    shadow out = f"P6\n{e.fb_w} {e.fb_h}\n255\n"
+    shadow i = 0
+    while i < e.fb.len() {
+        atom p = e.fb[i]
+        out += fusion_byte_str((p >> 24) & 255)
+        out += fusion_byte_str((p >> 16) & 255)
+        out += fusion_byte_str((p >> 8) & 255)
+        i += 1
+    }
+    return fusion_write_file(path, out)
+}
+
+pulse fusion_crc32(data: str) -> int {
+    shadow crc = 0xFFFFFFFF
+    shadow i = 0
+    while i < data.len() {
+        crc = crc ^ cast(data.byte_at(i), int)
+        shadow bit = 0
+        while bit < 8 {
+            if (crc & 1) == 1 {
+                crc = (crc >> 1) ^ 0xEDB88320
+            } else {
+                crc = crc >> 1
+            }
+            bit += 1
+        }
+        i += 1
+    }
+    return crc ^ 0xFFFFFFFF
+}
+
+pulse fusion_be32(v: int) -> str {
+    shadow out = ""
+    out += fusion_byte_str((v >> 24) & 255)
+    out += fusion_byte_str((v >> 16) & 255)
+    out += fusion_byte_str((v >> 8) & 255)
+    out += fusion_byte_str(v & 255)
+    return out
+}
+
+pulse fusion_png_chunk(kind: str, data: str) -> str {
+    shadow out = fusion_be32(data.len())
+    out += kind
+    out += data
+    out += fusion_be32(fusion_crc32(kind + data))
+    return out
+}
+
+pulse fusion_save_png(e: ref Fusion, path: str) -> int {
+    // Raw scanlines: filter byte 0 + RGB per pixel.
+    shadow raw = ""
+    shadow py = 0
+    while py < e.fb_h {
+        raw += fusion_byte_str(0)
+        shadow px = 0
+        while px < e.fb_w {
+            atom p = e.fb[py * e.fb_w + px]
+            raw += fusion_byte_str((p >> 24) & 255)
+            raw += fusion_byte_str((p >> 16) & 255)
+            raw += fusion_byte_str((p >> 8) & 255)
+            px += 1
+        }
+        py += 1
+    }
+    // zlib stream of stored (uncompressed) deflate blocks.
+    shadow idat = ""
+    idat += fusion_byte_str(0x78)
+    idat += fusion_byte_str(0x01)
+    shadow pos = 0
+    shadow done = 0
+    while done == 0 {
+        shadow block = raw.len() - pos
+        if block > 65535 { block = 65535 }
+        if pos + block >= raw.len() {
+            idat += fusion_byte_str(1)
+            done = 1
+        } else {
+            idat += fusion_byte_str(0)
+        }
+        idat += fusion_byte_str(block & 255)
+        idat += fusion_byte_str((block >> 8) & 255)
+        atom nblock = 65535 - block
+        idat += fusion_byte_str(nblock & 255)
+        idat += fusion_byte_str((nblock >> 8) & 255)
+        shadow i = 0
+        while i < block {
+            idat += fusion_byte_str(cast(raw.byte_at(pos + i), int))
+            i += 1
+        }
+        pos = pos + block
+    }
+    // Adler-32 of the raw scanlines.
+    shadow a = 1
+    shadow b = 0
+    shadow i = 0
+    while i < raw.len() {
+        a = (a + cast(raw.byte_at(i), int)) % 65521
+        b = (b + a) % 65521
+        i += 1
+    }
+    idat += fusion_be32((b << 16) | a)
+    // IHDR: width, height, 8-bit RGB, no interlace.
+    shadow ihdr = fusion_be32(e.fb_w)
+    ihdr += fusion_be32(e.fb_h)
+    ihdr += fusion_byte_str(8)
+    ihdr += fusion_byte_str(2)
+    ihdr += fusion_byte_str(0)
+    ihdr += fusion_byte_str(0)
+    ihdr += fusion_byte_str(0)
+    shadow png = ""
+    png += fusion_byte_str(137)
+    png += "PNG"
+    png += fusion_byte_str(13)
+    png += fusion_byte_str(10)
+    png += fusion_byte_str(26)
+    png += fusion_byte_str(10)
+    png += fusion_png_chunk("IHDR", ihdr)
+    png += fusion_png_chunk("IDAT", idat)
+    png += fusion_png_chunk("IEND", "")
+    return fusion_write_file(path, png)
+}
