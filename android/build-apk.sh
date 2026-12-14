@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# Fusion UI Android — manual APK build, no Gradle.
+#
+# The app + engine are XPhage (app_xp/main.xp + ../src/*.xp): the
+# transpiler emits one C++ TU, the thin GLES3 shell
+# (app/src/main/cpp/shell.cpp.inc) is appended to it, and the
+# result + the XPhage runtime (xprt.c) cross-compile per ABI.
+# Needs: $XPHAGE compiler binary (default: sibling checkout build)
+# and $XPHAGE_REPO for xprt/xprt.c (default: sibling checkout).
+#
+# Toolchain layout (downloaded once, kept outside the app skeleton):
+#   ~/workspace/tools/android/jdk/                 Temurin JDK 17
+#   ~/workspace/tools/android/sdk/cmdline-tools/   Android cmdline-tools
+#   ~/workspace/tools/android/sdk/platforms/android-34/
+#   ~/workspace/tools/android/sdk/build-tools/34.0.0/
+#   ~/workspace/tools/android/sdk/ndk/27.2.12479018/  (NDK r27c)
+#   ~/workspace/tools/android/sdk/platform-tools/  (adb, optional)
+#
+# NOTE: sdkmanager could not be used in this environment (its Java HTTP
+# stack fails on the authenticated proxy), so the SDK components were
+# fetched as the same official zips from dl.google.com with curl and
+# unpacked into the standard SDK layout. See README.md.
+#
+# Output: ./fusion-ui-proof.apk  (debug-signed, installable)
+set -euo pipefail
+cd "$(dirname "$0")"
+
+TOOLCHAIN="${ANDROID_TOOLCHAIN:-$HOME/workspace/tools/android}"
+export JAVA_HOME="$TOOLCHAIN/jdk"
+export ANDROID_HOME="$TOOLCHAIN/sdk"
+export PATH="$JAVA_HOME/bin:$PATH"
+
+NDK="$ANDROID_HOME/ndk/27.2.12479018"
+BT="$ANDROID_HOME/build-tools/34.0.0"
+PLATFORM_JAR="$ANDROID_HOME/platforms/android-34/android.jar"
+CLANG_DIR="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+GLUE="$NDK/sources/android/native_app_glue"
+API=24
+OUT="fusion-ui-proof.apk"
+WORK="build"
+KEYSTORE="debug.keystore"
+
+for p in "$JAVA_HOME/bin/java" "$BT/aapt2" "$BT/zipalign" "$BT/apksigner" \
+         "$PLATFORM_JAR" "$GLUE/android_native_app_glue.c"; do
+    [ -e "$p" ] || { echo "MISSING: $p" >&2; exit 1; }
+done
+
+XPHAGE_BIN="${XPHAGE:-$HOME/workspace/xphage_analysis/X-Phage/build/xphage}"
+XPHAGE_REPO="${XPHAGE_REPO:-$HOME/workspace/xphage_analysis/X-Phage}"
+[ -x "$XPHAGE_BIN" ] || { echo "MISSING compiler: $XPHAGE_BIN" >&2; exit 1; }
+[ -e "$XPHAGE_REPO/xprt/xprt.c" ] || { echo "MISSING xprt.c in $XPHAGE_REPO" >&2; exit 1; }
+
+rm -rf "$WORK"
+mkdir -p "$WORK/lib"
+
+# --- 0. XPhage app + engine -> C++ TU + GLES3 shell ---
+echo "== emitting XPhage app + engine (transpiler)"
+mkdir -p "$WORK/gen"
+ROOT="$(pwd)"
+(cd "$WORK/gen" && "$XPHAGE_BIN" --emit=cpp \
+    "$ROOT/app_xp/main.xp" \
+    "$ROOT/../src/fusion.xp" "$ROOT/../src/font.xp" \
+    "$ROOT/../src/core.xp" "$ROOT/../src/widgets.xp" \
+    "$ROOT/../src/text.xp" "$ROOT/../src/layout.xp" \
+    "$ROOT/../src/input.xp" "$ROOT/../src/animation.xp" \
+    "$ROOT/../src/render.xp")
+# The generated int main is the desktop entry; android_main in the
+# shell is the real one.
+sed 's/^int main(/int xp_unused_main(/' "$WORK/gen/a.out_gen.cpp" > "$WORK/gen/fusion_app.cpp"
+cat app/src/main/cpp/shell.cpp.inc >> "$WORK/gen/fusion_app.cpp"
+wc -l "$WORK/gen/fusion_app.cpp"
+
+# --- 1. Native libraries (arm64 for the phone, armv7 + x86_64 for cover) ---
+declare -A TARGETS=(
+    [arm64-v8a]="aarch64-linux-android${API}"
+    [armeabi-v7a]="armv7a-linux-androideabi${API}"
+    [x86_64]="x86_64-linux-android${API}"
+)
+for abi in "${!TARGETS[@]}"; do
+    echo "== compiling $abi (${TARGETS[$abi]})"
+    mkdir -p "$WORK/lib/$abi"
+    "$CLANG_DIR/${TARGETS[$abi]}-clang" \
+        -O2 -fPIC -c "$XPHAGE_REPO/xprt/xprt.c" \
+        -o "$WORK/xprt-$abi.o"
+    "$CLANG_DIR/${TARGETS[$abi]}-clang" \
+        -O2 -fPIC -I"$GLUE" -c "$GLUE/android_native_app_glue.c" \
+        -o "$WORK/glue-$abi.o"
+    "$CLANG_DIR/${TARGETS[$abi]}-clang++" \
+        -O2 -fPIC -shared -std=c++17 -static-libstdc++ \
+        -I"$GLUE" \
+        "$WORK/gen/fusion_app.cpp" \
+        "$WORK/glue-$abi.o" \
+        "$WORK/xprt-$abi.o" \
+        -o "$WORK/lib/$abi/libfusion.so" \
+        -landroid -lEGL -lGLESv3 -llog -lm -ldl
+    "$CLANG_DIR/llvm-strip" "$WORK/lib/$abi/libfusion.so"
+    ls -lh "$WORK/lib/$abi/libfusion.so"
+done
+
+# --- 2. Package: aapt2 links the manifest, then add native libs ---
+echo "== packaging APK"
+"$BT/aapt2" link \
+    -o "$WORK/unsigned.apk" \
+    -I "$PLATFORM_JAR" \
+    --manifest app/src/main/AndroidManifest.xml \
+    --min-sdk-version "$API" \
+    --target-sdk-version 34
+
+# Native libs stored uncompressed so zipalign -p can page-align them.
+(cd "$WORK" && zip -q -0 -r unsigned.apk lib)
+
+"$BT/zipalign" -f -p 4 "$WORK/unsigned.apk" "$WORK/aligned.apk"
+
+# --- 3. Debug signing (standard android debug key; NOT a release key) ---
+if [ ! -f "$KEYSTORE" ]; then
+    echo "== generating debug keystore"
+    keytool -genkeypair -v \
+        -keystore "$KEYSTORE" \
+        -alias androiddebugkey \
+        -keyalg RSA -keysize 2048 -validity 10000 \
+        -storepass android -keypass android \
+        -dname "CN=Android Debug,O=Android,C=US"
+fi
+
+"$BT/apksigner" sign \
+    --ks "$KEYSTORE" \
+    --ks-pass pass:android \
+    --key-pass pass:android \
+    --out "$OUT" \
+    "$WORK/aligned.apk"
+
+echo "== verifying"
+"$BT/apksigner" verify --verbose --print-certs "$OUT"
+"$BT/aapt2" dump badging "$OUT" | head -n 12
+unzip -l "$OUT"
+ls -lh "$OUT"
+sha256sum "$OUT"
+echo "APK READY: $(pwd)/$OUT"
