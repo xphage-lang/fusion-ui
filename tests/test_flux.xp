@@ -1,0 +1,226 @@
+// test_flux.xp -- reactive flux state assertions. Exit = failures.
+//
+// Proves the flux/emit/absorb counter flow of
+// examples/flux_counter.xp: absorb handlers mutate ONLY the flux,
+// and a generated-style binding update (flux_ui_frame, the pulse a
+// Stage 4 .xui lowering would emit) re-evaluates the bound Vision
+// texts and re-renders on the next shell frame. There is no
+// compiler-level flux observer yet, so the frame call is explicit
+// glue -- these tests pin down exactly that contract:
+//
+//   - initial frame fills both bound Visions from the flux and
+//     paints real glyph pixels; an idle frame re-renders nothing;
+//   - emit increment x3, then decrement (via real Trigger clicks
+//     -> action queue -> emit, the app flow): after each emit the
+//     engine text is still the OLD value (absorb touched no UI --
+//     the behavioural proof there is no set_text in absorb), and
+//     after the frame the flux value, both bound texts and the
+//     label's pixels have all moved to the new value;
+//   - decrementing back reproduces the earlier frame's label
+//     pixels exactly (deterministic render of the same binding);
+//   - the decrement floor at 0 leaves the flux unchanged, so the
+//     frame dirty-check skips the re-render entirely.
+
+
+flux failures: int = 0
+flux checks: int = 0
+
+flux count: int = 0
+flux bound_label: int = -1
+flux bound_score: int = -1
+flux last_bound_count: int = -1
+flux binding_evals: int = 0
+
+atom ACTION_DECREMENT: int = 1
+atom ACTION_INCREMENT: int = 2
+
+// Absorb side: pure flux mutation, no UI call (see header).
+absorb "increment" { count = count + 1 }
+absorb "decrement" { if count > 0 { count = count - 1 } }
+
+// Generated-style binding update, identical to the demo's: the
+// only fusion_set_text in this file lives inside it.
+pulse flux_ui_frame(e: mut_ref Fusion) -> int {
+    atom current: int = count
+    atom last: int = last_bound_count
+    if current == last { return 0 }
+    last_bound_count = current
+    binding_evals = binding_evals + 1
+    fusion_set_text(e, bound_label, f"{current}")
+    fusion_set_text(e, bound_score, f"Score: {current}")
+    fusion_render(e, fusion_color("#12121E"))
+    return 1
+}
+
+pulse check(name: str, cond: int) {
+    checks = checks + 1
+    if cond == 0 {
+        failures = failures + 1
+        beam f"FAIL {name}"
+    } else {
+        beam f"ok   {name}"
+    }
+}
+
+pulse check_eq(name: str, got: int, want: int) {
+    checks = checks + 1
+    if got != want {
+        failures = failures + 1
+        beam f"FAIL {name}: got {got}, want {want}"
+    } else {
+        beam f"ok   {name}"
+    }
+}
+
+pulse check_text(name: str, got: str, want: str) {
+    checks = checks + 1
+    if got != want {
+        failures = failures + 1
+        beam f"FAIL {name}: got {got}, want {want}"
+    } else {
+        beam f"ok   {name}"
+    }
+}
+
+// Order-sensitive hash of a node's painted rect: any glyph change
+// inside it moves the hash, an identical re-render reproduces it.
+pulse region_hash(e: ref Fusion, id: int) -> int {
+    shadow h = 0
+    shadow py = e.y[id]
+    while py < e.y[id] + e.h[id] {
+        shadow px = e.x[id]
+        while px < e.x[id] + e.w[id] {
+            h = h * 31 + fusion_pixel(e, px, py)
+            px += 1
+        }
+        py += 1
+    }
+    return h
+}
+
+pulse count_ink(e: ref Fusion, id: int) -> int {
+    shadow n = 0
+    shadow py = e.y[id]
+    while py < e.y[id] + e.h[id] {
+        shadow px = e.x[id]
+        while px < e.x[id] + e.w[id] {
+            if fusion_pixel(e, px, py) == 0xFFFFFFFF { n = n + 1 }
+            px += 1
+        }
+        py += 1
+    }
+    return n
+}
+
+pulse click(e: mut_ref Fusion, node: int) {
+    atom cx = e.x[node] + e.w[node] / 2
+    atom cy = e.y[node] + e.h[node] / 2
+    fusion_pointer_move(e, cx, cy)
+    fusion_pointer_down(e, cx, cy)
+    fusion_pointer_up(e, cx, cy)
+}
+
+// Action queue -> emit, the shell dispatch from the demo.
+pulse dispatch_events(e: mut_ref Fusion) {
+    shadow ev = fusion_poll_event(e)
+    while ev != -1 {
+        if ev == ACTION_INCREMENT { emit "increment" {} }
+        if ev == ACTION_DECREMENT { emit "decrement" {} }
+        ev = fusion_poll_event(e)
+    }
+}
+
+pulse main() -> int {
+    shadow e = fusion_new(320, 200)
+    atom root = fusion_orbit(e)
+    weave_background(e, root, "#12121E")
+    weave_padding(e, root, 16, 16)
+    weave_gap(e, root, 12)
+    weave_align(e, root, FUSION_CENTER)
+    fusion_set_root(e, root)
+    // Bound Visions created empty: the binding owns their text.
+    bound_score = fusion_vision(e, "")
+    fusion_add(e, root, bound_score)
+    atom row = fusion_orbit_h(e)
+    weave_align(e, row, FUSION_CENTER)
+    weave_gap(e, row, 16)
+    fusion_add(e, root, row)
+    atom minus = fusion_trigger(e, "-", ACTION_DECREMENT)
+    fusion_add(e, row, minus)
+    bound_label = fusion_vision(e, "")
+    weave_font_scale(e, bound_label, 2)
+    fusion_add(e, row, bound_label)
+    atom plus = fusion_trigger(e, "+", ACTION_INCREMENT)
+    fusion_add(e, row, plus)
+
+    // ---- initial frame: binding fills text from flux, pixels paint
+    check_text("bound label empty before first frame", e.text[bound_label], "")
+    check_text("bound score empty before first frame", e.text[bound_score], "")
+    check_eq("initial flux value", count, 0)
+    check_eq("initial frame renders", flux_ui_frame(e), 1)
+    check_eq("initial binding evals", binding_evals, 1)
+    check_text("initial label text from flux", e.text[bound_label], "0")
+    check_text("initial score text from flux", e.text[bound_score], "Score: 0")
+    check("initial label glyph ink painted", count_ink(e, bound_label) > 10)
+    check("initial score glyph ink painted", count_ink(e, bound_score) > 10)
+    atom hash0 = region_hash(e, bound_label)
+    check_eq("idle frame does not re-render", flux_ui_frame(e), 0)
+    check_eq("idle frame does not re-evaluate", binding_evals, 1)
+    check_eq("idle frame pixels unchanged", region_hash(e, bound_label), hash0)
+
+    // ---- emit increment x3 via real clicks, then decrement.
+    // Each step: click -> emit -> absorb mutates flux only (engine
+    // text still old: no set_text in absorb) -> frame re-evaluates
+    // bindings (texts + pixels move to the new flux value).
+    shadow prev_hash = hash0
+    shadow hash_at_two = 0
+    shadow step = 0
+    while step < 4 {
+        shadow want = step + 1
+        shadow btn = plus
+        if step == 3 {
+            want = 2
+            btn = minus
+        }
+        shadow old_label = e.text[bound_label]
+        click(e, btn)
+        dispatch_events(e)
+        check_eq(f"step {step} flux value after emit", count, want)
+        check_text(f"step {step} absorb left engine text untouched", e.text[bound_label], old_label)
+        check_eq(f"step {step} frame re-renders on flux change", flux_ui_frame(e), 1)
+        check_eq(f"step {step} binding evals", binding_evals, step + 2)
+        check_text(f"step {step} label text updated", e.text[bound_label], f"{want}")
+        check_text(f"step {step} score text updated", e.text[bound_score], f"Score: {want}")
+        atom hash_now = region_hash(e, bound_label)
+        check(f"step {step} label pixels changed", hash_now != prev_hash)
+        check(f"step {step} label glyph ink painted", count_ink(e, bound_label) > 10)
+        if want == 2 {
+            if step == 1 { hash_at_two = hash_now }
+            if step == 3 {
+                check_eq("decrement reproduces count-2 pixels exactly", hash_now, hash_at_two)
+            }
+        }
+        prev_hash = hash_now
+        step += 1
+    }
+    check_eq("flux value after + + + -", count, 2)
+    check_eq("idle frame after sequence", flux_ui_frame(e), 0)
+
+    // ---- decrement floor: flux unchanged -> no re-render at all
+    emit "decrement" {}
+    check_eq("direct emit decrement to 1", count, 1)
+    check_eq("frame renders at 1", flux_ui_frame(e), 1)
+    check_text("label text at 1", e.text[bound_label], "1")
+    emit "decrement" {}
+    check_eq("direct emit decrement to 0", count, 0)
+    check_eq("frame renders at 0", flux_ui_frame(e), 1)
+    check_text("label text back at 0", e.text[bound_label], "0")
+    check_eq("pixels back to initial frame exactly", region_hash(e, bound_label), hash0)
+    emit "decrement" {}
+    check_eq("decrement floors at 0", count, 0)
+    check_eq("unchanged flux skips re-render", flux_ui_frame(e), 0)
+    check_text("label text still 0", e.text[bound_label], "0")
+
+    beam f"{checks - failures}/{checks} checks passed"
+    return failures
+}
