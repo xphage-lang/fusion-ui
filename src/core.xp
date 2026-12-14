@@ -23,6 +23,11 @@ extern "C" {
     pulse xprt_byte_str(v: int) -> str
     // Write exactly len bytes; returns bytes written or negative errno kind.
     pulse xprt_fs_write_len(path: str, content: str, len: int) -> int
+    // libm trig for the transform stack (rotate) and the JPEG IDCT.
+    pulse sin(x: float) -> float
+    pulse cos(x: float) -> float
+    pulse sqrt(x: float) -> float
+    pulse floor(x: float) -> float
 }
 
 // Node kinds.
@@ -76,14 +81,41 @@ atom FUSION_DL_GLYPH: int = 2
 // downward, 1 fades out upward. Masks partial rows at the clip
 // edge instead of leaving ghost half-rows.
 atom FUSION_DL_FADE: int = 3
+// SDF drop shadow: dl rect = the node rect (already offset by the
+// shadow dx/dy), dl_seed = blur radius in logical px. One command
+// replaces the old layered-rect blur; the fragment shader and the
+// software oracle share the same smoothstep falloff on the
+// rounded-rect signed distance.
+atom FUSION_DL_SHADOW: int = 4
+// Decoded image asset quad (PNG/JPEG/BMP): the shell uploads
+// e.img_pixels as a texture and samples it; the software oracle
+// samples the same pixels. dl_seed = -2 (the decoded-image marker).
+atom FUSION_DL_IMAGE: int = 5
 
 // Strand properties and easings.
 atom FUSION_PROP_ALPHA: int = 0
 atom FUSION_PROP_OFFSET_X: int = 1
 atom FUSION_PROP_OFFSET_Y: int = 2
+// Transform props: scale value is per-mille (1000 = 1.0, uniform),
+// rotate value is centidegrees (9000 = 90 degrees, clockwise in
+// screen space where y grows downward).
+atom FUSION_PROP_SCALE: int = 3
+atom FUSION_PROP_ROTATE: int = 4
 atom FUSION_EASE_LINEAR: int = 0
 atom FUSION_EASE_OUT: int = 1
 atom FUSION_EASE_IN_OUT: int = 2
+
+// Accessibility actions (fusion_a11y_action): the vocabulary a
+// platform bridge (Android AccessibilityNodeInfo actions, ARIA)
+// maps onto. CLICK activates, FOCUS moves keyboard focus,
+// INCREMENT/DECREMENT step a slider (or flip a toggle on
+// INCREMENT), SCROLL_* move a Scroll node by one page-ish step.
+atom FUSION_A11Y_CLICK: int = 0
+atom FUSION_A11Y_FOCUS: int = 1
+atom FUSION_A11Y_INCREMENT: int = 2
+atom FUSION_A11Y_DECREMENT: int = 3
+atom FUSION_A11Y_SCROLL_FORWARD: int = 4
+atom FUSION_A11Y_SCROLL_BACKWARD: int = 5
 
 // The whole engine state. One forge, passed by mut_ref everywhere:
 // no globals, so tests can run several scenes side by side and the
@@ -121,15 +153,23 @@ forge Fusion {
     alpha: Vec<int>
     offset_x: Vec<int>
     offset_y: Vec<int>
-    // Shadow + scale transform (weave_shadow / weave_scale).
-    // shadow_alpha 0 = no shadow; scale_milli 1000 = 1.0, applied
-    // to the node background/shadow rect around its centre
-    // (children/text keep layout geometry — honest limit).
+    // Shadow + transform stack (weave_shadow / weave_scale /
+    // weave_scale_xy / weave_rotate / weave_translate).
+    // shadow_alpha 0 = no shadow. The transform (translate, then
+    // rotate+scale about the node centre) applies to the WHOLE
+    // subtree paint -- background, text, widgets, children -- and
+    // hit-testing inverse-maps the pointer through it. Layout
+    // geometry itself is untransformed (like CSS transforms).
+    // scale_*_milli 1000 = 1.0; rotate_cdeg is centidegrees.
     shadow_dx: Vec<int>
     shadow_dy: Vec<int>
     shadow_blur: Vec<int>
     shadow_alpha: Vec<int>
     scale_milli: Vec<int>
+    scale_y_milli: Vec<int>
+    rotate_cdeg: Vec<int>
+    translate_x: Vec<int>
+    translate_y: Vec<int>
     text_overflow: Vec<int>
     scroll_y: Vec<int>
     content_h: Vec<int>
@@ -204,6 +244,27 @@ forge Fusion {
     dl_clip_y: Vec<int>
     dl_clip_w: Vec<int>
     dl_clip_h: Vec<int>
+    // Per-command affine (layout space -> screen space):
+    // screen_x = dl_ma*x + dl_mc*y + dl_mtx,
+    // screen_y = dl_mb*x + dl_md*y + dl_mty. Identity for the
+    // overwhelmingly common untransformed command.
+    dl_ma: Vec<float>
+    dl_mb: Vec<float>
+    dl_mc: Vec<float>
+    dl_md: Vec<float>
+    dl_mtx: Vec<float>
+    dl_mty: Vec<float>
+    // Current paint transform (same convention), composed down
+    // the tree by fusion_paint and captured into each DL command.
+    // xf_on is a fast identity check so untransformed paint keeps
+    // the exact legacy rasteriser path (golden pixels unchanged).
+    xf_a: float
+    xf_b: float
+    xf_c: float
+    xf_d: float
+    xf_tx: float
+    xf_ty: float
+    xf_on: int
     // Decoded image asset (fusion_png_decode): packed RGBA pixels.
     // One asset per engine for now; an IMAGE node with seed -2
     // paints it (nearest-neighbour) instead of the procedural art.
@@ -230,7 +291,9 @@ pulse fusion_new(fb_w: int, fb_h: int) -> Fusion {
         offset_y: spawn Vec<int> { },
         shadow_dx: spawn Vec<int> { }, shadow_dy: spawn Vec<int> { },
         shadow_blur: spawn Vec<int> { }, shadow_alpha: spawn Vec<int> { },
-        scale_milli: spawn Vec<int> { },
+        scale_milli: spawn Vec<int> { }, scale_y_milli: spawn Vec<int> { },
+        rotate_cdeg: spawn Vec<int> { },
+        translate_x: spawn Vec<int> { }, translate_y: spawn Vec<int> { },
         text_overflow: spawn Vec<int> { },
         scroll_y: spawn Vec<int> { }, content_h: spawn Vec<int> { },
         placeholder: spawn Vec<str> { }, a11y_label: spawn Vec<str> { },
@@ -258,6 +321,11 @@ pulse fusion_new(fb_w: int, fb_h: int) -> Fusion {
         dl_alpha: spawn Vec<int> { }, dl_seed: spawn Vec<int> { },
         dl_clip_x: spawn Vec<int> { }, dl_clip_y: spawn Vec<int> { },
         dl_clip_w: spawn Vec<int> { }, dl_clip_h: spawn Vec<int> { },
+        dl_ma: spawn Vec<float> { }, dl_mb: spawn Vec<float> { },
+        dl_mc: spawn Vec<float> { }, dl_md: spawn Vec<float> { },
+        dl_mtx: spawn Vec<float> { }, dl_mty: spawn Vec<float> { },
+        xf_a: 1.0, xf_b: 0.0, xf_c: 0.0, xf_d: 1.0,
+        xf_tx: 0.0, xf_ty: 0.0, xf_on: 0,
         img_w: 0, img_h: 0, img_pixels: spawn Vec<int> { }
     }
     shadow i = 0
@@ -345,6 +413,10 @@ pulse fusion_node(e: mut_ref Fusion, kind: int, text: str) -> int {
     e.shadow_blur.push(0)
     e.shadow_alpha.push(0)
     e.scale_milli.push(1000)
+    e.scale_y_milli.push(1000)
+    e.rotate_cdeg.push(0)
+    e.translate_x.push(0)
+    e.translate_y.push(0)
     e.text_overflow.push(FUSION_TEXT_WRAP)
     e.scroll_y.push(0)
     e.content_h.push(0)
@@ -382,4 +454,111 @@ pulse fusion_byte_str(v: int) -> str {
     if b == 0 { atom nul = cast(0, char)
         return f"{nul}" }
     return xprt_byte_str(b)
+}
+
+// ============================================================ transforms
+// Affine helpers shared by paint (render/text) and hit-testing
+// (input). A matrix is six floats in a Vec<float>:
+// [a, b, c, d, tx, ty] with screen = (a*x + c*y + tx,
+// b*x + d*y + ty). Node transform = translate, then rotate+scale
+// about the node centre (CSS transform-origin: centre).
+
+pulse fusion_xf_identity() -> Vec<float> {
+    shadow m: Vec<float> = spawn Vec<float> { }
+    m.push(1.0)
+    m.push(0.0)
+    m.push(0.0)
+    m.push(1.0)
+    m.push(0.0)
+    m.push(0.0)
+    return m
+}
+
+pulse fusion_xf_is_identity(m: Vec<float>) -> int {
+    if m[0] != 1.0 { return 0 }
+    if m[1] != 0.0 { return 0 }
+    if m[2] != 0.0 { return 0 }
+    if m[3] != 1.0 { return 0 }
+    if m[4] != 0.0 { return 0 }
+    if m[5] != 0.0 { return 0 }
+    return 1
+}
+
+// outer after inner: result(p) = outer(inner(p)).
+pulse fusion_xf_compose(outer: Vec<float>, inner: Vec<float>) -> Vec<float> {
+    shadow m: Vec<float> = spawn Vec<float> { }
+    m.push(outer[0] * inner[0] + outer[2] * inner[1])
+    m.push(outer[1] * inner[0] + outer[3] * inner[1])
+    m.push(outer[0] * inner[2] + outer[2] * inner[3])
+    m.push(outer[1] * inner[2] + outer[3] * inner[3])
+    m.push(outer[0] * inner[4] + outer[2] * inner[5] + outer[4])
+    m.push(outer[1] * inner[4] + outer[3] * inner[5] + outer[5])
+    return m
+}
+
+// The node's own transform in layout space. (nx, ny) is the node
+// origin including ancestor animation offsets -- the same origin
+// paint uses -- so the centre pivot matches the painted box.
+pulse fusion_node_xf(e: ref Fusion, id: int, nx: int, ny: int) -> Vec<float> {
+    if e.rotate_cdeg[id] == 0 {
+        if e.scale_milli[id] == 1000 {
+            if e.scale_y_milli[id] == 1000 {
+                if e.translate_x[id] == 0 {
+                    if e.translate_y[id] == 0 {
+                        return fusion_xf_identity()
+                    }
+                }
+            }
+        }
+    }
+    atom sx = cast(e.scale_milli[id], float) / 1000.0
+    atom sy = cast(e.scale_y_milli[id], float) / 1000.0
+    atom rad = cast(e.rotate_cdeg[id], float) * 3.14159265358979 / 18000.0
+    atom cs = cos(rad)
+    atom sn = sin(rad)
+    // M = T(centre + translate) * R * S * T(-centre)
+    atom a = cs * sx
+    atom b = sn * sx
+    atom c = 0.0 - sn * sy
+    atom d = cs * sy
+    atom cx = cast(nx, float) + cast(e.w[id], float) / 2.0
+    atom cy = cast(ny, float) + cast(e.h[id], float) / 2.0
+    shadow m: Vec<float> = spawn Vec<float> { }
+    m.push(a)
+    m.push(b)
+    m.push(c)
+    m.push(d)
+    m.push(cx + cast(e.translate_x[id], float) - (a * cx + c * cy))
+    m.push(cy + cast(e.translate_y[id], float) - (b * cx + d * cy))
+    return m
+}
+
+// Map a layout-space point to screen space; result in out[0..1]
+// (caller passes a 2-slot vec it owns, avoiding a fresh alloc in
+// per-pixel loops).
+pulse fusion_xf_apply(m: Vec<float>, x: float, y: float, out: mut_ref Vec<float>) {
+    out[0] = m[0] * x + m[2] * y + m[4]
+    out[1] = m[1] * x + m[3] * y + m[5]
+}
+
+// Inverse-map a screen point into layout space. Returns 0 when
+// the matrix is singular (zero scale), 1 otherwise.
+pulse fusion_xf_inverse_apply(m: Vec<float>, x: float, y: float, out: mut_ref Vec<float>) -> int {
+    atom det = m[0] * m[3] - m[1] * m[2]
+    if det == 0.0 { return 0 }
+    atom dx = x - m[4]
+    atom dy = y - m[5]
+    out[0] = (m[3] * dx - m[2] * dy) / det
+    out[1] = (0.0 - m[1] * dx + m[0] * dy) / det
+    return 1
+}
+
+pulse fusion_floor_int(v: float) -> int {
+    return cast(floor(v), int)
+}
+
+pulse fusion_ceil_int(v: float) -> int {
+    atom f = floor(v)
+    if v == f { return cast(f, int) }
+    return cast(f, int) + 1
 }
