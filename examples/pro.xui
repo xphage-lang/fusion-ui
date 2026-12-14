@@ -1,0 +1,65 @@
+~link "fusion-ui"
+
+flux count: int = 0
+flux show_details: bool = true
+
+atom card = weave().fill_width().corner_radius(16).padding(14, 16).theme(surface).elevation(2)
+
+forge ProfileCard(name: str, role: str) {
+    Signal(card) {
+        OrbitH {
+            Halo("NH", size: 48)
+            Spacer(12)
+            Orbit {
+                Vision(name).type(subtitle, semibold)
+                Vision(role).type(body).color("#8A8AA3")
+            }
+            Spacer(weight: 1)
+            Beacon("3")
+        }.align(center)
+    }
+}
+
+fusion App {
+    Scaffold {
+        top_bar: BeamBar("Fusion") {
+            Spacer(weight: 1)
+            Trigger("Save") { emit "save" }
+        }
+        content: Orbit(weave().padding(16, 20).gap(12).theme(background)) {
+            ProfileCard("Nahid Hasan", "AeonCoreX")
+            Probe("Search apps...") { absorb "on_search" }.fill_width()
+            OrbitH {
+                Tag("Bangla", true) { absorb "tag_bn" }
+                Spacer(8)
+                Tag("English", false) { absorb "tag_en" }
+            }
+            Tick("Wi-Fi", true) { absorb "wifi" }
+            Choice("Light", group: 1, on: false) { absorb "theme_light" }
+            Choice("Dark", group: 1, on: true) { absorb "theme_dark" }
+            PulseBar(value: 65).fill_width()
+            probe show_details {
+                Vision(f"Count: {count}").type(title, bold)
+            } diverge {
+                Vision("Hidden").type(body)
+            }
+            repeat(2) {
+                Vision("Repeated row").type(caption).color("#8A8AA3")
+            }
+            Stream(row_h: 52) {
+                Vision("Alpha")
+                Vision("Beta")
+                Vision("Gamma")
+                Vision("Delta")
+            }.weight(1)
+            Trigger("+") { emit "increment" }
+        }
+        bottom_bar: NavOrbit {
+            Trigger("Home") { emit "nav_home" }
+            Trigger("Search") { emit "nav_search" }
+            Trigger("Profile") { emit "nav_profile" }
+        }
+    }
+}
+
+absorb "increment" { count = count + 1 }
