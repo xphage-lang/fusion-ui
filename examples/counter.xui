@@ -1,0 +1,62 @@
+// counter.xui -- TARGET API (roadmap, not runnable today).
+//
+// This is the .xui spelling of examples/counter.xp, adopted from the
+// XPhage README Fusion UI section as the design contract (SPEC.md
+// D8). Stage 1 proves the engine underneath through the builder API;
+// Stage 4 lowers this syntax to exactly those builder calls. Do not
+// document this file as working code until that stage lands.
+
+flux count:    int = 0
+flux username: str = "Guest"
+
+atom card = weave()
+    .fill_width()
+    .corner_radius(16)
+    .elevation(3)
+    .padding(20)
+    .background("#1A1A2E")
+
+strand fade_in { tween(alpha: 0.0 -> 1.0, duration: 300, easing: ease_out) }
+strand slide_up { tween(offset_y: 24 -> 0, duration: 300, easing: ease_out) }
+
+fusion HomeScreen {
+    Scaffold {
+        top_bar: OrbitH(weave().background("#6C63FF").padding(16)) {
+            Vision(f"Hello {username}")
+            Spacer(weight: 1)
+            Vision(f"Score: {count}")
+        }
+
+        content: Orbit(weave().padding(16)) {
+            Signal(card) {
+                Orbit {
+                    Vision("Counter Demo")
+                    Spacer(8)
+                    OrbitH {
+                        Trigger("-") { emit "decrement" }
+                        Spacer(weight: 1)
+                        Vision(f"{count}")
+                        Spacer(weight: 1)
+                        Trigger("+") { emit "increment" }
+                    }
+                }
+            }
+            Spacer(16)
+            Mesh(cols: 2, gap: 12) {
+                Signal(card) { Vision("Users: 1,234") }
+                Signal(card) { Vision("Revenue: $5K") }
+                Signal(card) { Vision("Orders: 890") }
+                Signal(card) { Vision("Rating: 4.9") }
+            }
+        }
+
+        fab: Trigger("+", weave().corner_radius(28)) {
+            emit "create_new"
+        }
+    }
+}
+
+// main.xp0 -- absorb side; emit/absorb/flux themselves work today.
+absorb "increment" { count = count + 1 }
+absorb "decrement" { if count > 0 { count = count - 1 } }
+absorb "create_new" { navigate("create") }
