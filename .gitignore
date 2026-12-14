@@ -1,0 +1,9 @@
+a.out
+a.out*
+out/
+.tmp/
+__pycache__/
+*.apk
+*.idsig
+*.keystore
+android/build/
