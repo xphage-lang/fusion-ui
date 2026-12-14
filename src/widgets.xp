@@ -179,10 +179,10 @@ pulse fusion_set_slider_step(e: mut_ref Fusion, id: int, step: int) {
 }
 
 // Procedural image: a seeded diagonal gradient with a checker
-// pattern overlay, painted by the rasteriser (no asset loading in
-// the engine yet -- a future backend swaps in decoded pixels behind
-// the same node). Default 96x64; weave_size/weave_width/weave_height
-// and fill/weight layout all apply. Not focusable, not hit-testable.
+// pattern overlay, painted by the rasteriser. Decoded assets
+// (PNG/JPEG/BMP) paint through fusion_image_decoded instead.
+// Default 96x64; weave_size/weave_width/weave_height and
+// fill/weight layout all apply. Not focusable, not hit-testable.
 pulse fusion_image(e: mut_ref Fusion, seed: int) -> int {
     atom id = fusion_node(e, FUSION_IMAGE, "")
     e.value_i[id] = seed
@@ -289,8 +289,10 @@ pulse weave_justify(e: mut_ref Fusion, id: int, justify: int) -> int {
 }
 
 // Drop shadow: offset + blur radius + alpha (0..255). Painted as
-// layered rounded rects under the node background (software and
-// display-list backends share the same rect commands).
+// ONE SDF shadow command (FUSION_DL_SHADOW) under the node: the
+// software oracle and the GLES fragment shader evaluate the same
+// smoothstep falloff on the rounded-rect signed distance, so the
+// blur is smooth at any radius with no layered-rect banding.
 pulse weave_shadow(e: mut_ref Fusion, id: int, dx: int, dy: int, blur: int, alpha: int) -> int {
     e.shadow_dx[id] = dx
     e.shadow_dy[id] = dy
@@ -299,12 +301,37 @@ pulse weave_shadow(e: mut_ref Fusion, id: int, dx: int, dy: int, blur: int, alph
     return id
 }
 
-// Scale transform in per-mille (1000 = 1.0, 1500 = 1.5x), applied
-// to the background/shadow rect around the node centre. Layout,
-// children and text keep their geometry (honest limit until a
-// full transform stack lands).
+// Scale transform in per-mille (1000 = 1.0, 1500 = 1.5x) about
+// the node centre. Applies to the whole subtree paint
+// (background, text, widgets, children) and to hit-testing;
+// layout geometry is unchanged (CSS-transform semantics).
 pulse weave_scale(e: mut_ref Fusion, id: int, milli: int) -> int {
     e.scale_milli[id] = fusion_max(milli, 1)
+    e.scale_y_milli[id] = fusion_max(milli, 1)
+    return id
+}
+
+// Non-uniform scale (per-mille per axis) about the node centre.
+pulse weave_scale_xy(e: mut_ref Fusion, id: int, milli_x: int, milli_y: int) -> int {
+    e.scale_milli[id] = fusion_max(milli_x, 1)
+    e.scale_y_milli[id] = fusion_max(milli_y, 1)
+    return id
+}
+
+// Rotation in centidegrees (9000 = 90 degrees, 4500 = 45),
+// clockwise on screen (y grows downward), about the node centre.
+// Whole-subtree paint + hit-testing, layout unchanged.
+pulse weave_rotate(e: mut_ref Fusion, id: int, centidegrees: int) -> int {
+    e.rotate_cdeg[id] = centidegrees
+    return id
+}
+
+// Translation in logical pixels, applied with the node transform
+// (distinct from the animated offset_x/offset_y strand props,
+// which shift layout-space origin for the subtree).
+pulse weave_translate(e: mut_ref Fusion, id: int, dx: int, dy: int) -> int {
+    e.translate_x[id] = dx
+    e.translate_y[id] = dy
     return id
 }
 
@@ -315,8 +342,10 @@ pulse weave_a11y_label(e: mut_ref Fusion, id: int, label: str) -> int {
     return id
 }
 
-// Image node painting the decoded asset (fusion_png_decode),
-// nearest-neighbour scaled to the node box.
+// Image node painting the decoded asset (fusion_png_decode /
+// fusion_jpeg_decode / fusion_bmp_decode / fusion_image_decode),
+// nearest-neighbour scaled to the node box in the software
+// oracle, texture-sampled (linear) on the GPU backend.
 pulse fusion_image_decoded(e: mut_ref Fusion) -> int {
     atom id = fusion_node(e, FUSION_IMAGE, "")
     e.value_i[id] = -2
