@@ -50,15 +50,86 @@ pulse fusion_set_pixel(e: mut_ref Fusion, px: int, py: int, color: int, alpha: i
 // Emit one display-list command (GPU backend). Clip is captured
 // from the current paint clip; the shell discards fragments
 // outside it, so scroll/text clipping matches the oracle.
+pulse fusion_current_xf(e: ref Fusion) -> Vec<float> {
+    shadow m: Vec<float> = spawn Vec<float> { }
+    m.push(e.xf_a)
+    m.push(e.xf_b)
+    m.push(e.xf_c)
+    m.push(e.xf_d)
+    m.push(e.xf_tx)
+    m.push(e.xf_ty)
+    return m
+}
+
+pulse fusion_set_current_xf(e: mut_ref Fusion, m: Vec<float>) {
+    e.xf_a = m[0]
+    e.xf_b = m[1]
+    e.xf_c = m[2]
+    e.xf_d = m[3]
+    e.xf_tx = m[4]
+    e.xf_ty = m[5]
+    if fusion_xf_is_identity(m) == 1 {
+        e.xf_on = 0
+    } else {
+        e.xf_on = 1
+    }
+}
+
+// Screen-space AABB of a layout-space rect under the current
+// transform, expanded by `pad` layout px on every side (shadow
+// blur). Writes [x0, y0, x1, y1] into out (4 slots, caller-owned).
+pulse fusion_xf_rect_aabb(e: ref Fusion, x: int, y: int, w: int, h: int, pad: int, out: mut_ref Vec<float>) {
+    shadow m = fusion_current_xf(e)
+    shadow pt: Vec<float> = spawn Vec<float> { }
+    pt.push(0.0)
+    pt.push(0.0)
+    shadow first = 1
+    shadow ci = 0
+    while ci < 4 {
+        shadow lx = cast(x - pad, float)
+        shadow ly = cast(y - pad, float)
+        if ci == 1 { lx = cast(x + w + pad, float) }
+        if ci == 2 { ly = cast(y + h + pad, float) }
+        if ci == 3 {
+            lx = cast(x + w + pad, float)
+            ly = cast(y + h + pad, float)
+        }
+        fusion_xf_apply(m, lx, ly, pt)
+        if first == 1 {
+            out[0] = pt[0]
+            out[1] = pt[1]
+            out[2] = pt[0]
+            out[3] = pt[1]
+            first = 0
+        } else {
+            if pt[0] < out[0] { out[0] = pt[0] }
+            if pt[1] < out[1] { out[1] = pt[1] }
+            if pt[0] > out[2] { out[2] = pt[0] }
+            if pt[1] > out[3] { out[3] = pt[1] }
+        }
+        ci += 1
+    }
+}
+
 pulse fusion_dl_emit(e: mut_ref Fusion, kind: int, x: int, y: int, w: int, h: int, radius: int, color: int, color2: int, alpha: int, seed: int) {
     if w <= 0 { return }
     if h <= 0 { return }
     if alpha <= 0 { return }
-    // Cull commands fully outside the clip (off-screen scroll rows).
-    if x + w <= e.clip_x { return }
-    if y + h <= e.clip_y { return }
-    if x >= e.clip_x + e.clip_w { return }
-    if y >= e.clip_y + e.clip_h { return }
+    // Cull commands fully outside the clip (off-screen scroll
+    // rows). The test uses the transformed screen AABB; a shadow
+    // command's painted extent is its rect grown by the blur.
+    shadow pad = 0
+    if kind == FUSION_DL_SHADOW { pad = seed }
+    shadow bb: Vec<float> = spawn Vec<float> { }
+    bb.push(0.0)
+    bb.push(0.0)
+    bb.push(0.0)
+    bb.push(0.0)
+    fusion_xf_rect_aabb(e, x, y, w, h, pad, bb)
+    if bb[2] <= cast(e.clip_x, float) { return }
+    if bb[3] <= cast(e.clip_y, float) { return }
+    if bb[0] >= cast(e.clip_x + e.clip_w, float) { return }
+    if bb[1] >= cast(e.clip_y + e.clip_h, float) { return }
     e.dl_kind.push(kind)
     e.dl_x.push(x)
     e.dl_y.push(y)
@@ -73,11 +144,139 @@ pulse fusion_dl_emit(e: mut_ref Fusion, kind: int, x: int, y: int, w: int, h: in
     e.dl_clip_y.push(e.clip_y)
     e.dl_clip_w.push(e.clip_w)
     e.dl_clip_h.push(e.clip_h)
+    e.dl_ma.push(e.xf_a)
+    e.dl_mb.push(e.xf_b)
+    e.dl_mc.push(e.xf_c)
+    e.dl_md.push(e.xf_d)
+    e.dl_mtx.push(e.xf_tx)
+    e.dl_mty.push(e.xf_ty)
+}
+
+// Signed distance from point (px, py) to a rounded rect: negative
+// inside, 0 on the edge, positive outside (layout px). This is
+// the one SDF the software oracle and the GLES shader share.
+pulse fusion_sdf_rounded(px: float, py: float, x: int, y: int, w: int, h: int, radius: int) -> float {
+    shadow r = cast(radius, float)
+    atom hw = cast(w, float) / 2.0
+    atom hh = cast(h, float) / 2.0
+    if r > hw { r = hw }
+    if r > hh { r = hh }
+    if r < 0.0 { r = 0.0 }
+    atom cx = cast(x, float) + hw
+    atom cy = cast(y, float) + hh
+    shadow qx = px - cx
+    if qx < 0.0 { qx = 0.0 - qx }
+    qx = qx - (hw - r)
+    shadow qy = py - cy
+    if qy < 0.0 { qy = 0.0 - qy }
+    qy = qy - (hh - r)
+    shadow ax = qx
+    if ax < 0.0 { ax = 0.0 }
+    shadow ay = qy
+    if ay < 0.0 { ay = 0.0 }
+    shadow inner = qx
+    if qy > inner { inner = qy }
+    if inner > 0.0 { inner = 0.0 }
+    return sqrt(ax * ax + ay * ay) + inner - r
+}
+
+// Shadow falloff: 1 deep inside, smoothstep to 0 at distance
+// `blur` outside the edge. blur 0 = hard-edged shadow.
+pulse fusion_shadow_factor(d: float, blur: int) -> float {
+    if blur <= 0 {
+        if d <= 0.0 { return 1.0 }
+        return 0.0
+    }
+    shadow t = 1.0 - d / cast(blur, float)
+    if t < 0.0 { t = 0.0 }
+    if t > 1.0 { t = 1.0 }
+    return t * t * (3.0 - 2.0 * t)
+}
+
+// One SDF shadow: DL command on the GPU path, per-pixel SDF
+// evaluation in the software oracle (inverse-mapped when the
+// node is transformed). Replaces the layered-rect blur.
+pulse fusion_paint_shadow(e: mut_ref Fusion, x: int, y: int, w: int, h: int, radius: int, alpha: int, blur: int) {
+    if alpha <= 0 { return }
+    if e.dl_on == 1 {
+        fusion_dl_emit(e, FUSION_DL_SHADOW, x, y, w, h, radius, fusion_color("#000000"), fusion_color("#000000"), alpha, blur)
+        return
+    }
+    shadow bb: Vec<float> = spawn Vec<float> { }
+    bb.push(0.0)
+    bb.push(0.0)
+    bb.push(0.0)
+    bb.push(0.0)
+    fusion_xf_rect_aabb(e, x, y, w, h, blur + 1, bb)
+    shadow x0 = fusion_floor_int(bb[0])
+    shadow y0 = fusion_floor_int(bb[1])
+    shadow x1 = fusion_ceil_int(bb[2])
+    shadow y1 = fusion_ceil_int(bb[3])
+    shadow m = fusion_current_xf(e)
+    shadow pt: Vec<float> = spawn Vec<float> { }
+    pt.push(0.0)
+    pt.push(0.0)
+    shadow py = y0
+    while py < y1 {
+        shadow px = x0
+        while px < x1 {
+            shadow lx = cast(px, float) + 0.5
+            shadow ly = cast(py, float) + 0.5
+            shadow ok = 1
+            if e.xf_on == 1 {
+                ok = fusion_xf_inverse_apply(m, lx, ly, pt)
+                lx = pt[0]
+                ly = pt[1]
+            }
+            if ok == 1 {
+                atom d = fusion_sdf_rounded(lx, ly, x, y, w, h, radius)
+                atom f = fusion_shadow_factor(d, blur)
+                if f > 0.0 {
+                    fusion_set_pixel(e, px, py, fusion_color("#000000"), cast(cast(alpha, float) * f + 0.5, int))
+                }
+            }
+            px += 1
+        }
+        py += 1
+    }
 }
 
 pulse fusion_fill_rounded(e: mut_ref Fusion, x: int, y: int, w: int, h: int, radius: int, color: int, alpha: int) {
     if e.dl_on == 1 {
         fusion_dl_emit(e, FUSION_DL_RECT, x, y, w, h, radius, color, color, alpha, 0)
+        return
+    }
+    if e.xf_on == 1 {
+        // Transformed: inverse-map each destination pixel into
+        // layout space and evaluate the rounded-rect SDF there,
+        // with 1px anti-aliased coverage. Untransformed paint
+        // keeps the exact legacy path below (golden pixels).
+        shadow bb: Vec<float> = spawn Vec<float> { }
+        bb.push(0.0)
+        bb.push(0.0)
+        bb.push(0.0)
+        bb.push(0.0)
+        fusion_xf_rect_aabb(e, x, y, w, h, 1, bb)
+        shadow m = fusion_current_xf(e)
+        shadow pt: Vec<float> = spawn Vec<float> { }
+        pt.push(0.0)
+        pt.push(0.0)
+        shadow py2 = fusion_floor_int(bb[1])
+        while py2 < fusion_ceil_int(bb[3]) {
+            shadow px2 = fusion_floor_int(bb[0])
+            while px2 < fusion_ceil_int(bb[2]) {
+                if fusion_xf_inverse_apply(m, cast(px2, float) + 0.5, cast(py2, float) + 0.5, pt) == 1 {
+                    atom d = fusion_sdf_rounded(pt[0], pt[1], x, y, w, h, radius)
+                    shadow cov = 0.5 - d
+                    if cov > 1.0 { cov = 1.0 }
+                    if cov > 0.0 {
+                        fusion_set_pixel(e, px2, py2, color, cast(cast(alpha, float) * cov + 0.5, int))
+                    }
+                }
+                px2 += 1
+            }
+            py2 += 1
+        }
         return
     }
     shadow r = radius
@@ -124,13 +323,24 @@ pulse fusion_shade(color: int, percent: int) -> int {
 
 // Intersect the current clip with a rect (caller saves/restores).
 pulse fusion_clip_to(e: mut_ref Fusion, nx: int, ny: int, w: int, h: int) {
-    shadow cx0 = nx
+    // The clip is screen-space (set_pixel and the shader discard
+    // against it), so a layout-space rect is first mapped through
+    // the current transform; under rotation its screen AABB is
+    // the clip (conservative: never clips painted pixels, may
+    // admit a corner the rotated edge would cut -- stated limit).
+    shadow bb: Vec<float> = spawn Vec<float> { }
+    bb.push(0.0)
+    bb.push(0.0)
+    bb.push(0.0)
+    bb.push(0.0)
+    fusion_xf_rect_aabb(e, nx, ny, w, h, 0, bb)
+    shadow cx0 = fusion_floor_int(bb[0])
     if e.clip_x > cx0 { cx0 = e.clip_x }
-    shadow cy0 = ny
+    shadow cy0 = fusion_floor_int(bb[1])
     if e.clip_y > cy0 { cy0 = e.clip_y }
-    shadow cx1 = nx + w
+    shadow cx1 = fusion_ceil_int(bb[2])
     if e.clip_x + e.clip_w < cx1 { cx1 = e.clip_x + e.clip_w }
-    shadow cy1 = ny + h
+    shadow cy1 = fusion_ceil_int(bb[3])
     if e.clip_y + e.clip_h < cy1 { cy1 = e.clip_y + e.clip_h }
     e.clip_x = cx0
     e.clip_y = cy0
@@ -286,10 +496,48 @@ pulse fusion_paint_image(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha: in
     }
     atom seed = e.value_i[id]
     if seed == -2 {
-        // Decoded asset: nearest-neighbour sample, alpha blended.
+        // Decoded asset (PNG/JPEG/BMP): texture quad on the GPU
+        // path, nearest-neighbour sample in the oracle.
         if e.img_w > 0 {
             if e.dl_on == 1 {
-                fusion_dl_emit(e, FUSION_DL_GRADIENT, nx, ny, e.w[id], e.h[id], e.radius[id], fusion_color("#888888"), fusion_color("#444444"), alpha, seed)
+                fusion_dl_emit(e, FUSION_DL_IMAGE, nx, ny, e.w[id], e.h[id], e.radius[id], 0xFFFFFFFF, 0xFFFFFFFF, alpha, seed)
+                return
+            }
+            if e.xf_on == 1 {
+                shadow bb: Vec<float> = spawn Vec<float> { }
+                bb.push(0.0)
+                bb.push(0.0)
+                bb.push(0.0)
+                bb.push(0.0)
+                fusion_xf_rect_aabb(e, nx, ny, e.w[id], e.h[id], 1, bb)
+                shadow m = fusion_current_xf(e)
+                shadow pt: Vec<float> = spawn Vec<float> { }
+                pt.push(0.0)
+                pt.push(0.0)
+                shadow py3 = fusion_floor_int(bb[1])
+                while py3 < fusion_ceil_int(bb[3]) {
+                    shadow px3 = fusion_floor_int(bb[0])
+                    while px3 < fusion_ceil_int(bb[2]) {
+                        if fusion_xf_inverse_apply(m, cast(px3, float) + 0.5, cast(py3, float) + 0.5, pt) == 1 {
+                            shadow lx3 = pt[0] - cast(nx, float)
+                            shadow ly3 = pt[1] - cast(ny, float)
+                            if lx3 >= 0.0 {
+                                if ly3 >= 0.0 {
+                                    if lx3 < cast(e.w[id], float) {
+                                        if ly3 < cast(e.h[id], float) {
+                                            atom sx3 = fusion_clamp(cast(lx3 * cast(e.img_w, float) / cast(fusion_max(e.w[id], 1), float), int), 0, e.img_w - 1)
+                                            atom sy3 = fusion_clamp(cast(ly3 * cast(e.img_h, float) / cast(fusion_max(e.h[id], 1), float), int), 0, e.img_h - 1)
+                                            atom pix3 = e.img_pixels[sy3 * e.img_w + sx3]
+                                            fusion_set_pixel(e, px3, py3, pix3, alpha * (pix3 & 255) / 255)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        px3 += 1
+                    }
+                    py3 += 1
+                }
                 return
             }
             shadow ly2 = 0
@@ -314,12 +562,47 @@ pulse fusion_paint_image(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha: in
         return
     }
     atom phase = fusion_seed_mod(seed, 8)
+    atom denom = e.w[id] + e.h[id]
+    if e.xf_on == 1 {
+        shadow bb2: Vec<float> = spawn Vec<float> { }
+        bb2.push(0.0)
+        bb2.push(0.0)
+        bb2.push(0.0)
+        bb2.push(0.0)
+        fusion_xf_rect_aabb(e, nx, ny, e.w[id], e.h[id], 1, bb2)
+        shadow m2 = fusion_current_xf(e)
+        shadow pt2: Vec<float> = spawn Vec<float> { }
+        pt2.push(0.0)
+        pt2.push(0.0)
+        shadow py4 = fusion_floor_int(bb2[1])
+        while py4 < fusion_ceil_int(bb2[3]) {
+            shadow px4 = fusion_floor_int(bb2[0])
+            while px4 < fusion_ceil_int(bb2[2]) {
+                if fusion_xf_inverse_apply(m2, cast(px4, float) + 0.5, cast(py4, float) + 0.5, pt2) == 1 {
+                    atom d4 = fusion_sdf_rounded(pt2[0], pt2[1], nx, ny, e.w[id], e.h[id], e.radius[id])
+                    if d4 <= 0.5 {
+                        shadow lx4 = fusion_floor_int(pt2[0]) - nx
+                        shadow ly4 = fusion_floor_int(pt2[1]) - ny
+                        atom t4 = (lx4 + ly4) * 255 / fusion_max(denom, 1)
+                        shadow color4 = fusion_lerp_color(col_a, col_b, t4)
+                        if ((lx4 + phase) / 8 + (ly4 + phase) / 8) % 2 == 1 {
+                            color4 = fusion_shade(color4, 78)
+                        }
+                        fusion_set_pixel(e, px4, py4, color4, alpha)
+                    }
+                }
+                px4 += 1
+            }
+            py4 += 1
+        }
+        return
+    }
     shadow r = e.radius[id]
     if r > e.w[id] / 2 { r = e.w[id] / 2 }
     if r > e.h[id] / 2 { r = e.h[id] / 2 }
     if r < 0 { r = 0 }
-    shadow denom = e.w[id] + e.h[id]
-    if denom < 1 { denom = 1 }
+    shadow denom2 = denom
+    if denom2 < 1 { denom2 = 1 }
     shadow ly = 0
     while ly < e.h[id] {
         shadow lx = 0
@@ -341,7 +624,7 @@ pulse fusion_paint_image(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha: in
                 }
             }
             if inside == 1 {
-                atom t = (lx + ly) * 255 / denom
+                atom t = (lx + ly) * 255 / denom2
                 shadow color = fusion_lerp_color(col_a, col_b, t)
                 if ((lx + phase) / 8 + (ly + phase) / 8) % 2 == 1 {
                     color = fusion_shade(color, 78)
@@ -359,6 +642,42 @@ pulse fusion_paint_image(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha: in
 pulse fusion_paint_fade(e: mut_ref Fusion, x: int, y: int, w: int, h: int, color: int, alpha: int, dir: int) {
     if e.dl_on == 1 {
         fusion_dl_emit(e, FUSION_DL_FADE, x, y, w, h, 0, color, color, alpha, dir)
+        return
+    }
+    if e.xf_on == 1 {
+        shadow bb: Vec<float> = spawn Vec<float> { }
+        bb.push(0.0)
+        bb.push(0.0)
+        bb.push(0.0)
+        bb.push(0.0)
+        fusion_xf_rect_aabb(e, x, y, w, h, 1, bb)
+        shadow m = fusion_current_xf(e)
+        shadow pt: Vec<float> = spawn Vec<float> { }
+        pt.push(0.0)
+        pt.push(0.0)
+        shadow py2 = fusion_floor_int(bb[1])
+        while py2 < fusion_ceil_int(bb[3]) {
+            shadow px2 = fusion_floor_int(bb[0])
+            while px2 < fusion_ceil_int(bb[2]) {
+                if fusion_xf_inverse_apply(m, cast(px2, float) + 0.5, cast(py2, float) + 0.5, pt) == 1 {
+                    shadow ly2 = pt[1] - cast(y, float)
+                    shadow lx2 = pt[0] - cast(x, float)
+                    if lx2 >= 0.0 {
+                        if lx2 < cast(w, float) {
+                            if ly2 >= 0.0 {
+                                if ly2 < cast(h, float) {
+                                    shadow a2 = cast(alpha, float) * (1.0 - ly2 / cast(h, float))
+                                    if dir == 1 { a2 = cast(alpha, float) * ly2 / cast(h, float) }
+                                    fusion_set_pixel(e, px2, py2, color, cast(a2 + 0.5, int))
+                                }
+                            }
+                        }
+                    }
+                }
+                px2 += 1
+            }
+            py2 += 1
+        }
         return
     }
     shadow py = 0
@@ -386,24 +705,17 @@ pulse fusion_paint(e: mut_ref Fusion, id: int, dx: int, dy: int, alpha: int) {
     if e.kind[id] == FUSION_TOGGLE { widget = 1 }
     if e.kind[id] == FUSION_SLIDER { widget = 1 }
     if e.kind[id] == FUSION_IMAGE { widget = 1 }
-    // Scale transform: background/shadow rect scaled around the
-    // node centre (layout/children/text unscaled, see weave_scale).
-    shadow pw = e.w[id] * e.scale_milli[id] / 1000
-    shadow ph = e.h[id] * e.scale_milli[id] / 1000
-    shadow px = nx + (e.w[id] - pw) / 2
-    shadow py = ny + (e.h[id] - ph) / 2
+    // Transform stack: compose this node's translate/rotate/scale
+    // (about its centre) onto the inherited paint transform. The
+    // whole subtree -- shadow, background, text, widgets,
+    // children -- paints through it; restored before returning.
+    shadow saved_xf = fusion_current_xf(e)
+    shadow node_xf = fusion_node_xf(e, id, nx, ny)
+    if fusion_xf_is_identity(node_xf) == 0 {
+        fusion_set_current_xf(e, fusion_xf_compose(saved_xf, node_xf))
+    }
     if e.shadow_alpha[id] > 0 {
-        // Layered rounded rects approximate blur: each outer layer
-        // is fainter. Same rect commands on both backends.
-        shadow layer = e.shadow_blur[id]
-        while layer >= 0 {
-            shadow la = e.shadow_alpha[id] * own_alpha / 255
-            if e.shadow_blur[id] > 0 {
-                la = la * (e.shadow_blur[id] + 1 - layer) / (e.shadow_blur[id] + 1)
-            }
-            fusion_fill_rounded(e, px + e.shadow_dx[id] - layer, py + e.shadow_dy[id] - layer, pw + layer * 2, ph + layer * 2, e.radius[id] + layer, fusion_color("#000000"), la)
-            layer -= 1
-        }
+        fusion_paint_shadow(e, nx + e.shadow_dx[id], ny + e.shadow_dy[id], e.w[id], e.h[id], e.radius[id], e.shadow_alpha[id] * own_alpha / 255, e.shadow_blur[id])
     }
     if widget == 0 {
         if e.bg[id] >= 0 {
@@ -414,7 +726,7 @@ pulse fusion_paint(e: mut_ref Fusion, id: int, dx: int, dy: int, alpha: int) {
                     if e.pressed != id { color = fusion_shade(color, 115) }
                 }
             }
-            fusion_fill_rounded(e, px, py, pw, ph, e.radius[id] * e.scale_milli[id] / 1000, color, own_alpha)
+            fusion_fill_rounded(e, nx, ny, e.w[id], e.h[id], e.radius[id], color, own_alpha)
         }
     }
     if e.focus == id {
@@ -464,18 +776,7 @@ pulse fusion_paint(e: mut_ref Fusion, id: int, dx: int, dy: int, alpha: int) {
     shadow saved_w = e.clip_w
     shadow saved_h = e.clip_h
     if e.kind[id] == FUSION_SCROLL {
-        shadow cx0 = nx
-        if saved_x > cx0 { cx0 = saved_x }
-        shadow cy0 = ny
-        if saved_y > cy0 { cy0 = saved_y }
-        shadow cx1 = nx + e.w[id]
-        if saved_x + saved_w < cx1 { cx1 = saved_x + saved_w }
-        shadow cy1 = ny + e.h[id]
-        if saved_y + saved_h < cy1 { cy1 = saved_y + saved_h }
-        e.clip_x = cx0
-        e.clip_y = cy0
-        e.clip_w = fusion_max(cx1 - cx0, 0)
-        e.clip_h = fusion_max(cy1 - cy0, 0)
+        fusion_clip_to(e, nx, ny, e.w[id], e.h[id])
     }
     shadow child = e.first_child[id]
     while child != -1 {
@@ -499,10 +800,12 @@ pulse fusion_paint(e: mut_ref Fusion, id: int, dx: int, dy: int, alpha: int) {
     e.clip_y = saved_y
     e.clip_w = saved_w
     e.clip_h = saved_h
+    fusion_set_current_xf(e, saved_xf)
 }
 
 // Layout + paint one frame over a solid background colour.
 pulse fusion_render(e: mut_ref Fusion, background: int) {
+    fusion_set_current_xf(e, fusion_xf_identity())
     e.clip_x = 0
     e.clip_y = 0
     e.clip_w = e.fb_w
@@ -524,6 +827,7 @@ pulse fusion_render(e: mut_ref Fusion, background: int) {
 // triangles; the software fusion_render stays the pixel oracle
 // this list must match.
 pulse fusion_render_dl(e: mut_ref Fusion, background: int) -> int {
+    fusion_set_current_xf(e, fusion_xf_identity())
     e.clip_x = 0
     e.clip_y = 0
     e.clip_w = e.fb_w
@@ -543,6 +847,12 @@ pulse fusion_render_dl(e: mut_ref Fusion, background: int) -> int {
     e.dl_clip_y = spawn Vec<int> { }
     e.dl_clip_w = spawn Vec<int> { }
     e.dl_clip_h = spawn Vec<int> { }
+    e.dl_ma = spawn Vec<float> { }
+    e.dl_mb = spawn Vec<float> { }
+    e.dl_mc = spawn Vec<float> { }
+    e.dl_md = spawn Vec<float> { }
+    e.dl_mtx = spawn Vec<float> { }
+    e.dl_mty = spawn Vec<float> { }
     e.dl_on = 1
     fusion_dl_emit(e, FUSION_DL_RECT, 0, 0, e.fb_w, e.fb_h, 0, background, background, 255, 0)
     if e.root >= 0 {
@@ -700,8 +1010,9 @@ pulse fusion_save_png(e: ref Fusion, path: str) -> int {
 // scanline filters, colour types 0/2/3/4/6 at bit depth 8
 // (16-bit takes the high byte; palette + tRNS-free). Interlaced
 // (Adam7) and sub-byte depths are explicit failures (return 0),
-// never silent wrong pixels. JPEG is not decoded yet — stated
-// limit. Decoded pixels land in e.img_pixels (packed RGBA);
+// never silent wrong pixels. JPEG/BMP decoders are below;
+// fusion_image_decode sniffs all three. Decoded pixels land in
+// e.img_pixels (packed RGBA);
 // fusion_image_decoded makes a node that paints them.
 
 pulse fusion_bits(state: mut_ref Vec<int>, data: Vec<int>, n: int) -> int {
@@ -1235,4 +1546,806 @@ pulse fusion_png_decode(e: mut_ref Fusion, png: str) -> int {
     e.img_h = h
     e.img_pixels = pixels
     return 1
+}
+
+// ============================================================ JPEG decode
+// Pure-XPhage baseline JPEG decoder: Huffman entropy decoding,
+// restart markers, 8-bit samples, 1-component (grayscale) and
+// 3-component (YCbCr or RGB) frames, chroma subsampling up to
+// 4x in either axis (4:4:4 / 4:2:2 / 4:2:0 / 4:1:1 ...),
+// nearest-neighbour upsampling, float IDCT. Progressive (SOF2),
+// arithmetic-coded, 12-bit and 4-component (CMYK/YCCK) files are
+// explicit failures (return 0), never silent wrong pixels -- the
+// same honesty contract as the PNG decoder. Decoded pixels land
+// in e.img_pixels (packed RGBA, alpha 255).
+
+pulse fusion_jpeg_zigzag() -> Vec<int> {
+    shadow z: Vec<int> = spawn Vec<int> { }
+    shadow vals: Vec<int> = spawn Vec<int> { }
+    vals.push(0)
+    vals.push(1)
+    vals.push(8)
+    vals.push(16)
+    vals.push(9)
+    vals.push(2)
+    vals.push(3)
+    vals.push(10)
+    vals.push(17)
+    vals.push(24)
+    vals.push(32)
+    vals.push(25)
+    vals.push(18)
+    vals.push(11)
+    vals.push(4)
+    vals.push(5)
+    vals.push(12)
+    vals.push(19)
+    vals.push(26)
+    vals.push(33)
+    vals.push(40)
+    vals.push(48)
+    vals.push(41)
+    vals.push(34)
+    vals.push(27)
+    vals.push(20)
+    vals.push(13)
+    vals.push(6)
+    vals.push(7)
+    vals.push(14)
+    vals.push(21)
+    vals.push(28)
+    vals.push(35)
+    vals.push(42)
+    vals.push(49)
+    vals.push(56)
+    vals.push(57)
+    vals.push(50)
+    vals.push(43)
+    vals.push(36)
+    vals.push(29)
+    vals.push(22)
+    vals.push(15)
+    vals.push(23)
+    vals.push(30)
+    vals.push(37)
+    vals.push(44)
+    vals.push(51)
+    vals.push(58)
+    vals.push(59)
+    vals.push(52)
+    vals.push(45)
+    vals.push(38)
+    vals.push(31)
+    vals.push(39)
+    vals.push(46)
+    vals.push(53)
+    vals.push(60)
+    vals.push(61)
+    vals.push(54)
+    vals.push(47)
+    vals.push(55)
+    vals.push(62)
+    vals.push(63)
+    shadow i = 0
+    while i < 64 {
+        z.push(vals[i])
+        i += 1
+    }
+    return z
+}
+
+// Entropy bit reader state: [pos, acc, cnt, marker]. acc holds
+// cnt valid bits in its low bits, consumed MSB-first. marker is
+// set (to the marker byte) when a non-stuffed 0xFFxx is met;
+// fills then pad with 1-bits, as the spec prescribes.
+pulse fusion_jpeg_fill(state: mut_ref Vec<int>, data: Vec<int>, need: int) {
+    while state[2] < need {
+        if state[3] != 0 {
+            state[1] = (state[1] << 8) | 255
+            state[2] = state[2] + 8
+        } else {
+            if state[0] >= data.len() {
+                state[3] = 217
+                state[1] = (state[1] << 8) | 255
+                state[2] = state[2] + 8
+            } else {
+                atom b = data[state[0]]
+                if b == 255 {
+                    shadow nxt = 0
+                    if state[0] + 1 < data.len() { nxt = data[state[0] + 1] }
+                    if nxt == 0 {
+                        // Byte-stuffed 0xFF data byte.
+                        state[0] = state[0] + 2
+                        state[1] = (state[1] << 8) | 255
+                        state[2] = state[2] + 8
+                    } else {
+                        if nxt == 255 {
+                            // Fill byte: skip one 0xFF, retry.
+                            state[0] = state[0] + 1
+                        } else {
+                            state[3] = nxt
+                            state[0] = state[0] + 2
+                            state[1] = (state[1] << 8) | 255
+                            state[2] = state[2] + 8
+                        }
+                    }
+                } else {
+                    state[0] = state[0] + 1
+                    state[1] = (state[1] << 8) | b
+                    state[2] = state[2] + 8
+                }
+            }
+        }
+    }
+}
+
+pulse fusion_jpeg_bits(state: mut_ref Vec<int>, data: Vec<int>, n: int) -> int {
+    if n == 0 { return 0 }
+    fusion_jpeg_fill(state, data, n)
+    atom v = (state[1] >> (state[2] - n)) & ((1 << n) - 1)
+    state[2] = state[2] - n
+    if state[2] > 0 {
+        state[1] = state[1] & ((1 << state[2]) - 1)
+    } else {
+        state[1] = 0
+    }
+    return v
+}
+
+// Canonical Huffman decode over one table: counts are 17 slots
+// (index = code length 1..16) at counts_off, symbols at syms_off.
+pulse fusion_jpeg_huff(state: mut_ref Vec<int>, data: Vec<int>, counts: Vec<int>, counts_off: int, syms: Vec<int>, syms_off: int) -> int {
+    shadow code = 0
+    shadow first = 0
+    shadow index = 0
+    shadow len = 1
+    while len <= 16 {
+        code = (code << 1) | fusion_jpeg_bits(state, data, 1)
+        atom count = counts[counts_off + len]
+        if code - first < count {
+            return syms[syms_off + index + (code - first)]
+        }
+        index = index + count
+        first = (first + count) * 2
+        len += 1
+    }
+    return -1
+}
+
+// RECEIVE + EXTEND: s-bit magnitude with sign reconstruction.
+pulse fusion_jpeg_extend(state: mut_ref Vec<int>, data: Vec<int>, s: int) -> int {
+    if s == 0 { return 0 }
+    atom v = fusion_jpeg_bits(state, data, s)
+    if v < (1 << (s - 1)) {
+        return v - ((1 << s) - 1)
+    }
+    return v
+}
+
+// Decode one 8x8 block into plane at (bx, by) block position.
+// coeff work area and the cos table are caller-owned scratch.
+pulse fusion_jpeg_block(state: mut_ref Vec<int>, data: Vec<int>, dc_counts: Vec<int>, dc_syms: Vec<int>, ac_counts: Vec<int>, ac_syms: Vec<int>, dc_table: int, ac_table: int, quant: Vec<int>, quant_off: int, dc_pred: mut_ref Vec<int>, pred_idx: int, zigzag: Vec<int>, costab: Vec<float>, plane: mut_ref Vec<int>, plane_off: int, stride: int, bx: int, by: int) -> int {
+    shadow coeff: Vec<float> = spawn Vec<float> { }
+    shadow i = 0
+    while i < 64 {
+        coeff.push(0.0)
+        i += 1
+    }
+    atom cat = fusion_jpeg_huff(state, data, dc_counts, dc_table * 17, dc_syms, dc_table * 256)
+    if cat < 0 { return 0 }
+    if cat > 11 { return 0 }
+    dc_pred[pred_idx] = dc_pred[pred_idx] + fusion_jpeg_extend(state, data, cat)
+    coeff[0] = cast(dc_pred[pred_idx] * quant[quant_off], float)
+    shadow k = 1
+    while k < 64 {
+        atom rs = fusion_jpeg_huff(state, data, ac_counts, ac_table * 17, ac_syms, ac_table * 256)
+        if rs < 0 { return 0 }
+        atom run = rs >> 4
+        atom size = rs & 15
+        if size == 0 {
+            if run == 15 {
+                k = k + 16
+            } else {
+                k = 64
+            }
+        } else {
+            if size > 10 { return 0 }
+            k = k + run
+            if k >= 64 { return 0 }
+            atom val = fusion_jpeg_extend(state, data, size)
+            atom zz = zigzag[k]
+            coeff[zz] = cast(val * quant[quant_off + zz], float)
+            k += 1
+        }
+    }
+    // Separable float IDCT: rows then columns, 1/2 scale each.
+    shadow tmp: Vec<float> = spawn Vec<float> { }
+    i = 0
+    while i < 64 {
+        tmp.push(0.0)
+        i += 1
+    }
+    shadow yy = 0
+    while yy < 8 {
+        shadow xx = 0
+        while xx < 8 {
+            shadow sum = 0.0
+            shadow u = 0
+            while u < 8 {
+                shadow cu = 1.0
+                if u == 0 { cu = 0.70710678118655 }
+                sum = sum + cu * coeff[yy * 8 + u] * costab[u * 8 + xx]
+                u += 1
+            }
+            tmp[yy * 8 + xx] = sum * 0.5
+            xx += 1
+        }
+        yy += 1
+    }
+    shadow y2 = 0
+    while y2 < 8 {
+        shadow x2 = 0
+        while x2 < 8 {
+            shadow sum2 = 0.0
+            shadow v2 = 0
+            while v2 < 8 {
+                shadow cv = 1.0
+                if v2 == 0 { cv = 0.70710678118655 }
+                sum2 = sum2 + cv * tmp[v2 * 8 + x2] * costab[v2 * 8 + y2]
+                v2 += 1
+            }
+            shadow sample = cast(sum2 * 0.5 + 128.5, int)
+            if sum2 * 0.5 + 128.5 < 0.0 { sample = cast(sum2 * 0.5 + 127.5, int) }
+            plane[plane_off + (by * 8 + y2) * stride + bx * 8 + x2] = fusion_clamp(sample, 0, 255)
+            x2 += 1
+        }
+        y2 += 1
+    }
+    return 1
+}
+
+pulse fusion_jpeg_decode(e: mut_ref Fusion, jpeg: str) -> int {
+    shadow data: Vec<int> = spawn Vec<int> { }
+    shadow i = 0
+    while i < jpeg.len() {
+        data.push(cast(jpeg.byte_at(i), int))
+        i += 1
+    }
+    if data.len() < 4 { return 0 }
+    if data[0] != 255 { return 0 }
+    if data[1] != 216 { return 0 }
+    // Tables and frame state.
+    shadow quant: Vec<int> = spawn Vec<int> { }
+    i = 0
+    while i < 4 * 64 {
+        quant.push(0)
+        i += 1
+    }
+    shadow quant_set: Vec<int> = spawn Vec<int> { }
+    shadow dc_counts: Vec<int> = spawn Vec<int> { }
+    shadow ac_counts: Vec<int> = spawn Vec<int> { }
+    shadow dc_syms: Vec<int> = spawn Vec<int> { }
+    shadow ac_syms: Vec<int> = spawn Vec<int> { }
+    i = 0
+    while i < 4 {
+        quant_set.push(0)
+        i += 1
+    }
+    i = 0
+    while i < 4 * 17 {
+        dc_counts.push(0)
+        ac_counts.push(0)
+        i += 1
+    }
+    i = 0
+    while i < 4 * 256 {
+        dc_syms.push(0)
+        ac_syms.push(0)
+        i += 1
+    }
+    shadow comp_id: Vec<int> = spawn Vec<int> { }
+    shadow comp_h: Vec<int> = spawn Vec<int> { }
+    shadow comp_v: Vec<int> = spawn Vec<int> { }
+    shadow comp_q: Vec<int> = spawn Vec<int> { }
+    shadow comp_dc: Vec<int> = spawn Vec<int> { }
+    shadow comp_ac: Vec<int> = spawn Vec<int> { }
+    i = 0
+    while i < 4 {
+        comp_id.push(0)
+        comp_h.push(1)
+        comp_v.push(1)
+        comp_q.push(0)
+        comp_dc.push(0)
+        comp_ac.push(0)
+        i += 1
+    }
+    shadow width = 0
+    shadow height = 0
+    shadow ncomp = 0
+    shadow restart_interval = 0
+    shadow adobe_transform = -1
+    shadow have_frame = 0
+    shadow pos = 2
+    while pos + 1 < data.len() {
+        // Find marker: 0xFF followed by non-zero, non-0xFF byte.
+        if data[pos] != 255 { return 0 }
+        shadow marker = data[pos + 1]
+        while marker == 255 {
+            pos += 1
+            if pos + 1 >= data.len() { return 0 }
+            marker = data[pos + 1]
+        }
+        pos = pos + 2
+        if marker == 217 {
+            // EOI before a scan: no image.
+            return 0
+        }
+        if marker == 1 {
+            // TEM: standalone, no length.
+        } else {
+            if marker >= 208 {
+                if marker <= 215 {
+                    // Restart marker outside a scan: skip.
+                    marker = 0
+                }
+            }
+            if marker != 0 {
+                if pos + 1 >= data.len() { return 0 }
+                atom seglen = (data[pos] << 8) | data[pos + 1]
+                if seglen < 2 { return 0 }
+                if pos + seglen > data.len() { return 0 }
+                atom seg = pos + 2
+                atom seg_end = pos + seglen
+                if marker == 219 {
+                    // DQT: one or more quant tables.
+                    shadow p = seg
+                    while p < seg_end {
+                        atom pq = data[p] >> 4
+                        atom tq = data[p] & 15
+                        if tq > 3 { return 0 }
+                        p += 1
+                        shadow zi = 0
+                        shadow zig = fusion_jpeg_zigzag()
+                        while zi < 64 {
+                            shadow qv = 0
+                            if pq == 0 {
+                                if p >= seg_end { return 0 }
+                                qv = data[p]
+                                p += 1
+                            } else {
+                                if p + 1 >= seg_end { return 0 }
+                                qv = (data[p] << 8) | data[p + 1]
+                                p = p + 2
+                            }
+                            quant[tq * 64 + zig[zi]] = qv
+                            zi += 1
+                        }
+                        quant_set[tq] = 1
+                    }
+                }
+                if marker == 196 {
+                    // DHT: one or more Huffman tables.
+                    shadow p2 = seg
+                    while p2 < seg_end {
+                        atom tc = data[p2] >> 4
+                        atom th = data[p2] & 15
+                        if th > 3 { return 0 }
+                        if tc > 1 { return 0 }
+                        p2 += 1
+                        if p2 + 16 > seg_end { return 0 }
+                        shadow total_syms = 0
+                        shadow li = 1
+                        while li <= 16 {
+                            atom cnt = data[p2 + li - 1]
+                            total_syms = total_syms + cnt
+                            if tc == 0 { dc_counts[th * 17 + li] = cnt }
+                            if tc == 1 { ac_counts[th * 17 + li] = cnt }
+                            li += 1
+                        }
+                        if total_syms > 256 { return 0 }
+                        p2 = p2 + 16
+                        if p2 + total_syms > seg_end { return 0 }
+                        shadow si = 0
+                        while si < total_syms {
+                            if tc == 0 { dc_syms[th * 256 + si] = data[p2 + si] }
+                            if tc == 1 { ac_syms[th * 256 + si] = data[p2 + si] }
+                            si += 1
+                        }
+                        p2 = p2 + total_syms
+                    }
+                }
+                if marker == 221 {
+                    // DRI.
+                    if seglen < 4 { return 0 }
+                    restart_interval = (data[seg] << 8) | data[seg + 1]
+                }
+                if marker == 238 {
+                    // APP14 Adobe: transform byte at offset 11.
+                    if seglen >= 14 {
+                        adobe_transform = data[seg + 11]
+                    }
+                }
+                if marker >= 192 {
+                    if marker <= 207 {
+                        if marker != 196 {
+                            if marker != 200 {
+                                if marker != 204 {
+                                    // SOF: only baseline (C0) and
+                                    // extended sequential Huffman
+                                    // (C1) are decoded; progressive
+                                    // (C2) and the rest fail loudly.
+                                    if marker != 192 {
+                                        if marker != 193 { return 0 }
+                                    }
+                                    if seglen < 8 { return 0 }
+                                    atom precision = data[seg]
+                                    if precision != 8 { return 0 }
+                                    height = (data[seg + 1] << 8) | data[seg + 2]
+                                    width = (data[seg + 3] << 8) | data[seg + 4]
+                                    ncomp = data[seg + 5]
+                                    if width <= 0 { return 0 }
+                                    if height <= 0 { return 0 }
+                                    if width > 4096 { return 0 }
+                                    if height > 4096 { return 0 }
+                                    if ncomp != 1 {
+                                        if ncomp != 3 { return 0 }
+                                    }
+                                    if seglen < 6 + ncomp * 3 { return 0 }
+                                    shadow ci = 0
+                                    while ci < ncomp {
+                                        comp_id[ci] = data[seg + 6 + ci * 3]
+                                        comp_h[ci] = data[seg + 7 + ci * 3] >> 4
+                                        comp_v[ci] = data[seg + 7 + ci * 3] & 15
+                                        comp_q[ci] = data[seg + 8 + ci * 3]
+                                        if comp_h[ci] < 1 { return 0 }
+                                        if comp_h[ci] > 4 { return 0 }
+                                        if comp_v[ci] < 1 { return 0 }
+                                        if comp_v[ci] > 4 { return 0 }
+                                        if comp_q[ci] > 3 { return 0 }
+                                        ci += 1
+                                    }
+                                    have_frame = 1
+                                }
+                            }
+                        }
+                    }
+                }
+                if marker == 218 {
+                    // SOS: decode the scan, then finish. Baseline
+                    // files have exactly one scan.
+                    if have_frame == 0 { return 0 }
+                    if seglen < 4 { return 0 }
+                    atom scan_n = data[seg]
+                    if scan_n < 1 { return 0 }
+                    if scan_n > ncomp { return 0 }
+                    if seglen < 4 + scan_n * 2 { return 0 }
+                    shadow scan_comp: Vec<int> = spawn Vec<int> { }
+                    shadow si2 = 0
+                    while si2 < scan_n {
+                        atom cid = data[seg + 1 + si2 * 2]
+                        atom tables = data[seg + 2 + si2 * 2]
+                        shadow found = -1
+                        shadow ci2 = 0
+                        while ci2 < ncomp {
+                            if comp_id[ci2] == cid { found = ci2 }
+                            ci2 += 1
+                        }
+                        if found < 0 { return 0 }
+                        comp_dc[found] = tables >> 4
+                        comp_ac[found] = tables & 15
+                        if comp_dc[found] > 3 { return 0 }
+                        if comp_ac[found] > 3 { return 0 }
+                        if quant_set[comp_q[found]] == 0 { return 0 }
+                        scan_comp.push(found)
+                        si2 += 1
+                    }
+                    atom entropy_start = seg_end
+                    return fusion_jpeg_scan(e, data, entropy_start, width, height, ncomp, comp_id, comp_h, comp_v, comp_q, comp_dc, comp_ac, scan_comp, quant, dc_counts, dc_syms, ac_counts, ac_syms, restart_interval, adobe_transform)
+                }
+                pos = seg_end
+            }
+        }
+    }
+    return 0
+}
+
+// Decode the entropy-coded scan into component planes, convert
+// to packed RGBA, and store as the engine image asset.
+pulse fusion_jpeg_scan(e: mut_ref Fusion, data: Vec<int>, entropy_start: int, width: int, height: int, ncomp: int, comp_id: Vec<int>, comp_h: Vec<int>, comp_v: Vec<int>, comp_q: Vec<int>, comp_dc: Vec<int>, comp_ac: Vec<int>, scan_comp: Vec<int>, quant: Vec<int>, dc_counts: Vec<int>, dc_syms: Vec<int>, ac_counts: Vec<int>, ac_syms: Vec<int>, restart_interval: int, adobe_transform: int) -> int {
+    shadow hmax = 1
+    shadow vmax = 1
+    shadow ci = 0
+    while ci < ncomp {
+        if comp_h[ci] > hmax { hmax = comp_h[ci] }
+        if comp_v[ci] > vmax { vmax = comp_v[ci] }
+        ci += 1
+    }
+    atom mcux = (width + 8 * hmax - 1) / (8 * hmax)
+    atom mcuy = (height + 8 * vmax - 1) / (8 * vmax)
+    // Component planes in one flat vec.
+    shadow plane: Vec<int> = spawn Vec<int> { }
+    shadow plane_off: Vec<int> = spawn Vec<int> { }
+    shadow plane_stride: Vec<int> = spawn Vec<int> { }
+    shadow plane_h: Vec<int> = spawn Vec<int> { }
+    ci = 0
+    while ci < ncomp {
+        atom stride = mcux * comp_h[ci] * 8
+        atom ph = mcuy * comp_v[ci] * 8
+        plane_off.push(plane.len())
+        plane_stride.push(stride)
+        plane_h.push(ph)
+        shadow fi = 0
+        while fi < stride * ph {
+            plane.push(128)
+            fi += 1
+        }
+        ci += 1
+    }
+    shadow dc_pred: Vec<int> = spawn Vec<int> { }
+    ci = 0
+    while ci < 4 {
+        dc_pred.push(0)
+        ci += 1
+    }
+    shadow zigzag = fusion_jpeg_zigzag()
+    shadow costab: Vec<float> = spawn Vec<float> { }
+    shadow u = 0
+    while u < 8 {
+        shadow x = 0
+        while x < 8 {
+            costab.push(cos(cast(2 * x + 1, float) * cast(u, float) * 3.14159265358979 / 16.0))
+            x += 1
+        }
+        u += 1
+    }
+    shadow state: Vec<int> = spawn Vec<int> { }
+    state.push(entropy_start)
+    state.push(0)
+    state.push(0)
+    state.push(0)
+    shadow scan_n = 0
+    while scan_n < scan_comp.len() { scan_n = scan_n + 1 }
+    shadow mcu_count = 0
+    shadow restart_left = restart_interval
+    shadow next_restart = 208
+    if scan_n == 1 {
+        // Non-interleaved: blocks in raster order over the one
+        // component's sample grid.
+        atom comp = scan_comp[0]
+        atom blocks_x = (width * comp_h[comp] / hmax + 7) / 8
+        atom blocks_y = (height * comp_v[comp] / vmax + 7) / 8
+        shadow by = 0
+        while by < blocks_y {
+            shadow bx = 0
+            while bx < blocks_x {
+                if restart_interval > 0 {
+                    if restart_left == 0 {
+                        if fusion_jpeg_restart(state, data, next_restart) == 0 { return 0 }
+                        next_restart = 208 + (next_restart - 208 + 1) % 8
+                        restart_left = restart_interval
+                        dc_pred[comp] = 0
+                    }
+                }
+                if fusion_jpeg_block(state, data, dc_counts, dc_syms, ac_counts, ac_syms, comp_dc[comp], comp_ac[comp], quant, comp_q[comp] * 64, dc_pred, comp, zigzag, costab, plane, plane_off[comp], plane_stride[comp], bx, by) == 0 { return 0 }
+                mcu_count += 1
+                if restart_interval > 0 { restart_left -= 1 }
+                bx += 1
+            }
+            by += 1
+        }
+    } else {
+        shadow my = 0
+        while my < mcuy {
+            shadow mx = 0
+            while mx < mcux {
+                if restart_interval > 0 {
+                    if restart_left == 0 {
+                        if fusion_jpeg_restart(state, data, next_restart) == 0 { return 0 }
+                        next_restart = 208 + (next_restart - 208 + 1) % 8
+                        restart_left = restart_interval
+                        shadow ri = 0
+                        while ri < 4 {
+                            dc_pred[ri] = 0
+                            ri += 1
+                        }
+                    }
+                }
+                shadow si = 0
+                while si < scan_n {
+                    atom comp2 = scan_comp[si]
+                    shadow vy = 0
+                    while vy < comp_v[comp2] {
+                        shadow hx = 0
+                        while hx < comp_h[comp2] {
+                            if fusion_jpeg_block(state, data, dc_counts, dc_syms, ac_counts, ac_syms, comp_dc[comp2], comp_ac[comp2], quant, comp_q[comp2] * 64, dc_pred, comp2, zigzag, costab, plane, plane_off[comp2], plane_stride[comp2], mx * comp_h[comp2] + hx, my * comp_v[comp2] + vy) == 0 { return 0 }
+                            hx += 1
+                        }
+                        vy += 1
+                    }
+                    si += 1
+                }
+                mcu_count += 1
+                if restart_interval > 0 { restart_left -= 1 }
+                mx += 1
+            }
+            my += 1
+        }
+    }
+    // Colour conversion with nearest-neighbour upsampling.
+    shadow is_rgb = 0
+    if ncomp == 3 {
+        if adobe_transform == 0 { is_rgb = 1 }
+        if comp_id[0] == 82 {
+            if comp_id[1] == 71 {
+                if comp_id[2] == 66 { is_rgb = 1 }
+            }
+        }
+        if adobe_transform == 2 { return 0 }
+    }
+    shadow pixels: Vec<int> = spawn Vec<int> { }
+    shadow py = 0
+    while py < height {
+        shadow px = 0
+        while px < width {
+            shadow samples: Vec<int> = spawn Vec<int> { }
+            shadow ci3 = 0
+            while ci3 < ncomp {
+                atom sx = fusion_clamp(px * comp_h[ci3] / hmax, 0, plane_stride[ci3] - 1)
+                atom sy = fusion_clamp(py * comp_v[ci3] / vmax, 0, plane_h[ci3] - 1)
+                samples.push(plane[plane_off[ci3] + sy * plane_stride[ci3] + sx])
+                ci3 += 1
+            }
+            shadow r = samples[0]
+            shadow g = samples[0]
+            shadow b = samples[0]
+            if ncomp == 3 {
+                if is_rgb == 1 {
+                    r = samples[0]
+                    g = samples[1]
+                    b = samples[2]
+                } else {
+                    atom yy = cast(samples[0], float)
+                    atom cb = cast(samples[1], float) - 128.0
+                    atom cr = cast(samples[2], float) - 128.0
+                    r = fusion_clamp(cast(yy + 1.402 * cr + 0.5, int), 0, 255)
+                    g = fusion_clamp(cast(yy - 0.344136 * cb - 0.714136 * cr + 0.5, int), 0, 255)
+                    b = fusion_clamp(cast(yy + 1.772 * cb + 0.5, int), 0, 255)
+                }
+            }
+            pixels.push((r << 24) | (g << 16) | (b << 8) | 255)
+            px += 1
+        }
+        py += 1
+    }
+    e.img_w = width
+    e.img_h = height
+    e.img_pixels = pixels
+    return 1
+}
+
+// Consume a restart marker at an MCU boundary: drop partial-byte
+// padding bits, then expect 0xFFD0..D7 (already consumed into
+// state[3] by an over-eager fill, or still ahead in the stream).
+pulse fusion_jpeg_restart(state: mut_ref Vec<int>, data: Vec<int>, expected: int) -> int {
+    state[1] = 0
+    state[2] = 0
+    if state[3] != 0 {
+        atom seen = state[3]
+        state[3] = 0
+        if seen == expected { return 1 }
+        if seen >= 208 {
+            if seen <= 215 { return 1 }
+        }
+        return 0
+    }
+    if state[0] + 1 >= data.len() { return 0 }
+    if data[state[0]] != 255 { return 0 }
+    atom marker = data[state[0] + 1]
+    if marker < 208 { return 0 }
+    if marker > 215 { return 0 }
+    state[0] = state[0] + 2
+    return 1
+}
+
+// ============================================================ BMP decode
+// Uncompressed BMP (BI_RGB): 24/32-bit BGR(A) and 8-bit palette,
+// bottom-up or top-down. Compressed (RLE) and bitfield variants
+// are explicit failures.
+pulse fusion_bmp_decode(e: mut_ref Fusion, bmp: str) -> int {
+    shadow data: Vec<int> = spawn Vec<int> { }
+    shadow i = 0
+    while i < bmp.len() {
+        data.push(cast(bmp.byte_at(i), int))
+        i += 1
+    }
+    if data.len() < 54 { return 0 }
+    if data[0] != 66 { return 0 }
+    if data[1] != 77 { return 0 }
+    atom data_off = data[10] | (data[11] << 8) | (data[12] << 16) | (data[13] << 24)
+    atom dib_size = data[14] | (data[15] << 8) | (data[16] << 16) | (data[17] << 24)
+    if dib_size < 40 { return 0 }
+    shadow width = data[18] | (data[19] << 8) | (data[20] << 16) | (data[21] << 24)
+    shadow height_raw = data[22] | (data[23] << 8) | (data[24] << 16) | (data[25] << 24)
+    if height_raw >= 2147483648 { height_raw = height_raw - 4294967296 }
+    atom planes = data[26] | (data[27] << 8)
+    atom bpp = data[28] | (data[29] << 8)
+    atom compression = data[30] | (data[31] << 8) | (data[32] << 16) | (data[33] << 24)
+    if planes != 1 { return 0 }
+    if compression != 0 { return 0 }
+    if width <= 0 { return 0 }
+    if width > 4096 { return 0 }
+    shadow height = height_raw
+    shadow top_down = 0
+    if height < 0 {
+        height = 0 - height
+        top_down = 1
+    }
+    if height <= 0 { return 0 }
+    if height > 4096 { return 0 }
+    if bpp != 24 {
+        if bpp != 32 {
+            if bpp != 8 { return 0 }
+        }
+    }
+    atom bytes_per_px = bpp / 8
+    atom stride = ((width * bytes_per_px) + 3) / 4 * 4
+    if data_off + stride * height > data.len() { return 0 }
+    atom palette_off = 14 + dib_size
+    shadow pixels: Vec<int> = spawn Vec<int> { }
+    shadow py = 0
+    while py < height {
+        shadow src_row = py
+        if top_down == 0 { src_row = height - 1 - py }
+        shadow px = 0
+        while px < width {
+            atom off = data_off + src_row * stride + px * bytes_per_px
+            shadow r = 0
+            shadow g = 0
+            shadow b = 0
+            shadow a = 255
+            if bpp == 8 {
+                atom pi = palette_off + data[off] * 4
+                if pi + 2 < data.len() {
+                    b = data[pi]
+                    g = data[pi + 1]
+                    r = data[pi + 2]
+                }
+            } else {
+                b = data[off]
+                g = data[off + 1]
+                r = data[off + 2]
+                if bpp == 32 {
+                    a = data[off + 3]
+                    if a == 0 { a = 255 }
+                }
+            }
+            pixels.push((r << 24) | (g << 16) | (b << 8) | a)
+            px += 1
+        }
+        py += 1
+    }
+    e.img_w = width
+    e.img_h = height
+    e.img_pixels = pixels
+    return 1
+}
+
+// Unified asset decode: sniff PNG / JPEG / BMP by magic bytes.
+pulse fusion_image_decode(e: mut_ref Fusion, bytes: str) -> int {
+    if bytes.len() >= 4 {
+        if cast(bytes.byte_at(0), int) == 137 {
+            return fusion_png_decode(e, bytes)
+        }
+        if cast(bytes.byte_at(0), int) == 255 {
+            if cast(bytes.byte_at(1), int) == 216 {
+                return fusion_jpeg_decode(e, bytes)
+            }
+        }
+        if cast(bytes.byte_at(0), int) == 66 {
+            if cast(bytes.byte_at(1), int) == 77 {
+                return fusion_bmp_decode(e, bytes)
+            }
+        }
+    }
+    return 0
 }
