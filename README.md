@@ -33,6 +33,38 @@ field, toggle, slider, procedural image and scroll list.
 
 [Watch the full phone proof video (MP4)](docs/assets/fusion-ui-phone-proof.mp4)
 
+## `.xui` example
+
+The declarative UI layer lives in [examples/widgets.xui](examples/widgets.xui)
+(Scaffold, Signal cards, Input/Toggle/Slider/Image, Mesh, `weave()`
+styles, `flux` reactive state, `emit`/`absorb` events), with
+[examples/counter.xui](examples/counter.xui) as the smaller
+README-syntax reference:
+
+```xui
+flux count: int = 0
+
+fusion Widgets {
+    Scaffold {
+        content: Orbit {
+            Vision(f"Count: {count}")
+            Trigger("+") { emit "increment" }
+        }
+    }
+}
+
+absorb "increment" { count = count + 1 }
+```
+
+Compile and render it today through the prototype compiler
+(compiler-native `.xui` lowering is still roadmap):
+
+```sh
+python3 tools/xui_compile.py examples/widgets.xui -o /tmp/widgets.xp --demo-clicks
+$XPHAGE build /tmp/widgets.xp src/fusion.xp src/font.xp src/core.xp src/widgets.xp src/text.xp src/layout.xp src/input.xp src/animation.xp src/render.xp
+./a.out out        # writes out/widgets.png (Count: 1 after the demo clicks)
+```
+
 ## Decisions (SPEC.md has the full rationale)
 
 - **GLES 3.0 first** for the mobile proof, **Vulkan second** behind
@@ -140,9 +172,9 @@ prototype tool, not yet the XPhage compiler itself.
   rasterised from DejaVu Sans Mono; see file header).
 - `examples/counter.xp` — runnable counter demo.
 - `examples/flux_counter.xp` — flux reactive counter demo.
-- `examples/widgets.xui` — declarative widget screen (compiles via
+- [examples/widgets.xui](examples/widgets.xui) — declarative widget screen (compiles via
   `tools/xui_compile.py` to `examples/widgets.xp`).
-- `examples/counter.xui` — README target syntax reference.
+- [examples/counter.xui](examples/counter.xui) — README target syntax reference.
 - `android/` — engine-on-GPU APK build (`build-apk.sh`): XPhage app (`app_xp/main.xp`) + thin GLES3 shell (`app/src/main/cpp/shell.cpp.inc`); `main.c` is the retired Stage 2 skeleton proof.
 - `tests/test_fusion.xp`, `tests/run_tests.sh`, `tests/golden/` —
   assertions + golden screenshot.
