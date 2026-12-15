@@ -8,7 +8,8 @@
 # shader-tools under ~/workspace/tools/android.
 set -eu
 cd "$(dirname "$0")"
-NDK_TOOLS="$HOME/workspace/tools/android/sdk/ndk/27.2.12479018/shader-tools/linux-x86_64"
+NDK="${ANDROID_NDK:-$HOME/workspace/tools/android/sdk/ndk/27.2.12479018}"
+NDK_TOOLS="$NDK/shader-tools/linux-x86_64"
 GLSLC="${GLSLC:-$(command -v glslc || true)}"
 [ -n "$GLSLC" ] || GLSLC="$NDK_TOOLS/glslc"
 SPIRV_VAL="${SPIRV_VAL:-$(command -v spirv-val || true)}"
