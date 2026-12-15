@@ -78,9 +78,17 @@ backend rasterises its display list, including SDF shadows,
 per-command transforms and the decoded-JPEG texture. System IME
 and TalkBack accessibility are bridged through FusionActivity
 (engine-scene keyboard is the fallback). Still honest limits:
-ASCII bitmap atlas + dynamic shaped-cluster atlas via Paint
-(HarfBuzz/FreeType, Bangla glyphs on device), baseline JPEG only (progressive rejected), one decoded
-asset per engine, Vulkan/Metal/WebGPU backends roadmap. The
+ASCII SDF atlas + packed RGBA shaped-cluster atlas via Paint
+(platform HarfBuzz/FreeType — not embedded in the engine;
+Bangla glyphs and colour emoji on device), baseline JPEG only (progressive rejected), one decoded
+asset per engine, Metal/WebGPU backends roadmap. Vulkan:
+selectable swapchain backend (`FUSION_BACKEND=vulkan
+./build-apk.sh`, meta-data `org.aeoncorex.fusionui.BACKEND`,
+intent extra `fusion_backend` overrides; any Vulkan
+init/present failure falls back to GLES3 with log + toast).
+Host offscreen exact-pixel verified and 3-ABI
+compile/link-verified; on-device swapchain presentation
+not yet phone-proven. The
 IME/TalkBack bridge and the new rendering need real-phone
 verification. APK is ~4.9 MB (full XPhage runtime + static C++
 stdlib, 3 ABIs, classes.dex).

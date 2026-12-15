@@ -4,11 +4,26 @@ The declarative [`../widgets.xui`](../widgets.xui) screen and the
 Fusion engine, compiled by XPhage itself to a `wasm32-wasi`
 module and run in the browser. No JavaScript UI: the JS shell
 only hosts the module (a minimal WASI shim over an in-memory
-filesystem), displays the PNG frame the engine's software
-rasteriser renders, and forwards pointer events to the exported
-`web_pointer` pulse. Taps emit actions, absorb handlers mutate
-flux, and the compiler's flux observer re-renders the bound
-`Vision` nodes — the same pixels as the native screenshot.
+filesystem), presents the frame, and forwards pointer events to
+the exported `web_pointer` pulse. Taps emit actions, absorb
+handlers mutate flux, and the compiler's flux observer
+re-renders the bound `Vision` nodes.
+
+Two presentation backends, selectable in the page:
+
+- **WebGPU display list** (default attempt,
+  `?backend=webgpu`): the engine writes its DL v2 display list
+  (`frame.dl` + `atlas.bin` + image assets) and
+  [`fusion_webgpu.js`](../../backends/webgpu/README.md) draws
+  it on a canvas — same DL, vertices and shader semantics as
+  the Android/desktop GPU shells, shaped text via the browser
+  text stack.
+- **Software rasteriser** (`?backend=software`): the engine's
+  own PNG frame (`frame.png`), shown via a Blob URL — the
+  golden-oracle pixels, and the loud fallback whenever WebGPU
+  is unavailable (no adapter, shader error, or a `.wasm` built
+  before the `web_render_dl` export existed; the status line
+  names the reason).
 
 ## Build
 
@@ -21,25 +36,31 @@ sh build.sh
 python3 -m http.server 8000   # then open http://localhost:8000
 ```
 
-`fusion_web.wasm` is a build artifact (not committed); serve
-this directory over HTTP — browsers will not `fetch()` a `.wasm`
-from `file://`.
+`build.sh` also refreshes the `fusion_webgpu.js` /
+`fusion_dl.wgsl` copies in this directory from the canonical
+`backends/webgpu/` files (diff-checked in tests), so the demo
+directory stays self-contained. Serve over HTTP — browsers
+will not `fetch()` a `.wasm` from `file://`.
 
 ## How it works
 
 - `web_main.xp0` holds the engine state in a `flux app: Fusion`,
-  builds the lowered screen in `main()`, renders `frame.png`,
+  builds the lowered screen in `main()`, renders `frame.png`
+  (software), `frame.dl`/`atlas.bin`/`images.txt` (WebGPU),
   and exports `web_pointer(x, y, kind)` (move/down/up) which
-  drains emit/absorb actions and re-renders.
-- `--export=web_pointer --export=web_render` exports those
-  pulses from the wasm module; XPhage `int` is i64, so JS calls
-  them with `BigInt` arguments.
+  drains emit/absorb actions and re-renders both frame forms.
+- `--export=web_pointer --export=web_render
+  --export=web_render_dl` exports those pulses from the wasm
+  module; XPhage `int` is i64, so JS calls them with `BigInt`
+  arguments.
 - `wasi_shim.js` implements the 12 WASI imports the module
-  uses; `frame.png` lives in its in-memory filesystem and is
-  shown via a Blob URL after every event.
+  uses; the frame files live in its in-memory filesystem.
 
-Honest limits: this is the software rasteriser + PNG frames
-(the GPU display-list path is the native shells' job), text
-input has no browser IME yet, and each pointer event re-renders
-a full frame. It proves the compiler, `.xui` lowering, flux
-observer and engine all run unchanged in a phone browser.
+Honest limits: text input has no browser IME yet, each pointer
+event re-renders a full frame, browser text-metrics feedback
+into the engine is not wired yet, and the committed
+`fusion_web.wasm` predates `web_render_dl` until rebuilt with
+a current LLVM-backend compiler + wasi-sdk (the page detects
+that and falls back loudly; the DL export itself is verified
+natively and the WebGPU renderer headlessly — see
+`backends/webgpu/README.md` for exact proof levels).

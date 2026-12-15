@@ -69,7 +69,9 @@ $XPHAGE build /tmp/widgets.xp src/aeoncorex/fusion/fusion.xp src/aeoncorex/fusio
 
 - **GLES 3.0 first** for the mobile proof, **Vulkan second** behind
   the same rendering abstraction (display list → RHI → backend);
-  Metal / DirectX 12 / WebGPU join the same seam later.
+  **WebGPU** joined the same seam (P2, `backends/webgpu/`) and a
+  Linux desktop shell (`backends/desktop/`) presents through
+  Vulkan/X11; Metal / DirectX 12 join later.
 - **Retained scene graph**, flat arena storage (node = integer id).
 - **SDF font atlas** (Inter Regular/Medium/SemiBold proportional
   UI text + mono code face, ASCII; per-glyph advance + kerning),
@@ -214,6 +216,18 @@ headless and deterministic:
   announce queue, icon labels, focus order), golden matrix
   (widgets dark/light + split-editor oracle screenshots,
   checksum-compared) and perf budget assertions.
+- WebGPU backend (`backends/webgpu/`, P2): WGSL display-list
+  shader (kinds 0–6), JS renderer with browser-shaped text
+  atlas, selectable in the web demo (`?backend=webgpu|software`)
+  with loud software fallback; headless Chromium exact-pixel
+  verified on a synthetic all-kinds scene and on the real
+  widgets DL (204 commands, colour count matching the desktop
+  Vulkan render). Linux desktop shell (`backends/desktop/`):
+  X11 window + Vulkan presentation of the same DL, mouse/wheel/
+  keyboard input, offscreen runner; Xvfb window capture
+  pixel-identical to offscreen (labelled blit-fallback on
+  SwiftShader, which has no Xlib surface; real-GPU swapchain
+  proof pending). Mac/Windows shells are future roadmap only.
 - 654/654 unit + 57/57 flux assertions, `.xui` compile+run, and
   byte-exact golden PPM/PNG + golden-matrix comparison
   (`tests/run_tests.sh`).
@@ -240,7 +254,12 @@ every file of a multi-file build.
 
 SPEC.md §5 in full. Short version: the software rasteriser is
 the golden oracle; Android renders the same tree through the
-display-list GLES3 backend (Vulkan/Metal/WebGPU still roadmap).
+display-list GLES3 backend by default, with a selectable
+Vulkan swapchain backend (`backends/vulkan/`,
+`FUSION_BACKEND=vulkan`, GLES3 loud fallback; host
+offscreen exact-pixel verified, on-device swapchain proof
+pending a phone run; WebGPU backend headless-verified,
+Metal still roadmap).
 Text: ASCII SDF glyphs (Inter proportional, kerning, real
 weight faces, mono code face) with wrap/ellipsis/clip, plus
 cluster-correct segmentation (Bangla conjuncts/vowel signs count
@@ -252,11 +271,13 @@ shaping + FreeType, system Noto Bengali) and returns advances
 to the engine's LRU metrics cache, so caret/wrap/ellipsis/click
 geometry agrees with the painted glyphs after the first frame
 (script-aware fallback before metrics land, never squeezed).
-Shaped bitmaps share one packed shelf atlas (LRU + free-rect
-reuse) bound once per frame. Runtime asset fonts register via
+Shaped bitmaps share one packed shelf atlas (premultiplied
+RGBA, LRU + free-rect reuse) bound once per frame: monochrome
+clusters tint with the text colour, colour emoji (skin-tone /
+VS16 / keycap / flag / ZWJ sequences segmented whole) paint in
+colour. Runtime asset fonts register via
 `fusion_font_register` + `weave_font_id`; fallback is
-registered font → system per-script font → tofu (alpha atlas:
-colour emoji paint as monochrome silhouettes, stated limit).
+registered font → system per-script font → tofu.
 The rich-text editor core (`weave_editor`/`fusion_rich_editor`)
 adds span painting, an XPhage syntax highlighter, line-number
 gutter, virtualised visible-line rendering (1,000-line doc:
@@ -284,7 +305,11 @@ an AccessibilityNodeProvider over the tree snapshot — both
 IME phone-verified (Gboard Bangla/English); TalkBack awaiting real-phone verification. `.xui` + `flux` lower
 natively in the compiler; the Python prototype is a test oracle
 for the original vocabulary only. Remaining honest limits:
-Vulkan/Metal/D3D12/WebGPU backends, own run-based text shaping
+Vulkan on-device swapchain proof, desktop swapchain proof
+on a real GPU (Linux/X11 shell exists; Xvfb window verified
+in labelled blit-fallback on SwiftShader), WebGPU
+rebuilt-wasm browser proof, Metal/D3D12 backends, own
+run-based text shaping
 (non-ASCII still shapes in the platform shell — HarfBuzz in the
 engine is P2, only when desktop/web needs it; measured metrics
 + packed atlas landed in Stage B, phone re-verification of the

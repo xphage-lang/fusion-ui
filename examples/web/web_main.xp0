@@ -3,19 +3,145 @@
 // The declarative screen is examples/widgets.xui, lowered by the
 // compiler itself (flux observer included); this file is the thin
 // host bridge a browser needs:
-//   main()        builds the screen and renders frame.png
+//   main()        builds the screen, renders frame.png (software
+//                 oracle), frame.dl + atlas.bin + images.txt
+//                 (WebGPU display-list path)
 //   web_pointer() forwards pointer events, drains emit/absorb
-//                 actions, re-renders frame.png
+//                 actions, re-renders both frame forms
 // The JS shell (index.html) runs the .wasm with a minimal WASI
-// shim whose in-memory filesystem holds frame.png, shows it in an
-// <img>, and forwards taps/clicks to web_pointer. Every frame is
-// the engine's own software rasteriser output — the same pixels
-// the native screenshot produces.
+// shim whose in-memory filesystem holds those files. With
+// ?backend=webgpu (the default attempt) it draws frame.dl on a
+// canvas through backends/webgpu/fusion_webgpu.js; on any named
+// WebGPU failure -- or ?backend=software -- it shows frame.png,
+// the engine's own software rasteriser output, and says why.
+// The single-file software demo therefore keeps working even
+// with a .wasm built before web_render_dl existed: the JS
+// checks for the export and falls back loudly, never silently.
 flux app: Fusion = fusion_new(420, 760)
 
 pulse web_render() -> int {
     fusion_render(app, fusion_color("#12121E"))
     return fusion_save_png(app, "frame.png")
+}
+
+// Float -> micro-units for the DL text interchange (the JS
+// parser divides by 1e6; 1e-6 logical px is far below a
+// device pixel, and integers keep the format exact).
+pulse web_micro(v: float) -> int {
+    return cast(v * 1000000.0, int)
+}
+
+pulse web_hex_digit(d: int) -> str {
+    if d < 10 { return f"{d}" }
+    if d == 10 { return "a" }
+    if d == 11 { return "b" }
+    if d == 12 { return "c" }
+    if d == 13 { return "d" }
+    if d == 14 { return "e" }
+    return "f"
+}
+
+// Cluster UTF-8 as hex (kind 6 dl_text); "-" when empty, so
+// every DL line has exactly 21 whitespace-separated fields.
+pulse web_hex(text: str) -> str {
+    if text.len() == 0 { return "-" }
+    shadow out = ""
+    shadow i = 0
+    while i < text.len() {
+        atom b = cast(text.byte_at(i), int)
+        out += web_hex_digit(b / 16)
+        out += web_hex_digit(b % 16)
+        i += 1
+    }
+    return out
+}
+
+// SDF glyph atlas bytes (640x1152, value = sdf * 17, the same
+// upload the Android shell makes from fusion_font_sdf).
+pulse web_write_atlas() -> int {
+    shadow out = ""
+    shadow face = 0
+    while face < 4 {
+        shadow row = 0
+        while row < 6 {
+            shadow ty = 0
+            while ty < 48 {
+                shadow col = 0
+                while col < 16 {
+                    atom code = 32 + row * 16 + col
+                    shadow tx = 0
+                    while tx < 40 {
+                        if code <= 126 {
+                            out += fusion_byte_str(fusion_font_sdf(app.font, face, code, tx, ty) * 17)
+                        } else {
+                            out += fusion_byte_str(0)
+                        }
+                        tx += 1
+                    }
+                    col += 1
+                }
+                ty += 1
+            }
+            row += 1
+        }
+        face += 1
+    }
+    return fusion_write_file("atlas.bin", out)
+}
+
+// One decoded-image asset as raw premultiplied RGBA bytes.
+pulse web_write_image(path: str, pixels: ref Vec<int>, off: int, w: int, h: int) -> int {
+    shadow out = ""
+    shadow i = 0
+    while i < w * h {
+        atom p = pixels[off + i]
+        out += fusion_byte_str((p >> 24) & 255)
+        out += fusion_byte_str((p >> 16) & 255)
+        out += fusion_byte_str((p >> 8) & 255)
+        out += fusion_byte_str(p & 255)
+        i += 1
+    }
+    return fusion_write_file(path, out)
+}
+
+// images.txt manifest: "seed w h file" per kind-5 asset the
+// current scene can reference (seed -2 single decoded image,
+// 1000+id resource-cache assets; docs/dl-spec.md).
+pulse web_write_images() -> int {
+    shadow manifest = ""
+    if app.img_w > 0 {
+        atom ok = web_write_image("image_-2.rgba", app.img_pixels, 0, app.img_w, app.img_h)
+        if ok == 1 { manifest += f"-2 {app.img_w} {app.img_h} image_-2.rgba\n" }
+    }
+    shadow id = 0
+    while id < app.asset_w.len() {
+        if app.asset_w[id] > 0 {
+            atom seed = 1000 + id
+            atom path = f"image_{seed}.rgba"
+            atom ok = web_write_image(path, app.asset_pixels, app.asset_off[id], app.asset_w[id], app.asset_h[id])
+            if ok == 1 { manifest += f"{seed} {app.asset_w[id]} {app.asset_h[id]} {path}\n" }
+        }
+        id += 1
+    }
+    return fusion_write_file("images.txt", manifest)
+}
+
+// Display list as text (format documented in
+// backends/webgpu/fusion_webgpu.js parseDl). Returns the
+// command count, or 0 when the write failed.
+pulse web_render_dl() -> int {
+    atom count = fusion_render_dl(app, fusion_color("#12121E"))
+    shadow out = f"FUSION_DL {FUSION_DL_VERSION} {app.fb_w} {app.fb_h} {count}\n"
+    shadow i = 0
+    while i < count {
+        out += f"{app.dl_kind[i]} {app.dl_x[i]} {app.dl_y[i]} {app.dl_w[i]} {app.dl_h[i]} {app.dl_radius[i]} {app.dl_color[i]} {app.dl_color2[i]} {app.dl_alpha[i]} {app.dl_seed[i]} {app.dl_clip_x[i]} {app.dl_clip_y[i]} {app.dl_clip_w[i]} {app.dl_clip_h[i]} {web_micro(app.dl_ma[i])} {web_micro(app.dl_mb[i])} {web_micro(app.dl_mc[i])} {web_micro(app.dl_md[i])} {web_micro(app.dl_mtx[i])} {web_micro(app.dl_mty[i])} {web_hex(app.dl_text[i])}\n"
+        i += 1
+    }
+    atom ok = fusion_write_file("frame.dl", out)
+    atom images = web_write_images()
+    if ok == 0 { return 0 }
+    if images == 0 { return 0 }
+    return count
 }
 
 pulse web_pointer(px: int, py: int, kind: int) -> int {
@@ -29,14 +155,19 @@ pulse web_pointer(px: int, py: int, kind: int) -> int {
             ev = fusion_poll_event(app)
         }
     }
-    return web_render()
+    atom png = web_render()
+    atom dl = web_render_dl()
+    if dl == 0 { beam "Fusion web demo: DL write failed (software frame only)" }
+    return png
 }
 
 pulse main() -> int {
     atom root = build_Widgets(app)
     fusion_set_root(app, root)
     atom png = web_render()
-    beam f"Fusion web demo: root={root} png={png}"
+    atom dl = web_render_dl()
+    atom atlas = web_write_atlas()
+    beam f"Fusion web demo: root={root} png={png} dl_cmds={dl} atlas={atlas}"
     if png == 0 { return 1 }
     return 0
 }

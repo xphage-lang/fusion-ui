@@ -33,7 +33,7 @@ Design constraints inherited from XPhage itself, non-negotiable:
 | # | Decision | Choice | Why |
 |---|----------|--------|-----|
 | D1 | First GPU backend | **OpenGL ES 3.0 first** for the mobile proof; **Vulkan second**, behind the same rendering abstraction | GLES 3.0 runs on effectively every Android device in use and in emulators/CI without driver drama; it is the fastest path to a *real on-device proof*. Vulkan is the long-term Android/Linux backend (explicit control, lower CPU overhead) but its boilerplate would delay the first proof by weeks. Both sit behind one internal RHI (rendering hardware interface) so the scene graph, layout, text and input layers never see which backend is underneath. |
-| D2 | Later backends | Metal (iOS/macOS), DirectX 12 (Windows), WebGPU (web), GLES/WebGL fallback | Same RHI. Order follows platform reach, not fashion. None of these exist yet. |
+| D2 | Later backends | Metal (iOS/macOS), DirectX 12 (Windows), WebGPU (web), GLES/WebGL fallback | Same RHI. Order follows platform reach, not fashion. WebGPU now exists (P2, `backends/webgpu/`, headless-verified); Metal/D3D12 do not yet. |
 | D3 | Scene model | **Retained scene graph** (a persistent node tree the engine owns), not immediate mode | Retained is what makes layout caching, hit-testing, focus, accessibility, animation state and dirty-region repaint tractable — and what Compose/SwiftUI/Flutter all converged on. Immediate mode (Dear ImGui style) is simpler to start and wrong for a declarative `.xui` language: the compiler lowers `fusion`/`Orbit`/`Vision` declarations into a retained tree once, then state changes mutate it. |
 | D4 | Node storage | Flat arena: parallel arrays, node = integer id, children via first-child/next-sibling links | Cache-friendly, no pointer chasing, no reference cycles, trivially serialisable for golden tests and the future Capsid designer. (Also matches what XPhage compiles well today.) |
 | D5 | Layout | Flexbox-style box model: `Orbit` = column, `OrbitH` = row, `Mesh` = grid; padding, gap, fixed size, `weight` (flex), fill, align, justify | One mental model, already familiar from the web/Compose, expressible in `weave()` modifiers. No constraint solver (Auto Layout style) — predictable, O(n), medium curve. |
@@ -67,7 +67,7 @@ Design constraints inherited from XPhage itself, non-negotiable:
                     │ Android/   │   │ Android/   │   │ (Stage 1,   │
                     │ Linux      │   │ Linux/Win  │   │  golden)    │
                     └────────────┘   └────────────┘   └─────────────┘
-                         Metal / D3D12 / WebGPU join the same RHI later.
+                         WebGPU joined the same RHI (P2); Metal / D3D12 later.
 ```
 
 Layer rules:
@@ -165,6 +165,17 @@ is to write a counter, the syntax has failed.
   software oracle on device/emulator.
 - **Stage 3 — Vulkan backend** behind the same RHI (Android/Linux),
   parity-tested the same way. Desktop window shell (Linux first).
+  Status (P2): Android swapchain backend implemented and
+  selectable (`backends/vulkan/`, `FUSION_BACKEND=vulkan`,
+  GLES3 default + loud fallback, all DL kinds 0-6, embedded
+  SPIR-V); host offscreen exact-pixel verified (SwiftShader)
+  and Android TU compile/link-verified for 3 ABIs.
+  On-device swapchain presentation is NOT yet proven; the
+  desktop window shell now exists (Linux/X11 + Vulkan,
+  `backends/desktop/`, offscreen + Xvfb window verified in
+  labelled blit-fallback on SwiftShader, swapchain on a real
+  GPU not yet proven) — see `backends/vulkan/README.md` and
+  `backends/desktop/README.md` for exact proof levels.
 - **Stage 4 — `.xui` compiler lowering** in the XPhage compiler:
   `fusion`/`Vision`/`Trigger`/`Orbit`/`weave`/`strand` parse and
   lower to the Stage 1 builder semantics; `flux` mutation re-renders.
@@ -173,7 +184,11 @@ is to write a counter, the syntax has failed.
 - **Stage 5 — text shaping** (D7): segmentation, bidi, complex-script
   shaping incl. Bangla, SDF glyph atlas. Until this lands, no claim
   of correct non-ASCII rendering.
-- **Stage 6 — Metal / D3D12 / WebGPU backends**, Capsid designer
+- **Stage 6 — Metal / D3D12 backends** (WebGPU landed early in P2:
+  `backends/webgpu/`, WGSL DL shader kinds 0-6, selectable in the
+  web demo with software fallback, headless Chromium exact-pixel
+  verified incl. the real widgets DL; rebuilt-wasm browser proof
+  pending a current LLVM compiler + wasi-sdk), Capsid designer
   integration, mobile build in Capsid (arrives together with a
   working Fusion, per project sequencing — no placeholder).
 
@@ -403,16 +418,15 @@ hold stands):
   asset with `Typeface.createFromAsset`, shaped runs carry the
   id in the DL seed + metrics key. Fallback chain formalised:
   registered font → system per-script font (Paint) → tofu.
-  Emoji via system fallback; alpha-only atlas means colour
-  emoji paint as monochrome silhouettes — RGBA colour-emoji
-  atlas is future work. No HarfBuzz embedded (P2).
+  Emoji via system fallback; colour emoji landed in Stage D
+  (RGBA atlas, below). No HarfBuzz embedded (P2).
 
 ## 4g. Audit Stage C: scroll physics + gestures + split + resources + persistence + a11y (2026-12-15, unreleased)
 
 P0-1 remainder / P1-1 / P1-2 / P1-3 / P1-5 / P1-7 / P1-8
 remainder / P1-9 implemented, test-verified (654/654 unit +
 57/57 flux, counter golden byte-identical, golden matrix
-byte-exact; Capsid APK 0.1.11-capsid-mobile versionCode 27
+byte-exact; Capsid APK 0.1.12-capsid-mobile versionCode 28
 built, signed and badging-verified; Fusion release hold
 stands, no release/tag):
 
@@ -493,14 +507,59 @@ stands, no release/tag):
 | P1-3 multi-touch recognisers | Done |
 | P1-4 clipboard/hardware keyboard | Done (Stage B) |
 | P1-5 multi-asset/resource cache | Done |
-| P1-6 font loading/fallback | Done subset (Stage B; colour emoji future) |
+| P1-6 font loading/fallback | Done subset (Stage B; colour emoji Stage D) |
 | P1-7 persistence/lifecycle | Done (phone restart proof pending) |
 | P1-8 counters/golden/perf gates | Done |
 | P1-9 TalkBack/a11y depth | Done (real TalkBack proof pending) |
 
+## 4h. Audit Stage D: invisible-Bangla fix + colour emoji (2026-12-15, unreleased)
+
+- **Root cause (phone report)**: Bangla typed into the Capsid
+  palette search field filtered ("No matches") but the white
+  field looked empty. Engine/glue proven correct on host
+  (light theme: composing + committed Bangla emit DL_TEXT in
+  dark `#171724` on white surface, inside the field clip).
+  The shell resolved the Java rasteriser with a JNI
+  signature declaring FIVE int params for a SIX-int method
+  (`renderRunAlpha`); `GetStaticMethodID` failed, the
+  exception was cleared, every shaped cluster returned no
+  atlas entry and sampled UV (0,0) = transparent. ASCII SDF
+  text, filtering and IME were unaffected — exactly the
+  reported symptom. Fix: correct signature
+  (`renderRunRgba`, `(Ljava/lang/String;FIIIIII)[B`), loud
+  one-time log if the bridge is ever missing, and a
+  `tests/run_tests.sh` contract check that derives both
+  text-bridge JNI signatures from the Java declarations.
+  Engine regression tests cover the light-theme search
+  field composing/committed DL_TEXT colour + clip.
+- **Colour emoji (P2 smallest real step)**: packed shaped
+  atlas R8 → premultiplied RGBA8 (2048x1024, same shelf/LRU
+  packing, bound once). Java rasterises at natural size;
+  monochrome clusters are white and the shader tints them
+  with the DL colour, saturated colour-emoji RGB is kept
+  (saturation smoothstep; grey/white emoji parts take the
+  tint — stated limit). Engine segmentation now keeps emoji
+  sequences whole (skin-tone modifiers, VS16, keycap,
+  regional-indicator flag pairs, ZWJ) so Paint/HarfBuzz
+  forms the single colour glyph; `fusion_cluster_count`
+  steps by `fusion_cluster_end` so count/caret/paint agree
+  by construction. DL capability bit 64
+  (`FUSION_DL_CAP_COLOR_TEXT`, additive; version stays 2).
+- **HarfBuzz honesty**: shaping is still the platform
+  shell's (Android Paint = HarfBuzz/Minikin + FreeType).
+  HarfBuzz is NOT embedded in the engine and is not claimed;
+  embedding is for desktop/web shells with no platform
+  shaper to borrow. Phone proof of the fixed bridge + colour
+  emoji pending the next APK (no APK/push/release in this
+  stage; Fusion release hold stands).
+
 Honest remaining (P2/P3/future): HarfBuzz shaping inside the
-engine (platform shell shapes today), Vulkan swapchain,
-WebGPU, desktop/Metal/D3D12/iOS backends, colour emoji
-(RGBA atlas), compiler `.xui` `.key`/Split lowering, and
-phone proof for TalkBack, persistence restart, fling/pinch/
-split feel, keyboard header pan and the packed atlas.
+engine (platform shell shapes today; desktop kind-6
+rasterisation not wired yet), Vulkan on-device swapchain
+proof, desktop swapchain proof on a real GPU + Wayland,
+WebGPU rebuilt-wasm/real-browser proof, Metal/D3D12/iOS
+backends, compiler `.xui`
+`.key`/Split lowering, and phone proof for TalkBack,
+persistence restart, fling/pinch/split feel, keyboard header
+pan, the packed atlas, the fixed shaped-text bridge and
+colour emoji.

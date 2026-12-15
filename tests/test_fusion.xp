@@ -3837,6 +3837,107 @@ pulse main() -> int {
         fusion_a11y_set_value(e77, slider77, 18), 1)
     check_eq("a11y slider value set", fusion_slider_value(e77, slider77), 18)
 
+    // ---- Stage D P2: Bangla search field + colour emoji ----
+    // Regression (phone report 2026-12-15): Bangla typed into
+    // the Capsid palette search field filtered ("No matches")
+    // but the white field looked empty. Engine side proven
+    // here: light theme, composing preedit AND committed text
+    // both emit DL_TEXT clusters in dark th_text on the white
+    // surface, inside the field clip. The actual root cause
+    // was shell-side (JNI signature declared 5 int params for
+    // a 6-int Java method, so the shaped-text bridge lookup
+    // failed and every cluster sampled UV 0,0 = transparent);
+    // tests/run_tests.sh derives that signature from the Java
+    // declaration so it cannot drift again.
+    shadow e80 = fusion_new(360, 800)
+    fusion_theme_light(e80)
+    atom root80 = fusion_orbit(e80)
+    weave_padding(e80, root80, 20, 24)
+    weave_gap(e80, root80, 14)
+    atom title80 = fusion_vision(e80, "Command Palette")
+    fusion_add(e80, root80, title80)
+    atom field80 = fusion_search_field(e80, "Search commands...", 42)
+    weave_fill_width(e80, field80)
+    fusion_add(e80, root80, field80)
+    fusion_set_root(e80, root80)
+    weave_theme_role(e80, field80, FUSION_THEME_SURFACE)
+    e80.fg[field80] = e80.th_text
+    e80.focus = field80
+    check_eq("bangla search field bg is white surface",
+        e80.bg[field80], fusion_color("#FFFFFF"))
+    check_eq("bangla search field fg is dark text",
+        e80.fg[field80], fusion_color("#171724"))
+    fusion_ime_begin(e80)
+    fusion_ime_update(e80, "বাংলা")
+    fusion_render_dl(e80, fusion_color("#F6F6FB"))
+    shadow comp80 = 0
+    shadow comp_dark80 = 1
+    shadow comp_clip80 = 1
+    shadow di80 = 0
+    while di80 < e80.dl_kind.len() {
+        if e80.dl_kind[di80] == FUSION_DL_TEXT {
+            comp80 = comp80 + 1
+            if e80.dl_color[di80] != fusion_color("#171724") {
+                comp_dark80 = 0
+            }
+            if e80.dl_x[di80] < e80.dl_clip_x[di80] {
+                comp_clip80 = 0
+            }
+            if e80.dl_x[di80] + e80.dl_w[di80] >
+                    e80.dl_clip_x[di80] + e80.dl_clip_w[di80] {
+                comp_clip80 = 0
+            }
+            if e80.dl_y[di80] < e80.y[field80] { comp_clip80 = 0 }
+            if e80.dl_y[di80] + e80.dl_h[di80] >
+                    e80.y[field80] + e80.h[field80] {
+                comp_clip80 = 0
+            }
+        }
+        di80 += 1
+    }
+    check_eq("bangla composing dl clusters", comp80, 2)
+    check("bangla composing dark on white", comp_dark80 == 1)
+    check("bangla composing inside field clip", comp_clip80 == 1)
+    fusion_ime_set_text(e80, "বাংলা", 15)
+    fusion_render_dl(e80, fusion_color("#F6F6FB"))
+    check("bangla committed query in field",
+        fusion_text_field_value(e80, field80) == "বাংলা")
+    check_eq("bangla committed dl clusters",
+        fusion_dl_text_count(e80), 2)
+    // Colour emoji P2: sequence parts form ONE cluster so the
+    // platform shaper receives the whole sequence (skin tone,
+    // VS16 heart, keycap, flag pair, ZWJ family), and the DL
+    // capability bit advertises the RGBA atlas.
+    check_eq("emoji skin tone one cluster",
+        fusion_cluster_count("👍🏽"), 1)
+    check_eq("emoji vs16 heart one cluster",
+        fusion_cluster_count("❤️"), 1)
+    check_eq("emoji keycap one cluster",
+        fusion_cluster_count("1️⃣"), 1)
+    check_eq("emoji flag pair one cluster",
+        fusion_cluster_count("🇧🇩"), 1)
+    check_eq("emoji two flags two clusters",
+        fusion_cluster_count("🇧🇩🇧🇩"), 2)
+    check_eq("emoji zwj sequence one cluster",
+        fusion_cluster_count("👨‍👩‍👧"), 1)
+    check_eq("emoji cluster bytes whole sequence",
+        fusion_cluster_end("👍🏽x", 0), "👍🏽".len())
+    check("dl cap colour text bit",
+        fusion_dl_capabilities() % 128 >= 64)
+    fusion_set_text_field_value(e80, field80, "👍🏽")
+    fusion_render_dl(e80, fusion_color("#F6F6FB"))
+    check_eq("emoji dl one shaped cluster",
+        fusion_dl_text_count(e80), 1)
+    shadow emoji80 = ""
+    shadow ei80 = 0
+    while ei80 < e80.dl_kind.len() {
+        if e80.dl_kind[ei80] == FUSION_DL_TEXT {
+            emoji80 = e80.dl_text[ei80]
+        }
+        ei80 += 1
+    }
+    check("emoji dl text is whole sequence", emoji80 == "👍🏽")
+
     // ---- Stage C P1-8: golden matrix + perf budgets ----
     // Per-widget/theme oracle scenes written for byte-exact
     // comparison in tests/run_tests.sh (tests/golden/).

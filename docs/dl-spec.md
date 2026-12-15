@@ -2,9 +2,19 @@
 
 Version: **2** (`FUSION_DL_VERSION` in
 `src/aeoncorex/fusion/core/core.xp`). Android GLES3 is the
-reference shell; the software rasteriser is the golden oracle.
+reference shell; the Vulkan backend (`backends/vulkan/`,
+selectable, GLES3 fallback), the WebGPU backend
+(`backends/webgpu/`, selectable in the web demo, software
+fallback) and the Linux desktop shell (`backends/desktop/`,
+X11 + Vulkan, blit fallback) consume the identical list and
+vertex layout (portable builder:
+`backends/common/fusion_dl_vertex.hpp`, mirrored in JS);
+the software rasteriser is the golden oracle.
 Mac/Windows/iOS shells are future roadmap — Android is the
-current focus.
+current focus. Proof levels per shell live in each backend
+README; a shell that cannot honour a kind/capability must
+say so loudly (desktop kind 6 currently logs and paints
+nothing; WebGPU kind 6 shapes via the browser text stack).
 
 ## Contract
 
@@ -59,23 +69,42 @@ measure requests:
    with the painted glyphs. Cache is LRU-bounded (1024).
 
 Shaped bitmaps live in ONE packed dynamic atlas per shell
-(Android: 2048x1024 R8, shelf packing, free-rect reuse, LRU
-eviction, 1024-entry budget), bound once per frame regardless
-of shaped-command count; the shell logs shaped commands /
-atlas binds / entries / metrics cache+pending per frame-timing
-line. Fallback chain: registered asset font → system
-per-script font (Paint fallback: Bengali/CJK/Arabic/emoji) →
-.notdef; the oracle renders tofu. The atlas is alpha-only, so
-colour emoji paint as monochrome silhouettes in the text
-colour — an RGBA colour-emoji atlas is future work, stated
-not claimed.
+(Android: 2048x1024 premultiplied RGBA8 since P2, shelf
+packing, free-rect reuse, LRU eviction, 1024-entry budget),
+bound once per frame regardless of shaped-command count; the
+shell logs shaped commands / atlas binds / entries / metrics
+cache+pending per frame-timing line. Fallback chain:
+registered asset font → system per-script font (Paint
+fallback: Bengali/CJK/Arabic/emoji) → .notdef; the oracle
+renders tofu. Monochrome clusters rasterise white and the
+shell tints them with the DL colour; colour emoji keep their
+saturated RGB and paint in colour (saturation test in the
+shader; grey/white emoji parts take the tint — stated
+limit). Emoji sequences (skin tone, VS16, keycap, flag pair,
+ZWJ) are segmented as ONE cluster by the engine so the
+platform shaper receives the whole sequence.
+
+Shaping itself is the platform shell's (Android Paint =
+HarfBuzz/Minikin + FreeType). HarfBuzz is NOT embedded in the
+engine; embedding it is the P2 item for desktop/web shells
+that have no platform shaper to borrow, and is not claimed
+until it is actually linked and verified.
+
+JNI contract (Android): the shell resolves the Java
+rasteriser by name + JNI signature; a signature mismatch
+must fail loudly in the log, never silently drop shaped
+text (2026-12-15 invisible-Bangla regression: 5-int signature
+declared for a 6-int method). `tests/run_tests.sh` derives
+the signatures from the Java declarations and compares.
 
 ## Capabilities
 
 `fusion_dl_capabilities()` bitmask: shaped text (1), image (2),
 shadow (4), transform (8), measured text (16), packed atlas
-(32). A shell that cannot honour a set bit must fail loudly,
-not silently drop commands.
+(32), colour shaped text / RGBA atlas (64, additive in P2 —
+kind/seed semantics unchanged, version stays 2). A shell
+that cannot honour a set bit must fail loudly, not silently
+drop commands.
 
 ## Counters (acceptance harness)
 

@@ -173,11 +173,21 @@ static const char *FRAG_SRC =
     "    float t = clamp(1.0 - d / max(v_misc.z, 1.0), 0.0, 1.0);\n"
     "    aa = t * t * (3.0 - 2.0 * t);\n"
     "    if (aa < 0.004) discard;\n"
-    "  } else if (v_misc.y > 5.5) {\n" /* shaped cluster: packed atlas alpha */
+    "  } else if (v_misc.y > 5.5) {\n" /* shaped cluster: packed RGBA atlas (P2 colour emoji) */
     "    vec2 frac = clamp((p - v_rect.xy) / v_rect.zw, 0.0, 1.0);\n"
     "    vec2 uv = mix(v_uv.xy, v_uv.zw, frac);\n"
-    "    col.a *= texture(u_text, uv).r;\n"
-    "    if (col.a < 0.004) discard;\n"
+    /* Atlas texels are premultiplied RGBA. Monochrome clusters
+     * rasterise white (unpremultiplied rgb = white, saturation
+     * ~0) and take the DL text colour; colour emoji carry
+     * saturated RGB and keep it. Grey/white emoji parts take
+     * the tint -- stated limit of the saturation test. */
+    "    vec4 tex = texture(u_text, uv);\n"
+    "    if (tex.a < 0.004) discard;\n"
+    "    vec3 rgb = clamp(tex.rgb / max(tex.a, 0.004), 0.0, 1.0);\n"
+    "    float sat = max(rgb.r, max(rgb.g, rgb.b))\n"
+    "              - min(rgb.r, min(rgb.g, rgb.b));\n"
+    "    col.rgb = mix(col.rgb, rgb, smoothstep(0.06, 0.18, sat));\n"
+    "    col.a *= tex.a;\n"
     "  } else if (v_misc.y > 4.5) {\n" /* decoded image texture, v_color = hue tint */
     "    vec2 uv = clamp((p - v_rect.xy) / v_rect.zw, 0.0, 1.0);\n"
     "    vec4 tex = texture(u_image, uv);\n"
@@ -211,12 +221,14 @@ struct Shell {
     long long image_tex_bytes = 0;
     static const long long IMAGE_TEX_BUDGET = 67108864LL;
     GLint u_res = -1, u_scale = -1, u_offset_y = -1, u_logical_h = -1, u_atlas = -1, u_image = -1, u_text = -1;
-    /* Packed dynamic shaped-glyph atlas (P0-3): ONE texture,
-     * shelf-packed cluster bitmaps rasterised by Java Paint
-     * (HarfBuzz shaping + FreeType) at natural size, LRU
-     * eviction with a free-rect list under an entry budget.
-     * All shaped text in a frame binds this texture once.
-     * Cleared on new GL context. */
+    /* Packed dynamic shaped-glyph atlas (P0-3, RGBA since
+     * P2): ONE texture, shelf-packed premultiplied-RGBA
+     * cluster bitmaps rasterised by Java Paint (HarfBuzz
+     * shaping + FreeType) at natural size, LRU eviction with
+     * a free-rect list under an entry budget. Colour emoji
+     * keep their RGB; monochrome clusters are white and the
+     * shader tints them. All shaped text in a frame binds
+     * this texture once. Cleared on new GL context. */
     GLuint text_atlas = 0;
     static const int TEXT_ATLAS_W = 2048;
     static const int TEXT_ATLAS_H = 1024;
@@ -258,6 +270,17 @@ struct Shell {
      * uses it as a negative u_offset_y; the scene itself is
      * never rebuilt or relaid out for the keyboard. */
     std::atomic<int> pan_px{0};
+    /* Vulkan backend (backends/vulkan, selectable, GLES3 is
+     * the default + fallback): when true, shaped-cluster
+     * rasterisation queues RGBA subimage uploads here instead
+     * of touching GL, and the Vulkan shell drains them into
+     * its packed atlas texture before presenting. */
+    bool vulkan_mode = false;
+    struct TextUpload {
+        int x, y, w, h;
+        std::vector<unsigned char> rgba;
+    };
+    std::vector<TextUpload> text_uploads;
 };
 
 
@@ -401,7 +424,7 @@ static void shell_build_scenes(Shell *s) {
      * per glyph (2 per logical px, spread +-1.5px), linear
      * filtering + shader smoothstep = crisp text at phone
      * scale. */
-    if (!s->atlas) {
+    if (!s->atlas && !s->vulkan_mode) {
         const int AW = 16 * 40, AH = 4 * 6 * 48;
         std::vector<unsigned char> tex(AW * AH, 0);
         for (int face = 0; face < 4; face++)
@@ -458,6 +481,7 @@ static void shell_text_style(long long seed, int *milli, int *weight,
 }
 
 static bool shell_ensure_text_atlas(Shell *s) {
+    if (s->vulkan_mode) return true; /* Vulkan shell owns its atlas */
     if (s->text_atlas) return true;
     glGenTextures(1, &s->text_atlas);
     glBindTexture(GL_TEXTURE_2D, s->text_atlas);
@@ -467,11 +491,11 @@ static bool shell_ensure_text_atlas(Shell *s) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     std::vector<unsigned char> zeros(
-        (size_t)Shell::TEXT_ATLAS_W * Shell::TEXT_ATLAS_H, 0);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, Shell::TEXT_ATLAS_W,
-                 Shell::TEXT_ATLAS_H, 0, GL_RED, GL_UNSIGNED_BYTE,
+        (size_t)Shell::TEXT_ATLAS_W * Shell::TEXT_ATLAS_H * 4, 0);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, Shell::TEXT_ATLAS_W,
+                 Shell::TEXT_ATLAS_H, 0, GL_RGBA, GL_UNSIGNED_BYTE,
                  zeros.data());
-    LOGI("packed shaped atlas created: %dx%d",
+    LOGI("packed shaped RGBA atlas created: %dx%d",
          Shell::TEXT_ATLAS_W, Shell::TEXT_ATLAS_H);
     return true;
 }
@@ -537,8 +561,19 @@ static const Shell::TextEntry *shell_text_entry(
         return &it->second;
     }
     if (!g_gl_env || !g_activity_class || !g_render_cluster ||
-        !g_measure_run)
+        !g_measure_run) {
+        /* Never silent: a missing bridge method once made all
+         * shaped text invisible (wrong JNI signature, phone
+         * report 2026-12-15). Log once, loudly. */
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            LOGE("shaped text bridge missing (render=%p measure=%p): "
+                 "non-ASCII text will not paint",
+                 (void *)g_render_cluster, (void *)g_measure_run);
+        }
         return nullptr;
+    }
     float text_size_px = 16.0f * (milli / 1000.0f) * s->scale;
     jstring jtext = jni_from_utf8(g_gl_env, cluster);
     jintArray metrics = (jintArray)g_gl_env->CallStaticObjectMethod(
@@ -561,19 +596,19 @@ static const Shell::TextEntry *shell_text_entry(
     int h = (int)(ascent_px + descent_px + 0.999f) + pad * 2;
     if (w < 4) w = 4;
     if (h < 4) h = 4;
-    jbyteArray alpha = (jbyteArray)g_gl_env->CallStaticObjectMethod(
+    jbyteArray rgba = (jbyteArray)g_gl_env->CallStaticObjectMethod(
         g_activity_class, g_render_cluster, jtext, text_size_px,
         weight, family, font_id, w, h, pad);
     g_gl_env->DeleteLocalRef(jtext);
-    if (!alpha || g_gl_env->ExceptionCheck()) {
+    if (!rgba || g_gl_env->ExceptionCheck()) {
         if (g_gl_env->ExceptionCheck()) g_gl_env->ExceptionClear();
         LOGE("shaped cluster rasterise failed");
         return nullptr;
     }
-    std::vector<unsigned char> tex((size_t)w * h, 0);
-    g_gl_env->GetByteArrayRegion(alpha, 0, (jsize)tex.size(),
+    std::vector<unsigned char> tex((size_t)w * h * 4, 0);
+    g_gl_env->GetByteArrayRegion(rgba, 0, (jsize)tex.size(),
                                  (jbyte *)tex.data());
-    g_gl_env->DeleteLocalRef(alpha);
+    g_gl_env->DeleteLocalRef(rgba);
     if (!shell_ensure_text_atlas(s)) return nullptr;
     int ox = 0, oy = 0;
     if (!shell_atlas_alloc(s, w, h, &ox, &oy)) {
@@ -581,11 +616,16 @@ static const Shell::TextEntry *shell_text_entry(
              s->text_entries.size());
         return nullptr;
     }
-    glActiveTexture(GL_TEXTURE2);
-    glBindTexture(GL_TEXTURE_2D, s->text_atlas);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, ox, oy, w, h, GL_RED,
-                    GL_UNSIGNED_BYTE, tex.data());
+    if (s->vulkan_mode) {
+        s->text_uploads.push_back(
+            Shell::TextUpload{ox, oy, w, h, tex});
+    } else {
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_2D, s->text_atlas);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, ox, oy, w, h, GL_RGBA,
+                        GL_UNSIGNED_BYTE, tex.data());
+    }
     /* Entry budget: evict LRU beyond the cap. */
     while (s->text_entries.size() >= Shell::TEXT_ATLAS_MAX_ENTRIES) {
         auto lru = s->text_entries.begin();
@@ -728,18 +768,18 @@ static GLuint shell_image_texture(Shell *s, Fusion &e,
     return entry.tex;
 }
 
-/* Display list -> GPU draw calls: segmented draws split only
- * where the image texture changes (painter order preserved);
- * shaped text samples the packed atlas (bound once). */
-static void shell_draw_dl(Shell *s, Fusion &e, float offset_y) {
-    // DL contract v2 (docs/dl-spec.md): refuse unknown versions
-    // loudly instead of guessing at kind numbers.
+/* Display list -> GPU vertices, shared by the GLES3 and
+ * Vulkan backends (identical GpuVert layout): one quad per
+ * command plus the per-command image seed (-4 = none) the
+ * segmented draw splits on. Returns false on DL version
+ * mismatch (refuse loudly, never guess kind numbers). */
+static bool shell_build_verts(Shell *s, Fusion &e,
+                              std::vector<GpuVert> &verts,
+                              std::vector<long long> &cmd_image_seed) {
     if (FUSION_DL_VERSION != 2) {
         LOGE("unsupported DL version %lld (shell implements 2)", (long long)FUSION_DL_VERSION);
-        return;
+        return false;
     }
-    std::vector<GpuVert> verts;
-    std::vector<long long> cmd_image_seed;
     size_t n = e.dl_kind.size();
     verts.reserve(n * 6);
     cmd_image_seed.reserve(n);
@@ -806,6 +846,16 @@ static void shell_draw_dl(Shell *s, Fusion &e, float offset_y) {
         cmd_image_seed.push_back(
             e.dl_kind[i] == 5 ? e.dl_seed[i] : (-4LL));
     }
+    return true;
+}
+
+/* GLES3 draw: segmented draws split only where the image
+ * texture changes (painter order preserved); shaped text
+ * samples the packed atlas (bound once). */
+static void shell_draw_dl(Shell *s, Fusion &e, float offset_y) {
+    std::vector<GpuVert> verts;
+    std::vector<long long> cmd_image_seed;
+    if (!shell_build_verts(s, e, verts, cmd_image_seed)) return;
     glUseProgram(s->program);
     glUniform2f(s->u_res, (float)s->width, (float)s->height);
     glUniform1f(s->u_scale, s->scale);
@@ -821,7 +871,7 @@ static void shell_draw_dl(Shell *s, Fusion &e, float offset_y) {
     glUniform1i(s->u_text, 2);
     s->text_binds_last = 1;
     s->text_cmds_last = 0;
-    for (size_t i = 0; i < n; i++)
+    for (size_t i = 0; i < e.dl_kind.size(); i++)
         if (e.dl_kind[i] == 6) s->text_cmds_last++;
     glActiveTexture(GL_TEXTURE0);
     glBindBuffer(GL_ARRAY_BUFFER, s->vbo);
@@ -883,9 +933,12 @@ static void shell_draw_dl(Shell *s, Fusion &e, float offset_y) {
     }
 }
 
-static void shell_draw(Shell *s) {
+/* Advance one frame (timing, bridge queue, engine frame,
+ * metrics, hooks, snapshots) shared by both backends.
+ * Returns false when there is nothing to present. */
+static bool shell_advance_frame(Shell *s, float *offset_y_out) {
     if (!s->has_window || s->width <= 0 || s->height <= 0
-            || !s->program) return;
+            || (!s->vulkan_mode && !s->program)) return false;
     if (!s->engine_built) shell_build_scenes(s);
 
     double now = now_seconds();
@@ -1037,11 +1090,17 @@ static void shell_draw(Shell *s) {
         g_field_focused = app_field_focused(*s->engine) != 0;
     }
 
+    *offset_y_out = -(float)s->pan_px.load() / s->scale;
+    return true;
+}
+
+static void shell_draw(Shell *s) {
+    float offset_y = 0;
+    if (!shell_advance_frame(s, &offset_y)) return;
     glViewport(0, 0, s->width, s->height);
     glClearColor(0.05f, 0.05f, 0.10f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
-    shell_draw_dl(s, *s->engine,
-                  -(float)s->pan_px.load() / s->scale);
+    shell_draw_dl(s, *s->engine, offset_y);
     /* GLSurfaceView swaps buffers after onDrawFrame. */
 }
 
@@ -1119,6 +1178,10 @@ static jstring jni_from_utf8(JNIEnv *env, const std::string &utf8) {
     return env->NewString(out.data(), (jsize)out.size());
 }
 
+/* Resolve the Java text-run bridge methods once (shared by
+ * the GLES3 and Vulkan frame entries). */
+static void shell_ensure_bridge_methods(JNIEnv *env, jobject thiz);
+
 extern "C" {
 
 JNIEXPORT void JNICALL
@@ -1154,22 +1217,34 @@ JNIEXPORT void JNICALL
 Java_org_aeoncorex_fusionui_FusionActivity_nativeDrawFrame(
     JNIEnv *env, jobject thiz) {
     g_gl_env = env;
+    shell_ensure_bridge_methods(env, thiz);
+    shell_draw(&g_shell);
+    g_gl_env = nullptr;
+}
+
+static void shell_ensure_bridge_methods(JNIEnv *env, jobject thiz) {
     if (!g_activity_class) {
         jclass cls = env->GetObjectClass(thiz);
         g_activity_class = (jclass)env->NewGlobalRef(cls);
+        /* SIX int params (weight, family, fontId, w, h, pad).
+         * Stage B declared five: lookup failed, the exception
+         * was cleared below, and every shaped cluster painted
+         * transparent (invisible Bangla search text, phone
+         * report 2026-12-15). run_tests.sh derives this
+         * signature from the Java declaration and compares. */
         g_render_cluster = env->GetStaticMethodID(
-            g_activity_class, "renderRunAlpha",
-            "(Ljava/lang/String;FIIIII)[B");
+            g_activity_class, "renderRunRgba",
+            "(Ljava/lang/String;FIIIIII)[B");
         g_measure_run = env->GetStaticMethodID(
             g_activity_class, "measureRun",
             "(Ljava/lang/String;FIII)[I");
         if (!g_render_cluster || !g_measure_run) {
             env->ExceptionClear();
-            LOGE("text-run bridge methods not found");
+            LOGE("text-run bridge methods not found "
+                 "(render=%p measure=%p): shaped text disabled",
+                 (void *)g_render_cluster, (void *)g_measure_run);
         }
     }
-    shell_draw(&g_shell);
-    g_gl_env = nullptr;
 }
 
 JNIEXPORT void JNICALL

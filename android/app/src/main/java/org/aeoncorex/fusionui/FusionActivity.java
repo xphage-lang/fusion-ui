@@ -19,6 +19,8 @@ import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
 import android.view.Gravity;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.WindowInsets;
@@ -32,6 +34,7 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.Toast;
 
 import javax.microedition.khronos.egl.EGLConfig;
 import javax.microedition.khronos.opengles.GL10;
@@ -110,6 +113,15 @@ public class FusionActivity extends Activity {
                                         float x, float y);
     private native void nativeStoreProvide(String blob);
     private native void nativeLifecycle(int event);
+    // Vulkan backend (backends/vulkan): only present in
+    // FUSION_BACKEND=vulkan builds. Calling them in a GLES3
+    // build throws UnsatisfiedLinkError, caught as the loud
+    // fallback signal. Return false = fall back to GLES3.
+    private native boolean nativeVulkanStart(
+            android.view.Surface surface, int w, int h);
+    private native void nativeVulkanResize(int w, int h);
+    private native boolean nativeVulkanDrawFrame();
+    private native void nativeVulkanStop();
 
     // ------------------------------------------------ text-run contract (P0-3/P1-6)
     // The shell is the shaper: Android Paint (HarfBuzz/Minikin +
@@ -122,10 +134,12 @@ public class FusionActivity extends Activity {
     // Fallback chain (P1-6): registered asset font (fontId > 0,
     // Typeface.createFromAsset) -> system per-script font via
     // Paint's own fallback (Noto Bengali / CJK / Arabic / emoji)
-    // -> .notdef. Emoji: the packed atlas is alpha-only, so a
-    // colour emoji paints as a monochrome silhouette in the text
-    // colour; a colour (RGBA) atlas is the documented next step,
-    // not silently claimed here.
+    // -> .notdef. Emoji (P2): the packed atlas is RGBA
+    // (premultiplied). Monochrome clusters rasterise white, so
+    // the shader tints them with the DL text colour; colour
+    // emoji keep their own saturated RGB and paint in colour.
+    // Grey/white parts of an emoji still take the text tint --
+    // stated limit of the saturation test in the shader.
     private static final Map<Integer, Typeface> registeredFonts =
             new HashMap<>();
     private static FusionActivity instance;
@@ -189,17 +203,30 @@ public class FusionActivity extends Activity {
     }
 
     /**
-     * Rasterise one shaped cluster into a w*h alpha bitmap at
-     * natural size: baseline at -ascent + padPx, pen at padPx.
-     * w/h come from the measured advance/metrics plus pad, so
-     * glyphs are never scaled horizontally.
+     * Rasterise one shaped cluster into a w*h premultiplied
+     * RGBA bitmap at natural size: baseline at -ascent + padPx,
+     * pen at padPx. w/h come from the measured advance/metrics
+     * plus pad, so glyphs are never scaled horizontally.
+     * Monochrome text paints white (premultiplied rgb = alpha,
+     * shader tints it); colour emoji ignore the paint colour
+     * and keep their own RGB. Premultiplied storage keeps
+     * linear filtering fringe-free; the shader unpremultiplies.
+     *
+     * JNI contract: the shell looks this up as
+     * (Ljava/lang/String;FIIIIII)[B -- SIX int params. The
+     * Stage B signature declared five, GetStaticMethodID
+     * failed silently, every shaped cluster got UV (0,0) and
+     * Bangla typed into the Capsid search field was invisible
+     * while the query still filtered (phone report
+     * 2026-12-15). tests/run_tests.sh now derives the JNI
+     * signature from this declaration and compares.
      */
-    public static byte[] renderRunAlpha(String text,
-                                        float textSizePx,
-                                        int weight, int family,
-                                        int fontId, int w, int h,
-                                        int padPx) {
-        byte[] out = new byte[Math.max(0, w * h)];
+    public static byte[] renderRunRgba(String text,
+                                       float textSizePx,
+                                       int weight, int family,
+                                       int fontId, int w, int h,
+                                       int padPx) {
+        byte[] out = new byte[Math.max(0, w * h * 4)];
         if (w <= 0 || h <= 0 || text == null || text.isEmpty()) {
             return out;
         }
@@ -212,7 +239,12 @@ public class FusionActivity extends Activity {
         int[] px = new int[w * h];
         bmp.getPixels(px, 0, w, 0, 0, w, h);
         for (int i = 0; i < px.length; i++) {
-            out[i] = (byte) (px[i] >>> 24);
+            int a = px[i] >>> 24;
+            int o = i * 4;
+            out[o] = (byte) ((((px[i] >> 16) & 255) * a) / 255);
+            out[o + 1] = (byte) ((((px[i] >> 8) & 255) * a) / 255);
+            out[o + 2] = (byte) (((px[i] & 255) * a) / 255);
+            out[o + 3] = (byte) a;
         }
         bmp.recycle();
         return out;
@@ -228,6 +260,11 @@ public class FusionActivity extends Activity {
 
     private EditText editor;
     private GLSurfaceView glView;
+    private SurfaceView vkView;
+    private Thread vkThread;
+    private volatile boolean vkRunning;
+    private volatile boolean vkPaused;
+    private boolean vulkanRequested;
     private FrameLayout root;
     private boolean syncingEditor;
     private boolean imeShown;
@@ -301,29 +338,24 @@ public class FusionActivity extends Activity {
         root.setBackgroundColor(Color.rgb(13, 13, 26));
         root.setContentDescription("Fusion UI");
 
-        glView = new GLSurfaceView(this);
-        glView.setEGLContextClientVersion(3);
-        glView.setRenderer(new GLSurfaceView.Renderer() {
-            @Override public void onSurfaceCreated(
-                    GL10 gl, EGLConfig config) {
-                nativeSurfaceCreated();
-            }
-            @Override public void onSurfaceChanged(
-                    GL10 gl, int w, int h) {
-                nativeSurfaceChanged(w, h);
-            }
-            @Override public void onDrawFrame(GL10 gl) {
-                nativeDrawFrame();
-            }
-        });
-        glView.setRenderMode(GLSurfaceView.RENDERMODE_CONTINUOUSLY);
-        glView.setOnTouchListener((v, ev) -> {
-            dispatchTouch(ev, 0f, 0f);
-            return true;
-        });
-        root.addView(glView, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT));
+        // Backend selection: GLES3 is the default and the
+        // fallback. Vulkan only when the build stamps
+        // meta-data org.aeoncorex.fusionui.BACKEND=vulkan
+        // (build-apk.sh FUSION_BACKEND=vulkan) or an intent
+        // extra fusion_backend=vulkan asks for it (then a
+        // GLES3 build falls back loudly, see startVulkan).
+        vulkanRequested = "vulkan".equals(backendName());
+        if (vulkanRequested) {
+            vkView = makeVulkanView();
+            root.addView(vkView, new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT));
+        } else {
+            glView = makeGlView();
+            root.addView(glView, new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT));
+        }
         setContentView(root);
 
         // Real EditText overlay + a11y + IME visibility,
@@ -340,6 +372,142 @@ public class FusionActivity extends Activity {
             catch (UnsatisfiedLinkError ignored) {}
         }
         handler.postDelayed(this::pollBridge, 150);
+    }
+
+
+    private String backendName() {
+        String extra = getIntent() != null
+                ? getIntent().getStringExtra("fusion_backend") : null;
+        if (extra != null && !extra.isEmpty()) return extra;
+        try {
+            android.content.pm.ApplicationInfo info =
+                    getPackageManager().getApplicationInfo(
+                            getPackageName(),
+                            android.content.pm.PackageManager
+                                    .GET_META_DATA);
+            if (info.metaData != null) {
+                String meta = info.metaData.getString(
+                        "org.aeoncorex.fusionui.BACKEND");
+                if (meta != null) return meta;
+            }
+        } catch (Exception ignored) {}
+        return "gles3";
+    }
+
+    private GLSurfaceView makeGlView() {
+        GLSurfaceView view = new GLSurfaceView(this);
+        view.setEGLContextClientVersion(3);
+        view.setRenderer(new GLSurfaceView.Renderer() {
+            @Override public void onSurfaceCreated(
+                    GL10 gl, EGLConfig config) {
+                nativeSurfaceCreated();
+            }
+            @Override public void onSurfaceChanged(
+                    GL10 gl, int w, int h) {
+                nativeSurfaceChanged(w, h);
+            }
+            @Override public void onDrawFrame(GL10 gl) {
+                nativeDrawFrame();
+            }
+        });
+        view.setRenderMode(GLSurfaceView.RENDERMODE_CONTINUOUSLY);
+        view.setOnTouchListener((v, ev) -> {
+            dispatchTouch(ev, 0f, 0f);
+            return true;
+        });
+        return view;
+    }
+
+    // Vulkan presentation: a plain SurfaceView + render
+    // thread driving the native swapchain. Any failure
+    // (no Vulkan device, no swapchain queue, GLES3-only
+    // build, present error) falls back to GLES3 LOUDLY:
+    // log + toast + view swap, never a black screen.
+    private SurfaceView makeVulkanView() {
+        SurfaceView view = new SurfaceView(this);
+        view.setOnTouchListener((v, ev) -> {
+            dispatchTouch(ev, 0f, 0f);
+            return true;
+        });
+        view.getHolder().addCallback(new SurfaceHolder.Callback() {
+            @Override public void surfaceCreated(SurfaceHolder holder) {
+                startVulkanThread(holder);
+            }
+            @Override public void surfaceChanged(
+                    SurfaceHolder holder, int format, int w, int h) {
+                try { nativeVulkanResize(w, h); }
+                catch (UnsatisfiedLinkError ignored) {}
+            }
+            @Override public void surfaceDestroyed(SurfaceHolder holder) {
+                stopVulkanThread();
+            }
+        });
+        return view;
+    }
+
+    private void startVulkanThread(SurfaceHolder holder) {
+        stopVulkanThread();
+        vkRunning = true;
+        vkThread = new Thread(() -> {
+            boolean ok = false;
+            try {
+                android.graphics.Rect frame = holder.getSurfaceFrame();
+                ok = nativeVulkanStart(holder.getSurface(),
+                        frame.width(), frame.height());
+                while (ok && vkRunning) {
+                    if (vkPaused) {
+                        Thread.sleep(50);
+                        continue;
+                    }
+                    ok = nativeVulkanDrawFrame();
+                }
+            } catch (UnsatisfiedLinkError e) {
+                Log.e("FusionUI", "Vulkan backend not in this build", e);
+                ok = false;
+            } catch (InterruptedException ignored) {
+                return;
+            }
+            if (!ok && vkRunning) {
+                Log.e("FusionUI",
+                        "Vulkan failed; falling back to GLES3");
+                handler.post(this::fallbackToGles);
+            }
+        }, "fusion-vulkan");
+        vkThread.start();
+    }
+
+    private void stopVulkanThread() {
+        vkRunning = false;
+        if (vkThread != null) {
+            try { vkThread.join(2000); }
+            catch (InterruptedException ignored) {}
+            vkThread = null;
+        }
+        try { nativeVulkanStop(); }
+        catch (UnsatisfiedLinkError ignored) {}
+    }
+
+    private void fallbackToGles() {
+        if (glView != null) return;
+        Toast.makeText(this,
+                "Vulkan unavailable, using OpenGL ES 3",
+                Toast.LENGTH_LONG).show();
+        stopVulkanThread();
+        glView = makeGlView();
+        if (vkView != null) {
+            int index = root.indexOfChild(vkView);
+            root.removeView(vkView);
+            vkView = null;
+            root.addView(glView, index,
+                    new FrameLayout.LayoutParams(
+                            FrameLayout.LayoutParams.MATCH_PARENT,
+                            FrameLayout.LayoutParams.MATCH_PARENT));
+        } else {
+            root.addView(glView, 0, new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT));
+        }
+        glView.onResume();
     }
 
     // Multi-touch dispatch (P1-3): every pointer is forwarded
@@ -435,6 +603,7 @@ public class FusionActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        vkPaused = false;
         if (glView != null) glView.onResume();
         try { nativeLifecycle(1); }
         catch (UnsatisfiedLinkError ignored) {}
@@ -443,6 +612,7 @@ public class FusionActivity extends Activity {
     @Override protected void onPause() {
         try { nativeLifecycle(0); }
         catch (UnsatisfiedLinkError ignored) {}
+        vkPaused = true;
         if (glView != null) glView.onPause();
         super.onPause();
     }

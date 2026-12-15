@@ -1361,6 +1361,15 @@ pulse fusion_is_combining(cp: int) -> int {
     if cp >= 2304 { if cp <= 2307 { return 1 } }
     if cp == 2364 { return 1 }
     if cp >= 2366 { if cp <= 2383 { return 1 } }
+    // Emoji sequence parts (P2): skin-tone modifiers
+    // U+1F3FB..U+1F3FF, variation selector U+FE0F and the
+    // combining enclosing keycap U+20E3 never start a
+    // cluster, so the whole sequence reaches the platform
+    // shaper as ONE DL_TEXT cluster and Paint/HarfBuzz can
+    // form the single colour glyph.
+    if cp >= 127995 { if cp <= 127999 { return 1 } }
+    if cp == 65039 { return 1 }
+    if cp == 8419 { return 1 }
     return 0
 }
 
@@ -1372,25 +1381,16 @@ pulse fusion_is_virama(cp: int) -> int {
 }
 
 // Grapheme-cluster count: base + combining marks + virama-linked
-// consonants + ZWJ sequences count once. ASCII text = byte length.
+// consonants + ZWJ sequences + emoji modifiers/flags count
+// once. ASCII text = byte length. Stepping by
+// fusion_cluster_end keeps the count in exact agreement with
+// paint/caret segmentation by construction.
 pulse fusion_cluster_count(text: str) -> int {
     shadow count = 0
     shadow i = 0
-    shadow join_next = 0
     while i < text.len() {
-        atom cp = fusion_utf8_cp(text, i)
-        if fusion_is_combining(cp) == 1 {
-            if count == 0 { count = 1 }
-        } else {
-            if join_next == 1 {
-                join_next = 0
-            } else {
-                count = count + 1
-            }
-        }
-        if fusion_is_virama(cp) == 1 { join_next = 1 }
-        if cp == 8205 { join_next = 1 }
-        i = i + fusion_utf8_len(text, i)
+        count = count + 1
+        i = fusion_cluster_end(text, i)
     }
     return count
 }
@@ -1449,6 +1449,9 @@ pulse fusion_cluster_end(text: str, i: int) -> int {
     atom first = fusion_utf8_cp(text, i)
     if fusion_is_virama(first) == 1 { join_next = 1 }
     if first == 8205 { join_next = 1 }
+    // Flag pair: a regional indicator joins exactly one
+    // following regional indicator (U+1F1E6..U+1F1FF).
+    if first >= 127462 { if first <= 127487 { join_next = 1 } }
     while j < text.len() {
         atom cp = fusion_utf8_cp(text, j)
         if fusion_is_combining(cp) == 1 {

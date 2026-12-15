@@ -246,10 +246,15 @@ atom FUSION_DL_CAP_SHADOW: int = 4
 atom FUSION_DL_CAP_TRANSFORM: int = 8
 atom FUSION_DL_CAP_MEASURED_TEXT: int = 16
 atom FUSION_DL_CAP_PACKED_ATLAS: int = 32
+// P2: shaped atlas is premultiplied RGBA, so colour emoji
+// paint in colour (monochrome clusters still take the DL
+// text colour). Additive bit; DL kind/seed semantics are
+// unchanged, so the version stays 2 (docs/dl-spec.md).
+atom FUSION_DL_CAP_COLOR_TEXT: int = 64
 
 pulse fusion_dl_version() -> int { return FUSION_DL_VERSION }
 pulse fusion_dl_capabilities() -> int {
-    return FUSION_DL_CAP_SHAPED_TEXT + FUSION_DL_CAP_IMAGE + FUSION_DL_CAP_SHADOW + FUSION_DL_CAP_TRANSFORM + FUSION_DL_CAP_MEASURED_TEXT + FUSION_DL_CAP_PACKED_ATLAS
+    return FUSION_DL_CAP_SHAPED_TEXT + FUSION_DL_CAP_IMAGE + FUSION_DL_CAP_SHADOW + FUSION_DL_CAP_TRANSFORM + FUSION_DL_CAP_MEASURED_TEXT + FUSION_DL_CAP_PACKED_ATLAS + FUSION_DL_CAP_COLOR_TEXT
 }
 // 1 when a shell implementing `shell_version` may consume this DL.
 pulse fusion_dl_check_version(shell_version: int) -> int {

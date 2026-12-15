@@ -14,6 +14,12 @@
         android:hasCode="true"
         android:extractNativeLibs="true"
         android:theme="@android:style/Theme.Black.NoTitleBar">
+        <!-- Presentation backend: gles3 (default + fallback) or
+             vulkan (build-apk.sh FUSION_BACKEND=vulkan stamps
+             this; runtime intent extra fusion_backend overrides).
+             Vulkan failure falls back to GLES3 loudly. -->
+        <meta-data android:name="org.aeoncorex.fusionui.BACKEND"
+            android:value="gles3" />
         <activity
             android:name="org.aeoncorex.fusionui.FusionActivity"
             android:exported="true"

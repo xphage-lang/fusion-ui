@@ -25,6 +25,12 @@
 # fetched as the same official zips from dl.google.com with curl and
 # unpacked into the standard SDK layout. See README.md.
 #
+# Backend: GLES3 by default. FUSION_BACKEND=vulkan appends the
+# Vulkan swapchain shell (backends/vulkan/android_shell.cpp.inc),
+# stamps BACKEND=vulkan meta-data, and links -landroid; the app
+# still falls back to GLES3 loudly if Vulkan init/present fails
+# on the device. Default build is byte-for-byte the GLES3 path.
+#
 # Output: ./fusion-ui-proof.apk  (debug-signed, installable)
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -84,6 +90,15 @@ fi
 # shell is the real one.
 sed 's/^int main(/int xp_unused_main(/' "$WORK/gen/a.out_gen.cpp" > "$WORK/gen/fusion_app.cpp"
 cat app/src/main/cpp/shell.cpp.inc >> "$WORK/gen/fusion_app.cpp"
+BACKEND="${FUSION_BACKEND:-gles3}"
+EXTRA_LIBS=""
+if [ "$BACKEND" = "vulkan" ]; then
+    echo "== Vulkan swapchain backend (GLES3 fallback retained)"
+    cat ../backends/vulkan/android_shell.cpp.inc >> "$WORK/gen/fusion_app.cpp"
+    EXTRA_LIBS="-landroid"
+elif [ "$BACKEND" != "gles3" ]; then
+    echo "UNKNOWN FUSION_BACKEND=$BACKEND (gles3|vulkan)" >&2; exit 1
+fi
 wc -l "$WORK/gen/fusion_app.cpp"
 
 # --- 1. Native libraries (arm64 for the phone, armv7 + x86_64 for cover) ---
@@ -100,10 +115,11 @@ for abi in "${!TARGETS[@]}"; do
         -o "$WORK/xprt-$abi.o"
     "$CLANG_DIR/${TARGETS[$abi]}-clang++" \
         -O2 -fPIC -shared -std=c++17 -static-libstdc++ \
+        -I"$ROOT/.." \
         "$WORK/gen/fusion_app.cpp" \
         "$WORK/xprt-$abi.o" \
         -o "$WORK/lib/$abi/libfusion.so" \
-        -lGLESv3 -llog -lm -ldl
+        -lGLESv3 -llog -lm -ldl $EXTRA_LIBS
     "$CLANG_DIR/llvm-strip" "$WORK/lib/$abi/libfusion.so"
     ls -lh "$WORK/lib/$abi/libfusion.so"
 done
@@ -123,8 +139,8 @@ echo "== packaging APK"
 MANIFEST=app/src/main/AndroidManifest.xml
 if [ "${APP_CAPSID:-0}" = "1" ]; then
     MANIFEST="$WORK/AndroidManifest.xml"
-    sed -e 's/android:versionCode="12"/android:versionCode="27"/' \
-        -e 's/android:versionName="0.1.11-proof"/android:versionName="0.1.11-capsid-mobile"/' \
+    sed -e 's/android:versionCode="12"/android:versionCode="28"/' \
+        -e 's/android:versionName="0.1.11-proof"/android:versionName="0.1.12-capsid-mobile"/' \
         -e 's/android:label="Fusion UI Proof"/android:label="Capsid"/' \
         -e 's/package="org.aeoncorex.fusionui.proof"/package="org.aeoncorex.capsid"/' \
         app/src/main/AndroidManifest.xml > "$MANIFEST"
@@ -134,6 +150,14 @@ elif [ "${APP_XUI:-0}" = "1" ]; then
         -e 's/android:versionName="0.1.11-proof"/android:versionName="0.1.14-xui-proof"/' \
         -e 's/android:label="Fusion UI Proof"/android:label="Fusion .xui Proof"/' \
         app/src/main/AndroidManifest.xml > "$MANIFEST"
+fi
+if [ "$BACKEND" = "vulkan" ]; then
+    VK_MANIFEST="$WORK/AndroidManifest-vulkan.xml"
+    sed 's/android:value="gles3"/android:value="vulkan"/' \
+        "$MANIFEST" > "$VK_MANIFEST"
+    MANIFEST="$VK_MANIFEST"
+    grep -q 'android:value="vulkan"' "$MANIFEST" || {
+        echo "BACKEND meta-data stamp failed" >&2; exit 1; }
 fi
 "$BT/aapt2" link \
     -o "$WORK/unsigned.apk" \

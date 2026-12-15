@@ -9,36 +9,109 @@
          font-family: system-ui, sans-serif; text-align: center; }
   h1 { font-size: 1.1rem; font-weight: 600; margin: 1rem 0 0.25rem; }
   p  { color: #9a9ab0; font-size: 0.85rem; margin: 0 1rem 1rem; }
-  #screen { width: min(420px, 100vw); height: auto; display: block;
+  #screen, #gpu { width: min(420px, 100vw); height: auto; display: block;
             margin: 0 auto; touch-action: none; cursor: pointer;
             -webkit-tap-highlight-color: transparent; }
+  #gpu { display: none; }
   #status { color: #9a9ab0; font-size: 0.8rem; margin: 0.75rem 1rem 2rem;
             white-space: pre-wrap; }
+  a { color: #8ab4ff; }
 </style>
 </head>
 <body>
 <h1>Fusion UI in your browser</h1>
 <p>Declarative <code>widgets.xui</code> + the Fusion engine, compiled by
    XPhage to WebAssembly. Tap the + / − buttons, toggle, slider —
-   flux re-renders bound views, no JavaScript UI code.</p>
+   flux re-renders bound views, no JavaScript UI code.<br>
+   Backend: <a href="?backend=webgpu">WebGPU display list</a> ·
+   <a href="?backend=software">software rasteriser (PNG)</a></p>
 <img id="screen" alt="Fusion widgets screen" width="420" height="760">
+<canvas id="gpu" width="420" height="760"></canvas>
 <div id="status">loading fusion_web.wasm…</div>
 <script src="wasi_shim.js"></script>
-<script>
-'use strict';
+<script type="module">
+import { FusionWebGpu, parseDl } from './fusion_webgpu.js';
+
 const status = document.getElementById('status');
 const img = document.getElementById('screen');
+const canvas = document.getElementById('gpu');
+const wanted = new URLSearchParams(location.search).get('backend') || 'webgpu';
 let instance = null;
 let shim = null;
 let frameUrl = null;
+let gpu = null;          // FusionWebGpu when the DL path is live
+let gpuReason = '';      // why not, shown in the status line
 
-function showFrame() {
+function showSoftwareFrame() {
   const png = shim.readFile('frame.png');
-  if (!png) { status.textContent = 'no frame rendered'; return; }
+  if (!png) { status.textContent = 'no frame rendered'; return false; }
   const url = URL.createObjectURL(new Blob([png], { type: 'image/png' }));
   img.src = url;
   if (frameUrl) URL.revokeObjectURL(frameUrl);
   frameUrl = url;
+  return true;
+}
+
+function showGpuFrame() {
+  const dlBytes = shim.readFile('frame.dl');
+  if (!dlBytes) throw new Error('engine wrote no frame.dl');
+  const dl = parseDl(new TextDecoder().decode(dlBytes));
+  // Decoded-image assets (kind 5), when the scene has any.
+  const manifest = shim.readFile('images.txt');
+  if (manifest) {
+    for (const line of new TextDecoder().decode(manifest).split('\n')) {
+      if (!line.trim()) continue;
+      const [seed, w, h, file] = line.trim().split(/\s+/);
+      const rgba = shim.readFile(file);
+      if (!rgba) throw new Error('missing image asset ' + file);
+      gpu.setImage(Number(seed), rgba, Number(w), Number(h));
+    }
+  }
+  const dpr = Math.min(window.devicePixelRatio || 1, 3);
+  canvas.width = Math.round(dl.w * dpr);
+  canvas.height = Math.round(dl.h * dpr);
+  gpu.renderToCanvas(canvas, dl, { scale: dpr });
+  return dl.commands.length;
+}
+
+function showFrame() {
+  if (gpu) {
+    try {
+      const cmds = showGpuFrame();
+      canvas.style.display = 'block';
+      img.style.display = 'none';
+      status.textContent =
+        `running — WebGPU display list (${cmds} commands), tap the screen`;
+      return;
+    } catch (e) {
+      // Loud fallback: name the failure, keep the demo usable.
+      gpuReason = e.message;
+      gpu = null;
+    }
+  }
+  if (showSoftwareFrame()) {
+    canvas.style.display = 'none';
+    img.style.display = 'block';
+    status.textContent = gpuReason
+      ? `running — software rasteriser (WebGPU unavailable: ${gpuReason}), tap the screen`
+      : 'running — software rasteriser, tap the screen';
+  }
+}
+
+async function initGpu() {
+  if (wanted === 'software') { gpuReason = 'selected by ?backend=software'; return; }
+  if (typeof instance.exports.web_render_dl !== 'function') {
+    // A .wasm built before the DL export existed: the software
+    // demo still works, and the status line says exactly why
+    // WebGPU is not live instead of pretending.
+    gpuReason = 'fusion_web.wasm predates web_render_dl (rebuild with build.sh)';
+    return;
+  }
+  const wgsl = await (await fetch('fusion_dl.wgsl')).text();
+  gpu = await FusionWebGpu.create(wgsl);
+  const atlas = shim.readFile('atlas.bin');
+  if (!atlas) throw new Error('engine wrote no atlas.bin');
+  gpu.setAtlas(atlas, 640, 1152);
 }
 
 async function boot() {
@@ -54,22 +127,30 @@ async function boot() {
     if (!(e instanceof shim.ProcExit)) throw e;
     if (e.code !== 0) status.textContent = 'exit code ' + e.code;
   }
+  try {
+    await initGpu();
+  } catch (e) {
+    gpu = null;
+    gpuReason = e.message;
+  }
   showFrame();
-  status.textContent = 'running — tap the screen';
 }
 
 function pointer(kind, event) {
   if (!instance) return;
-  const rect = img.getBoundingClientRect();
+  const el = gpu ? canvas : img;
+  const rect = el.getBoundingClientRect();
   const x = Math.round((event.clientX - rect.left) * 420 / rect.width);
   const y = Math.round((event.clientY - rect.top) * 760 / rect.height);
   // XPhage int is i64, so the exported pulse takes BigInts.
   instance.exports.web_pointer(BigInt(x), BigInt(y), BigInt(kind));
   showFrame();
 }
-img.addEventListener('pointermove', (e) => { if (e.buttons) pointer(0, e); });
-img.addEventListener('pointerdown', (e) => { e.preventDefault(); pointer(0, e); pointer(1, e); });
-img.addEventListener('pointerup',   (e) => { e.preventDefault(); pointer(2, e); });
+for (const el of [img, canvas]) {
+  el.addEventListener('pointermove', (e) => { if (e.buttons) pointer(0, e); });
+  el.addEventListener('pointerdown', (e) => { e.preventDefault(); pointer(0, e); pointer(1, e); });
+  el.addEventListener('pointerup',   (e) => { e.preventDefault(); pointer(2, e); });
+}
 
 boot().catch((e) => { status.textContent = 'failed: ' + e.message; });
 </script>

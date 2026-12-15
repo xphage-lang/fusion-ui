@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<!-- Fusion WebGPU headless proof page. Served by
+     run_headless.py from a temp dir containing copies of
+     backends/webgpu/fusion_webgpu.js + fusion_dl.wgsl and,
+     when generated, the real widgets frame.dl + atlas.bin
+     from examples/web/web_main.xp0. Result lands in #result
+     as WEBGPU-OK / WEBGPU-FAIL / WEBGPU-SKIP with details. -->
+<html><head><meta charset="utf-8"><title>fusion webgpu headless</title></head>
+<body><div id="result">pending</div>
+<script type="module">
+import { FusionWebGpu, parseDl, KIND } from './fusion_webgpu.js';
+
+const el = document.getElementById('result');
+function cmd(kind, x, y, w, h, opts = {}) {
+  return {
+    kind, x, y, w, h,
+    radius: opts.radius ?? 0,
+    color: opts.color ?? 0xffffffff,
+    color2: opts.color2 ?? 0xffffffff,
+    alpha: opts.alpha ?? 255,
+    seed: opts.seed ?? 0,
+    clip: opts.clip ?? [0, 0, 128, 128],
+    m: opts.m ?? [1, 0, 0, 1, 0, 0],
+    text: opts.text ?? '',
+    uv: [0, 0, 0, 0],
+  };
+}
+
+async function main() {
+  const wgsl = await (await fetch('fusion_dl.wgsl')).text();
+  let gpu;
+  try {
+    gpu = await FusionWebGpu.create(wgsl);
+  } catch (e) {
+    // Only a missing adapter/API is a skip; a shader compile
+    // or device error is a failure of this backend.
+    const skip = /adapter|navigator\.gpu/.test(e.message);
+    el.textContent = (skip ? 'WEBGPU-SKIP ' : 'WEBGPU-FAIL ') + e.message;
+    return;
+  }
+  const fails = [];
+  const check = (name, cond, detail) => {
+    if (!cond) fails.push(name + ' ' + detail);
+    return cond;
+  };
+
+  // Synthetic scene mirroring tests/vulkan/test_vulkan_host.cpp:
+  // every DL kind 0..6, exact-pixel readback expectations.
+  gpu.setAtlas(new Uint8Array(640 * 1152).fill(255), 640, 1152);
+  const green = new Uint8Array(4 * 4 * 4);
+  for (let i = 0; i < green.length; i += 4) {
+    green[i + 1] = 200; green[i + 3] = 255;
+  }
+  gpu.setImage(-2, green, 4, 4);
+  const dl = {
+    version: 2, w: 128, h: 128,
+    commands: [
+      cmd(KIND.RECT, 8, 8, 32, 32, { radius: 4, color: 0xff0000ff }),
+      cmd(KIND.GRADIENT, 48, 8, 32, 32,
+          { color: 0x0000ffff, color2: 0xffffffff, seed: 7 }),
+      cmd(KIND.GLYPH, 88, 8, 20, 24, { seed: 65 }), // face0 'A'
+      cmd(KIND.IMAGE, 8, 56, 32, 32, { seed: -2 }),
+      // Shaped cluster: Bangla conjunct + colour emoji sequence,
+      // rasterised by the browser text stack into the atlas.
+      cmd(KIND.TEXT, 48, 56, 32, 32,
+          { color: 0x000000ff, seed: 1000, text: 'ক্ষ😀' }),
+      cmd(KIND.SHADOW, 88, 56, 32, 32,
+          { radius: 6, color: 0x000000ff, alpha: 204, seed: 8 }),
+      cmd(KIND.FADE, 8, 112, 112, 16, { seed: 0 }),
+    ],
+  };
+  const rgba = await gpu.renderOffscreen(dl, 128, 128, { scale: 1 });
+  const at = (x, y) => {
+    const i = (y * 128 + x) * 4;
+    return [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]];
+  };
+  const near = (name, x, y, want, tol) => {
+    const got = at(x, y);
+    check(name, got.slice(0, 3).every((v, i) => Math.abs(v - want[i]) <= tol),
+          `at ${x},${y} got ${got} want ~${want}`);
+  };
+  near('clear', 0, 0, [13, 13, 26], 2);
+  near('kind0 rect', 24, 24, [255, 0, 0], 2);
+  near('kind2 glyph', 98, 20, [255, 255, 255], 2);
+  near('kind5 image', 24, 72, [0, 200, 0], 2);
+  near('kind4 shadow', 104, 72, [3, 3, 5], 4);
+  const grad = at(64, 24);
+  check('kind1 gradient', grad[2] > 180 && grad[0] > 60 && grad[0] < 170,
+        `got ${grad}`);
+  const fadeTop = at(64, 113), fadeBot = at(64, 127);
+  check('kind3 fade', fadeTop[0] > 150 && fadeBot[0] < 60,
+        `top ${fadeTop} bottom ${fadeBot}`);
+  // Kind 6: some non-clear ink inside the cluster box (exact
+  // glyph pixels are the platform shaper's, not asserted).
+  let ink = 0;
+  for (let y = 56; y < 88; y++) {
+    for (let x = 48; x < 80; x++) {
+      const p = at(x, y);
+      if (Math.abs(p[0] - 13) > 20 || Math.abs(p[1] - 13) > 20 ||
+          Math.abs(p[2] - 26) > 20) ink++;
+    }
+  }
+  check('kind6 shaped ink', ink > 20, `ink pixels ${ink}`);
+
+  // Real widgets DL + atlas, when the runner generated them.
+  let real = 'absent';
+  const dlResp = await fetch('frame.dl').catch(() => null);
+  if (dlResp && dlResp.ok) {
+    const realDl = parseDl(await dlResp.text());
+    const atlas = new Uint8Array(
+      await (await fetch('atlas.bin')).arrayBuffer());
+    gpu.setAtlas(atlas, 640, 1152);
+    const px = await gpu.renderOffscreen(realDl, realDl.w, realDl.h,
+                                         { scale: 1 });
+    const colors = new Set();
+    for (let i = 0; i < px.length; i += 4) {
+      colors.add((px[i] << 16) | (px[i + 1] << 8) | px[i + 2]);
+    }
+    // App-bar primary #6C63FF at the corner (matches the
+    // desktop Vulkan offscreen render of the same scene),
+    // rich scene colours overall.
+    const corner = [px[0], px[1], px[2]];
+    check('real dl corner', corner[0] === 0x6c && corner[1] === 0x63 &&
+          corner[2] === 0xff, `got ${corner}`);
+    check('real dl colours', colors.size > 100,
+          `distinct ${colors.size}`);
+    real = `cmds=${realDl.commands.length} colours=${colors.size}`;
+  }
+
+  if (gpu.lastError) fails.push('uncaptured error: ' + gpu.lastError);
+  if (fails.length > 0) {
+    el.textContent = 'WEBGPU-FAIL ' + fails.join('; ');
+  } else {
+    el.textContent =
+      `WEBGPU-OK kinds=0,1,2,3,4,5,6 ink=${ink} real=${real} ` +
+      `adapter=${JSON.stringify(gpu.adapterInfo || {})} ` +
+      `stats=${JSON.stringify(gpu.stats)}`;
+  }
+}
+
+main().catch((e) => { el.textContent = 'WEBGPU-FAIL ' + e.message; });
+</script></body></html>
