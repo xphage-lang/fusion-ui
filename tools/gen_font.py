@@ -24,17 +24,24 @@ font_milli = 1000; everything scales by milli/1000):
     the cell, baseline 17.8px below the cell top
   * advance / bearing / kerning in 1/256 em units, so text
     width in px = sum(advance256) * milli / 16000
-  * SDF texels: one per logical px of cell, signed distance in
-    logical px clamped to [-3, +3], stored 4-bit (0..15,
-    7.5 = glyph edge). Rasterised at 4x and distance-transformed
-    at that resolution, then sampled at texel centres, so the
-    field is smooth when the GPU/oracle magnifies it.
+  * SDF texels: TWO per logical px of cell (40x48 texels for
+    the 20x24 logical cell), signed distance in logical px
+    clamped to [-1.5, +1.5], stored 4-bit (0..15, 7.5 = glyph
+    edge, 5 texel-steps per logical px). Phone proof
+    2026-12-15: one texel per logical px with a +-3px spread
+    gave 0.4px distance steps; magnified 3x on a phone the
+    thin Inter stems never reached full alpha and text looked
+    grey/soft next to native apps, which rasterise at physical
+    pixels. Finer spatial sampling + a tighter spread (only
+    the near-edge field matters for AA) fixes the stem core.
+    Rasterised at 8x and distance-transformed at that
+    resolution, then sampled at texel centres.
 
 Table layout in the Vec<int> built by fusion_font_build():
   [0, SDF_BYTES)            packed SDF: two 4-bit texels per
                             byte, face-major, then glyph
                             (ASCII 32..126), then row-major
-                            20x24 cell
+                            40x48 texel cell
   [SDF_BYTES, +4*95*2)     per glyph: advance256, bearing256
   then kern pairs:          left_code, right_code, adjust256
                             (Inter Regular GPOS PairPos, ASCII
@@ -74,11 +81,13 @@ FACES = [
 FIRST, LAST = 32, 126
 GLYPHS = LAST - FIRST + 1
 CELL_W, CELL_H = 20, 24          # logical px at base size
+TEX_PER = 2                      # SDF texels per logical px
+TEX_W, TEX_H = CELL_W * TEX_PER, CELL_H * TEX_PER
 PEN_X, CELL_TOP = 2.5, 5.0       # pen offset in cell; cell top above line top
 BASELINE = 12.8                  # below line top, logical px
-SS = 4                           # raster supersample
+SS = 8                           # raster supersample
 EM_PX = 16 * SS                  # raster em size
-SPREAD = 3.0                     # SDF clamp, logical px
+SPREAD = 1.5                     # SDF clamp, logical px
 
 # Base85 alphabet: printable ASCII minus quote and backslash.
 ALPHABET = "".join(chr(c) for c in range(33, 127) if chr(c) not in '"\\')
@@ -101,7 +110,7 @@ def b85encode(data: bytes) -> str:
 
 
 def glyph_sdf(font_path, ch):
-    """20x24 SDF nibbles (0..15) for one glyph."""
+    """40x48 SDF nibbles (0..15) for one glyph."""
     font = ImageFont.truetype(font_path, EM_PX)
     im = Image.new("L", (CELL_W * SS, CELL_H * SS), 0)
     # PIL anchors text at the ascender top by default; use the
@@ -111,16 +120,18 @@ def glyph_sdf(font_path, ch):
         font=font, fill=255, anchor="ls")
     mask = np.asarray(im) > 127
     if not mask.any():
-        return [0] * (CELL_W * CELL_H)
+        return [0] * (TEX_W * TEX_H)
     # Signed distance in raster px, positive inside the glyph.
     dist_in = ndimage.distance_transform_edt(mask)
     dist_out = ndimage.distance_transform_edt(~mask)
     dist = (dist_in - dist_out) / SS  # logical px
     nibbles = []
-    for ty in range(CELL_H):
-        for tx in range(CELL_W):
-            # Sample at the texel centre of the 4x field.
-            d = dist[ty * SS + SS // 2, tx * SS + SS // 2]
+    for ty in range(TEX_H):
+        for tx in range(TEX_W):
+            # Sample at the texel centre of the 8x field: texel
+            # tx covers logical [tx/TEX_PER, (tx+1)/TEX_PER).
+            d = dist[int((ty + 0.5) / TEX_PER * SS),
+                     int((tx + 0.5) / TEX_PER * SS)]
             v = int(round((max(-SPREAD, min(SPREAD, d)) / SPREAD) * 7.5 + 7.5))
             nibbles.append(max(0, min(15, v)))
     return nibbles
@@ -223,8 +234,10 @@ def main():
     out.append("// redistributable; licences in assets/fonts/. Geometry:")
     out.append("// 16px line box, baseline 12.8, glyph cell 20x24 logical")
     out.append("// px with pen at +2.5 and cell top 5 above the line top;")
+    out.append("// SDF texels are 2 per logical px (40x48 per glyph).")
     out.append("// advances/bearings/kerning in 1/256 em. SDF texel =")
-    out.append("// signed distance clamped to [-3,3] logical px, 4-bit,")
+    out.append("// signed distance clamped to [-1.5,1.5] logical px, 4-bit")
+    out.append("// (5 steps per logical px),")
     out.append("// 7.5 = glyph edge. Non-ASCII text uses the shaped shell")
     out.append("// path (FUSION_DL_TEXT), not this atlas.")
     out.append("")
@@ -232,6 +245,8 @@ def main():
     out.append("atom FUSION_FONT_H: int = 16")
     out.append("atom FUSION_FONT_CELL_W: int = 20")
     out.append("atom FUSION_FONT_CELL_H: int = 24")
+    out.append("atom FUSION_FONT_TEX_W: int = 40")
+    out.append("atom FUSION_FONT_TEX_H: int = 48")
     out.append("atom FUSION_FONT_FACES: int = 4")
     out.append("atom FUSION_FACE_REGULAR: int = 0")
     out.append("atom FUSION_FACE_MEDIUM: int = 1")
@@ -296,7 +311,7 @@ def main():
     out.append("    return 0")
     out.append("}")
     out.append("")
-    out.append("// SDF texel 0..15 at cell (tx 0..19, ty 0..23) for a")
+    out.append("// SDF texel 0..15 at texel (tx 0..39, ty 0..47) for a")
     out.append("// glyph; 7.5 is the glyph edge, higher is inside.")
     out.append("pulse fusion_font_sdf(table: ref Vec<int>, face: int, code: int, tx: int, ty: int) -> int {")
     out.append("    shadow c = code")
@@ -306,10 +321,10 @@ def main():
     out.append("    if f < 0 { f = 0 }")
     out.append("    if f >= FUSION_FONT_FACES { f = 0 }")
     out.append("    if tx < 0 { return 0 }")
-    out.append("    if tx >= FUSION_FONT_CELL_W { return 0 }")
+    out.append("    if tx >= FUSION_FONT_TEX_W { return 0 }")
     out.append("    if ty < 0 { return 0 }")
-    out.append("    if ty >= FUSION_FONT_CELL_H { return 0 }")
-    out.append("    atom nib = ((f * 95 + c - 32) * FUSION_FONT_CELL_H + ty) * FUSION_FONT_CELL_W + tx")
+    out.append("    if ty >= FUSION_FONT_TEX_H { return 0 }")
+    out.append("    atom nib = ((f * 95 + c - 32) * FUSION_FONT_TEX_H + ty) * FUSION_FONT_TEX_W + tx")
     out.append("    atom idx = nib / 2")
     out.append("    if idx >= table.len() { return 0 }")
     out.append("    if nib % 2 == 0 { return table[idx] / 16 }")

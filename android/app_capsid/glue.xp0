@@ -1,17 +1,24 @@
 // glue.xp0 -- Capsid mobile state machine over capsid.xui.
 //
-// The .xui scene declares four screens (Files / Editor / Run /
-// Settings); this glue owns the app state and makes every
-// control real:
+// Desktop Capsid functionality, phone-shaped (VS Code / Xcode /
+// JetBrains / Zed / Acode / Spck lessons): bottom nav instead
+// of activity bar, command palette instead of sidebar hunting,
+// Problems/Outline panel under the editor, symbol accessory
+// row above the keyboard, breadcrumb + status strip.
 //   - bottom NavOrbit tabs switch screens (show_* flux + rebuild)
-//   - Probe search live-filters the Stream file list per frame
+//   - Command palette: filter + tap to run any command
+//   - Probe search live-filters files by name AND content
 //   - tapping a file row opens it in the Editor; Open/New work
-//   - the editor is a multiline field; edits sync per frame,
-//     dirty state shows, Save / Auto-save clear it
+//   - editor: multiline field, Format (brace-indent), Check
+//     (local diagnostics), Outline (symbols), Undo snapshot,
+//     symbol row inserts at the caret, dirty/Save/Auto-save
 //   - Run executes the current file's beam output (string and
-//     integer expressions) into the Run screen output card
-//   - Settings: Auto-save tick, Capsid Dark/Light radios apply
-//     the real engine theme, font slider resizes editor text
+//     integer expressions) into the Run screen output card.
+//     Honest limit: this is a beam evaluator, not the full
+//     compiler embedded in the APK; backend choice is stored
+//     and shown, execution backend lands with the compiler.
+//   - Settings: Auto-save, Capsid Dark/Light/GitHub Dark themes
+//     (real engine theme tokens), backend, font slider
 // Rebuilds append to the node arena (old roots are retained but
 // unreachable); state lives in these shadows + the .xui flux
 // vars, so rotation (shell rebuilds the engine) keeps the app.
@@ -20,7 +27,12 @@ shadow tab: int = 0
 shadow file_idx: int = 0
 shadow query: str = ""
 shadow autosave: int = 1
-shadow theme_light: int = 0
+shadow theme_mode: int = 0
+shadow backend_idx: int = 0
+shadow palette_on: int = 0
+shadow palette_query: str = ""
+shadow undo_text: str = ""
+shadow undo_file: int = -1
 shadow font_px: int = 14
 shadow dirty: int = 0
 shadow untitled: int = 0
@@ -196,6 +208,26 @@ shadow act_dark: int = -1
 shadow act_light: int = -1
 shadow act_font: int = -1
 shadow act_search: int = -1
+shadow act_palette: int = -1
+shadow act_palette_close: int = -1
+shadow act_format: int = -1
+shadow act_check: int = -1
+shadow act_outline: int = -1
+shadow act_undo: int = -1
+shadow act_prev: int = -1
+shadow act_next: int = -1
+shadow act_find: int = -1
+shadow act_github: int = -1
+shadow act_backend: int = -1
+shadow palette_node: int = -1
+shadow sym_0: int = -1
+shadow sym_1: int = -1
+shadow sym_2: int = -1
+shadow sym_3: int = -1
+shadow sym_4: int = -1
+shadow sym_5: int = -1
+shadow sym_6: int = -1
+shadow sym_7: int = -1
 
 pulse capsid_init() {
     if initialized == 1 { return }
@@ -433,6 +465,193 @@ pulse capsid_run_output(content: str) -> str {
     return out
 }
 
+
+// ------------------------------------------------------------ IDE helpers
+
+pulse capsid_theme_name() -> str {
+    if theme_mode == 1 { return "Light" }
+    if theme_mode == 2 { return "GitHub Dark" }
+    return "Dark"
+}
+
+pulse capsid_backend_name() -> str {
+    if backend_idx == 1 { return "xil" }
+    if backend_idx == 2 { return "lysogen" }
+    return "transpiler"
+}
+
+// Symbols for Outline + breadcrumb: pulse/forge/nexus/realm/
+// fusion/flux declarations and TODO/FIXME landmarks, with lines.
+pulse capsid_outline(content: str) -> str {
+    atom lines = capsid_lines(content)
+    shadow out = ""
+    shadow i = 0
+    while i < lines.len() {
+        atom line = capsid_trim(lines[i])
+        shadow hit = 0
+        if capsid_starts(line, "pulse ") == 1 { hit = 1 }
+        if capsid_starts(line, "forge ") == 1 { hit = 1 }
+        if capsid_starts(line, "nexus ") == 1 { hit = 1 }
+        if capsid_starts(line, "realm ") == 1 { hit = 1 }
+        if capsid_starts(line, "fusion ") == 1 { hit = 1 }
+        if capsid_starts(line, "flux ") == 1 { hit = 1 }
+        if capsid_contains(line, "TODO") == 1 { hit = 1 }
+        if capsid_contains(line, "FIXME") == 1 { hit = 1 }
+        if hit == 1 {
+            out += f"{i + 1}: {line}"
+            out += "\n"
+        }
+        i += 1
+    }
+    if out.len() == 0 { return "No symbols in this file." }
+    return out
+}
+
+pulse capsid_first_symbol(content: str) -> str {
+    atom lines = capsid_lines(content)
+    shadow i = 0
+    while i < lines.len() {
+        atom line = capsid_trim(lines[i])
+        if capsid_starts(line, "pulse ") == 1 { return line }
+        if capsid_starts(line, "fusion ") == 1 { return line }
+        if capsid_starts(line, "forge ") == 1 { return line }
+        if capsid_starts(line, "realm ") == 1 { return line }
+        i += 1
+    }
+    return ""
+}
+
+// Local diagnostics (desktop Capsid merges compiler XP codes;
+// on mobile until the compiler is embedded these structural
+// checks run instantly): brace balance, unterminated string,
+// tab indentation, TODO/FIXME as warnings.
+shadow capsid_problem_count: int = 0
+pulse capsid_check(content: str) -> str {
+    capsid_problem_count = 0
+    atom lines = capsid_lines(content)
+    shadow out = ""
+    shadow depth = 0
+    shadow i = 0
+    while i < lines.len() {
+        atom raw = lines[i]
+        shadow quotes = 0
+        shadow j = 0
+        while j < raw.len() {
+            atom c = cast(raw.byte_at(j), int)
+            if c == 34 { quotes += 1 }
+            if c == 123 { depth += 1 }
+            if c == 125 {
+                depth -= 1
+                if depth < 0 {
+                    out += f"error {i + 1}: unmatched closing brace"
+                    out += "\n"
+                    capsid_problem_count += 1
+                    depth = 0
+                }
+            }
+            j += 1
+        }
+        if quotes % 2 == 1 {
+            out += f"error {i + 1}: unterminated string"
+            out += "\n"
+            capsid_problem_count += 1
+        }
+        if capsid_contains(raw, "TODO") == 1 {
+            out += f"warn {i + 1}: TODO"
+            out += "\n"
+            capsid_problem_count += 1
+        }
+        if capsid_contains(raw, "FIXME") == 1 {
+            out += f"warn {i + 1}: FIXME"
+            out += "\n"
+            capsid_problem_count += 1
+        }
+        i += 1
+    }
+    if depth > 0 {
+        out += f"error: {depth} unclosed brace(s)"
+        out += "\n"
+        capsid_problem_count += 1
+    }
+    if capsid_problem_count == 0 {
+        return "No problems found."
+    }
+    return out
+}
+
+// Format: re-indent by brace depth (4 spaces), trim trailing
+// space, one blank line max between blocks. Deterministic and
+// idempotent for the sample project shapes.
+pulse capsid_format(content: str) -> str {
+    atom lines = capsid_lines(content)
+    shadow out = ""
+    shadow depth = 0
+    shadow blank = 0
+    shadow i = 0
+    while i < lines.len() {
+        atom line = capsid_trim(lines[i])
+        if line.len() == 0 {
+            if blank == 0 {
+                if out.len() > 0 { out += "\n" }
+            }
+            blank = 1
+        } else {
+            blank = 0
+            shadow d = depth
+            if capsid_starts(line, "}") == 1 {
+                d = depth - 1
+                if d < 0 { d = 0 }
+            }
+            shadow k = 0
+            while k < d * 4 {
+                out += " "
+                k += 1
+            }
+            out += line
+            out += "\n"
+            shadow j = 0
+            while j < line.len() {
+                atom c = cast(line.byte_at(j), int)
+                if c == 123 { depth += 1 }
+                if c == 125 {
+                    depth -= 1
+                    if depth < 0 { depth = 0 }
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    return out
+}
+
+pulse capsid_command_name(i: int) -> str {
+    if i == 0 { return "Run current file" }
+    if i == 1 { return "Format document" }
+    if i == 2 { return "Check problems" }
+    if i == 3 { return "Show outline" }
+    if i == 4 { return "New file" }
+    if i == 5 { return "Save file" }
+    if i == 6 { return "Go to Files" }
+    if i == 7 { return "Go to Editor" }
+    if i == 8 { return "Go to Settings" }
+    if i == 9 { return "Theme: Capsid Dark" }
+    if i == 10 { return "Theme: Capsid Light" }
+    if i == 11 { return "Theme: GitHub Dark" }
+    return ""
+}
+
+pulse capsid_sym_text(i: int) -> str {
+    if i == 0 { return "{" }
+    if i == 1 { return "}" }
+    if i == 2 { return "(" }
+    if i == 3 { return ")" }
+    if i == 4 { return "=" }
+    if i == 5 { return ";" }
+    if i == 6 { return "->" }
+    return "::"
+}
+
 // ------------------------------------------------------------ scene build
 
 pulse capsid_in_tree(e: ref Fusion, id: int) -> int {
@@ -465,16 +684,36 @@ pulse capsid_refilter(e: mut_ref Fusion) {
     row_count = 0
     shadow f = 0
     shadow selected = -1
-    while f < file_count {
-        if capsid_contains(capsid_name(f), query) == 1 {
-            if f == file_idx { selected = row_count }
-            capsid_row_push(f)
-            fusion_lazy_add(e, list_node, capsid_name(f), capsid_sub(f))
+    if palette_on == 1 {
+        while f < 12 {
+            if capsid_contains(capsid_command_name(f), palette_query) == 1 {
+                capsid_row_push(f)
+                fusion_lazy_add(e, list_node, capsid_command_name(f), "Command")
+            }
+            f += 1
         }
-        f += 1
+    } else {
+        while f < file_count {
+            shadow match = capsid_contains(capsid_name(f), query)
+            shadow sub = capsid_sub(f)
+            if match == 0 {
+                if query.len() > 0 {
+                    if capsid_contains(capsid_content(f), query) == 1 {
+                        match = 1
+                        sub = f"Match in content - {capsid_sub(f)}"
+                    }
+                }
+            }
+            if match == 1 {
+                if f == file_idx { selected = row_count }
+                capsid_row_push(f)
+                fusion_lazy_add(e, list_node, capsid_name(f), sub)
+            }
+            f += 1
+        }
     }
     if row_count == 0 {
-        fusion_lazy_add(e, list_node, "No files match", "Clear the search")
+        fusion_lazy_add(e, list_node, "No matches", "Clear the search")
         e.value_i[list_node] = -1
     } elif selected >= 0 {
         e.value_i[list_node] = selected
@@ -503,13 +742,87 @@ pulse capsid_set_dirty(e: mut_ref Fusion, value: int) {
     }
 }
 
+// ---- button hierarchy (one primary per screen, rest tonal) ----
+// Every Trigger used to paint the same saturated primary fill, so
+// Commands/Format/symbol keys shouted as loud as Run. Professional
+// IDEs rank actions: primary = the screen's main action, tonal =
+// secondary actions on a quiet primary-tinted container, chip =
+// editor toolbar, key = symbol accessory row. Colours derive from
+// the active theme tokens, so Dark/Light/GitHub Dark all follow.
+
+pulse capsid_btn_primary(e: mut_ref Fusion, i: int) {
+    weave_theme_role(e, i, FUSION_THEME_PRIMARY)
+    e.fg[i] = e.th_on_primary
+    e.font_weight[i] = FUSION_WEIGHT_SEMIBOLD
+    e.pad_x[i] = 20
+    e.pad_y[i] = 12
+    e.radius[i] = 14
+    weave_elevation(e, i, 1)
+}
+
+pulse capsid_btn_tonal(e: mut_ref Fusion, i: int) {
+    e.theme_role[i] = FUSION_THEME_NONE
+    if theme_mode == 1 {
+        e.bg[i] = fusion_color("#E7E5FB")
+        e.fg[i] = fusion_shade(e.th_primary, 82)
+    } else {
+        e.bg[i] = fusion_shade(e.th_primary, 30)
+        e.fg[i] = fusion_shade(e.th_primary, 195)
+    }
+    e.font_weight[i] = FUSION_WEIGHT_MEDIUM
+    e.pad_x[i] = 18
+    e.pad_y[i] = 12
+    e.radius[i] = 14
+    weave_elevation(e, i, 0)
+}
+
+pulse capsid_btn_chip(e: mut_ref Fusion, i: int) {
+    capsid_btn_tonal(e, i)
+    e.pad_x[i] = 13
+    e.pad_y[i] = 9
+    e.radius[i] = 11
+}
+
+pulse capsid_btn_key(e: mut_ref Fusion, i: int) {
+    e.theme_role[i] = FUSION_THEME_NONE
+    if theme_mode == 1 {
+        e.bg[i] = fusion_color("#ECECF4")
+        e.fg[i] = e.th_text
+    } else {
+        e.bg[i] = fusion_shade(e.th_surface, 138)
+        e.fg[i] = e.th_text
+    }
+    weave_font_family(e, i, FUSION_FONT_MONO)
+    e.font_weight[i] = FUSION_WEIGHT_MEDIUM
+    e.pad_x[i] = 11
+    e.pad_y[i] = 9
+    e.radius[i] = 9
+    weave_elevation(e, i, 0)
+}
+
 pulse capsid_rebuild(e: mut_ref Fusion) {
     capsid_init()
+    show_palette = palette_on == 1
     show_files = tab == 0
     show_editor = tab == 1
     show_run = tab == 2
     show_settings = tab == 3
+    if palette_on == 1 {
+        show_files = false
+        show_editor = false
+        show_run = false
+        show_settings = false
+    }
     current_file = capsid_name(file_idx)
+    atom symbol = capsid_first_symbol(capsid_content(file_idx))
+    if symbol.len() > 0 {
+        breadcrumb = f"capsid > {current_file} > {symbol}"
+    } else {
+        breadcrumb = f"capsid > {current_file}"
+    }
+    atom checked = capsid_check(capsid_content(file_idx))
+    atom line_total = capsid_lines(capsid_content(file_idx)).len()
+    status_strip = f"{line_total} lines - {capsid_problem_count} problems - {capsid_backend_name()} - {capsid_theme_name()}"
     preview = capsid_preview(capsid_content(file_idx))
     if dirty == 1 {
         dirty_label = "Unsaved changes"
@@ -520,8 +833,18 @@ pulse capsid_rebuild(e: mut_ref Fusion) {
     atom start = e.kind.len()
     atom root = build_CapsidMobile(e)
     fusion_set_root(e, root)
-    if theme_light == 1 {
+    if theme_mode == 1 {
         fusion_theme_light(e)
+    } elif theme_mode == 2 {
+        // GitHub Dark (Primer) tokens, same set desktop uses.
+        fusion_theme_dark(e)
+        fusion_theme_set(e, "bg", "#0D1117")
+        fusion_theme_set(e, "surface", "#161B22")
+        fusion_theme_set(e, "primary", "#1F6FEB")
+        fusion_theme_set(e, "border", "#30363D")
+        fusion_theme_set(e, "text", "#E6EDF3")
+        fusion_theme_set(e, "muted", "#8B949E")
+        fusion_theme_apply(e)
     } else {
         fusion_theme_dark(e)
     }
@@ -545,8 +868,33 @@ pulse capsid_rebuild(e: mut_ref Fusion) {
     act_light = -1
     act_font = -1
     act_search = -1
+    act_palette = -1
+    act_palette_close = -1
+    act_format = -1
+    act_check = -1
+    act_outline = -1
+    act_undo = -1
+    act_prev = -1
+    act_next = -1
+    act_find = -1
+    act_github = -1
+    act_backend = -1
+    palette_node = -1
+    sym_0 = -1
+    sym_1 = -1
+    sym_2 = -1
+    sym_3 = -1
+    sym_4 = -1
+    sym_5 = -1
+    sym_6 = -1
+    sym_7 = -1
     shadow radio_dark = -1
     shadow radio_light = -1
+    shadow radio_github = -1
+    shadow backend_0 = -1
+    shadow backend_1 = -1
+    shadow backend_2 = -1
+    shadow sym_seen = 0
     shadow i = start
     while i < e.kind.len() {
         if capsid_in_tree(e, i) == 1 {
@@ -556,6 +904,11 @@ pulse capsid_rebuild(e: mut_ref Fusion) {
                     search_node = i
                     act_search = e.action[i]
                     fusion_set_text_field_value(e, i, query)
+                    weave_theme_role(e, i, FUSION_THEME_SURFACE)
+                }
+                if e.placeholder[i] == "Search commands..." {
+                    palette_node = i
+                    fusion_set_text_field_value(e, i, palette_query)
                     weave_theme_role(e, i, FUSION_THEME_SURFACE)
                 }
                 if e.placeholder[i] == "Code..." {
@@ -570,6 +923,10 @@ pulse capsid_rebuild(e: mut_ref Fusion) {
             if kind == FUSION_VISION {
                 if e.text[i] == preview {
                     weave_font_family(e, i, FUSION_FONT_MONO)
+                }
+                if e.text[i] == panel_text {
+                    weave_font_family(e, i, FUSION_FONT_MONO)
+                    e.fg[i] = e.th_text
                 }
             }
             if kind == FUSION_LAZY_LIST {
@@ -592,6 +949,16 @@ pulse capsid_rebuild(e: mut_ref Fusion) {
                     radio_light = i
                     act_light = e.action[i]
                 }
+                if e.text[i] == "GitHub Dark" {
+                    radio_github = i
+                    act_github = e.action[i]
+                }
+                if e.text[i] == "transpiler" {
+                    backend_0 = i
+                    act_backend = e.action[i]
+                }
+                if e.text[i] == "xil" { backend_1 = i }
+                if e.text[i] == "lysogen" { backend_2 = i }
             }
             if kind == FUSION_SLIDER {
                 slider_node = i
@@ -608,6 +975,53 @@ pulse capsid_rebuild(e: mut_ref Fusion) {
                 if e.text[i] == "New file" { act_new = e.action[i] }
                 if e.text[i] == "Save" { act_save = e.action[i] }
                 if e.text[i] == "Clear" { act_clear = e.action[i] }
+                if e.text[i] == "Commands" { act_palette = e.action[i] }
+                if e.text[i] == "Close" { act_palette_close = e.action[i] }
+                if e.text[i] == "Format" { act_format = e.action[i] }
+                if e.text[i] == "Check" { act_check = e.action[i] }
+                if e.text[i] == "Outline" { act_outline = e.action[i] }
+                if e.text[i] == "Undo" { act_undo = e.action[i] }
+                if e.text[i] == "<" { act_prev = e.action[i] }
+                if e.text[i] == ">" { act_next = e.action[i] }
+                if e.text[i] == "Find" { act_find = e.action[i] }
+                if e.text[i] == "{" { sym_0 = e.action[i] }
+                if e.text[i] == "}" { sym_1 = e.action[i] }
+                if e.text[i] == "(" { sym_2 = e.action[i] }
+                if e.text[i] == ")" { sym_3 = e.action[i] }
+                if e.text[i] == "=" { sym_4 = e.action[i] }
+                if e.text[i] == ";" { sym_5 = e.action[i] }
+                if e.text[i] == "->" { sym_6 = e.action[i] }
+                if e.text[i] == "::" { sym_7 = e.action[i] }
+                // Button hierarchy: one primary per screen
+                // (Run / Open / Run again), tonal secondaries,
+                // toolbar chips, mono symbol keys. Bottom-nav
+                // items (Files/Editor/Run/Settings, actions
+                // 0..3) keep the tabs styling untouched.
+                if e.text[i] == "Run" {
+                    if e.action[i] > 4 { capsid_btn_primary(e, i) }
+                }
+                if e.text[i] == "Run again" { capsid_btn_primary(e, i) }
+                if e.text[i] == "Open" { capsid_btn_primary(e, i) }
+                if e.text[i] == "Commands" { capsid_btn_tonal(e, i) }
+                if e.text[i] == "New file" { capsid_btn_tonal(e, i) }
+                if e.text[i] == "Save" { capsid_btn_tonal(e, i) }
+                if e.text[i] == "Clear" { capsid_btn_tonal(e, i) }
+                if e.text[i] == "Close" { capsid_btn_tonal(e, i) }
+                if e.text[i] == "Format" { capsid_btn_chip(e, i) }
+                if e.text[i] == "Check" { capsid_btn_chip(e, i) }
+                if e.text[i] == "Outline" { capsid_btn_chip(e, i) }
+                if e.text[i] == "Undo" { capsid_btn_chip(e, i) }
+                if e.text[i] == "Find" { capsid_btn_chip(e, i) }
+                if e.text[i] == "<" { capsid_btn_key(e, i) }
+                if e.text[i] == ">" { capsid_btn_key(e, i) }
+                if e.text[i] == "{" { capsid_btn_key(e, i) }
+                if e.text[i] == "}" { capsid_btn_key(e, i) }
+                if e.text[i] == "(" { capsid_btn_key(e, i) }
+                if e.text[i] == ")" { capsid_btn_key(e, i) }
+                if e.text[i] == "=" { capsid_btn_key(e, i) }
+                if e.text[i] == ";" { capsid_btn_key(e, i) }
+                if e.text[i] == "->" { capsid_btn_key(e, i) }
+                if e.text[i] == "::" { capsid_btn_key(e, i) }
             }
             if kind == FUSION_VISION {
                 if capsid_starts(e.text[i], "Status: ") == 1 {
@@ -630,7 +1044,7 @@ pulse capsid_rebuild(e: mut_ref Fusion) {
                 if e.fg[i] == fusion_color("#8A8AA3") {
                     e.fg[i] = e.th_muted
                 }
-                if theme_light == 1 {
+                if theme_mode == 1 {
                     if e.fg[i] == fusion_color("#A8D8FF") {
                         e.fg[i] = fusion_color("#2456A6")
                     }
@@ -648,18 +1062,30 @@ pulse capsid_rebuild(e: mut_ref Fusion) {
         i += 1
     }
     if radio_dark >= 0 {
-        if theme_light == 1 {
+        if theme_mode == 1 {
             fusion_radio_select(e, radio_light)
+        } elif theme_mode == 2 {
+            fusion_radio_select(e, radio_github)
         } else {
             fusion_radio_select(e, radio_dark)
+        }
+    }
+    if backend_0 >= 0 {
+        if backend_idx == 1 {
+            fusion_radio_select(e, backend_1)
+        } elif backend_idx == 2 {
+            fusion_radio_select(e, backend_2)
+        } else {
+            fusion_radio_select(e, backend_0)
         }
     }
     if list_node >= 0 {
         capsid_refilter(e)
     }
     field_node = -1
-    if tab == 0 { field_node = search_node }
-    if tab == 1 { field_node = editor_node }
+    if palette_on == 1 { field_node = palette_node }
+    elif tab == 0 { field_node = search_node }
+    elif tab == 1 { field_node = editor_node }
     e.focus = -1
 }
 
@@ -678,11 +1104,100 @@ pulse capsid_open(e: mut_ref Fusion, index: int) {
 }
 
 pulse capsid_run(e: mut_ref Fusion) {
-    output = capsid_run_output(capsid_content(file_idx))
+    output = f"[{capsid_backend_name()}] {capsid_name(file_idx)}\n" + capsid_run_output(capsid_content(file_idx))
     runs = runs + 1
     tab = 2
     status = f"Ran {capsid_name(file_idx)}"
     capsid_rebuild(e)
+}
+
+pulse capsid_snapshot() {
+    undo_text = capsid_content(file_idx)
+    undo_file = file_idx
+}
+
+pulse capsid_do_format(e: mut_ref Fusion) {
+    capsid_snapshot()
+    capsid_set_content(file_idx, capsid_format(capsid_content(file_idx)))
+    tab = 1
+    palette_on = 0
+    status = f"Formatted {capsid_name(file_idx)}"
+    capsid_rebuild(e)
+}
+
+pulse capsid_do_check(e: mut_ref Fusion) {
+    panel_title = "Problems"
+    panel_text = capsid_check(capsid_content(file_idx))
+    show_panel = true
+    tab = 1
+    palette_on = 0
+    status = f"{capsid_problem_count} problem(s)"
+    capsid_rebuild(e)
+}
+
+pulse capsid_do_outline(e: mut_ref Fusion) {
+    panel_title = "Outline"
+    panel_text = capsid_outline(capsid_content(file_idx))
+    show_panel = true
+    tab = 1
+    palette_on = 0
+    status = "Outline"
+    capsid_rebuild(e)
+}
+
+pulse capsid_command(e: mut_ref Fusion, cmd: int) {
+    palette_on = 0
+    palette_query = ""
+    if cmd == 0 { capsid_run(e) }
+    elif cmd == 1 { capsid_do_format(e) }
+    elif cmd == 2 { capsid_do_check(e) }
+    elif cmd == 3 { capsid_do_outline(e) }
+    elif cmd == 4 {
+        untitled += 1
+        atom created = capsid_add_file(f"untitled{untitled}.xp", "pulse main() {\n    beam \"New file\"\n}\n")
+        capsid_open(e, created)
+    } elif cmd == 5 {
+        capsid_set_dirty(e, 0)
+        tab = 1
+        status = f"Saved {capsid_name(file_idx)}"
+        capsid_rebuild(e)
+    } elif cmd == 6 { tab = 0
+        status = "Files"
+        capsid_rebuild(e)
+    } elif cmd == 7 { tab = 1
+        status = "Editor"
+        capsid_rebuild(e)
+    } elif cmd == 8 { tab = 3
+        status = "Settings"
+        capsid_rebuild(e)
+    } elif cmd == 9 { theme_mode = 0
+        status = "Capsid Dark"
+        capsid_rebuild(e)
+    } elif cmd == 10 { theme_mode = 1
+        status = "Capsid Light"
+        capsid_rebuild(e)
+    } elif cmd == 11 { theme_mode = 2
+        status = "GitHub Dark"
+        capsid_rebuild(e)
+    }
+}
+
+pulse capsid_insert_sym(e: mut_ref Fusion, idx: int) {
+    if editor_node < 0 { return }
+    capsid_snapshot()
+    atom text = capsid_sym_text(idx)
+    shadow i = 0
+    while i < text.len() {
+        fusion_text_field_insert(e, editor_node, cast(text.byte_at(i), int))
+        i += 1
+    }
+    capsid_set_content(file_idx, fusion_text_field_value(e, editor_node))
+    if autosave == 1 {
+        capsid_set_dirty(e, 0)
+    } else {
+        capsid_set_dirty(e, 1)
+    }
+    e.focus = editor_node
 }
 
 pulse app_drain(e: mut_ref Fusion) {
@@ -692,7 +1207,11 @@ pulse app_drain(e: mut_ref Fusion) {
             if ev <= 4 {
                 if tab != ev - 1 {
                     tab = ev - 1
+                    palette_on = 0
                     status = "Ready"
+                    capsid_rebuild(e)
+                } elif palette_on == 1 {
+                    palette_on = 0
                     capsid_rebuild(e)
                 }
             } elif ev == act_run {
@@ -723,17 +1242,91 @@ pulse app_drain(e: mut_ref Fusion) {
                     capsid_set_status(e, "Auto-save off")
                 }
             } elif ev == act_dark {
-                if theme_light != 0 {
-                    theme_light = 0
+                if theme_mode != 0 {
+                    theme_mode = 0
                     status = "Capsid Dark"
                     capsid_rebuild(e)
                 }
             } elif ev == act_light {
-                if theme_light != 1 {
-                    theme_light = 1
+                if theme_mode != 1 {
+                    theme_mode = 1
                     status = "Capsid Light"
                     capsid_rebuild(e)
                 }
+            } elif ev == act_github {
+                if theme_mode != 2 {
+                    theme_mode = 2
+                    status = "GitHub Dark"
+                    capsid_rebuild(e)
+                }
+            } elif ev == act_backend {
+                // Radio group value: which backend is selected now.
+                shadow picked = backend_idx
+                shadow bi = 0
+                while bi < e.kind.len() {
+                    if e.kind[bi] == FUSION_RADIO {
+                        if e.value_i[bi] == 1 {
+                            if e.text[bi] == "transpiler" { picked = 0 }
+                            if e.text[bi] == "xil" { picked = 1 }
+                            if e.text[bi] == "lysogen" { picked = 2 }
+                        }
+                    }
+                    bi += 1
+                }
+                backend_idx = picked
+                capsid_set_status(e, f"Backend: {capsid_backend_name()}")
+            } elif ev == act_palette {
+                palette_on = 1
+                palette_query = ""
+                status = "Command palette"
+                capsid_rebuild(e)
+            } elif ev == act_palette_close {
+                palette_on = 0
+                status = "Ready"
+                capsid_rebuild(e)
+            } elif ev == act_format {
+                capsid_do_format(e)
+            } elif ev == act_check {
+                capsid_do_check(e)
+            } elif ev == act_outline {
+                capsid_do_outline(e)
+            } elif ev == act_prev {
+                shadow prev_idx = file_idx - 1
+                if prev_idx < 0 { prev_idx = file_count - 1 }
+                capsid_open(e, prev_idx)
+            } elif ev == act_next {
+                shadow next_idx = file_idx + 1
+                if next_idx >= file_count { next_idx = 0 }
+                capsid_open(e, next_idx)
+            } elif ev == act_find {
+                palette_on = 1
+                palette_query = ""
+                status = "Command palette"
+                capsid_rebuild(e)
+            } elif ev == act_undo {
+                if undo_file == file_idx {
+                    if undo_text.len() > 0 {
+                        capsid_set_content(file_idx, undo_text)
+                        status = "Undone"
+                        capsid_rebuild(e)
+                    }
+                }
+            } elif ev == sym_0 {
+                capsid_insert_sym(e, 0)
+            } elif ev == sym_1 {
+                capsid_insert_sym(e, 1)
+            } elif ev == sym_2 {
+                capsid_insert_sym(e, 2)
+            } elif ev == sym_3 {
+                capsid_insert_sym(e, 3)
+            } elif ev == sym_4 {
+                capsid_insert_sym(e, 4)
+            } elif ev == sym_5 {
+                capsid_insert_sym(e, 5)
+            } elif ev == sym_6 {
+                capsid_insert_sym(e, 6)
+            } elif ev == sym_7 {
+                capsid_insert_sym(e, 7)
             } elif ev == act_font {
                 if slider_node >= 0 {
                     font_px = fusion_slider_value(e, slider_node)
@@ -751,7 +1344,11 @@ pulse app_drain(e: mut_ref Fusion) {
                 if ev >= list_action {
                     atom row = ev - list_action
                     if row < row_count {
-                        capsid_open(e, capsid_row_at(row))
+                        if palette_on == 1 {
+                            capsid_command(e, capsid_row_at(row))
+                        } else {
+                            capsid_open(e, capsid_row_at(row))
+                        }
                     }
                 }
             }
@@ -765,6 +1362,15 @@ pulse app_frame(e: mut_ref Fusion, now_ms: int) -> int {
     app_drain(e)
     // Live sync: search filters as you type, editor edits mark
     // dirty (or auto-save) without waiting for Enter.
+    if palette_on == 1 {
+        if palette_node >= 0 {
+            atom value = fusion_text_field_value(e, palette_node)
+            if value != palette_query {
+                palette_query = value
+                capsid_refilter(e)
+            }
+        }
+    }
     if tab == 0 {
         if search_node >= 0 {
             atom value = fusion_text_field_value(e, search_node)
@@ -789,8 +1395,11 @@ pulse app_frame(e: mut_ref Fusion, now_ms: int) -> int {
             }
         }
     }
-    if theme_light == 1 {
+    if theme_mode == 1 {
         return fusion_render_dl(e, fusion_color("#F6F6FB"))
+    }
+    if theme_mode == 2 {
+        return fusion_render_dl(e, fusion_color("#0D1117"))
     }
     return fusion_render_dl(e, fusion_color("#0D0D1A"))
 }

@@ -330,6 +330,25 @@ pulse fusion_pick(force: int, fixed: int, fill: int, avail: int, natural: int) -
     return natural
 }
 
+// A subtree holding a scrollable viewport (lazy list / scroll)
+// can absorb a column overflow by shrinking the viewport --
+// the rows scroll instead of pushing later siblings (a footer
+// row, the bottom bar) off-screen. Used by the overflow shrink
+// in fusion_layout_node: a screen branch like a command palette
+// (title + search + lazy list + Close row) inside a bounded
+// content area must fit, with the list as the flexible part,
+// even when the branch itself carries no weight.
+pulse fusion_contains_scrollable(e: ref Fusion, id: int) -> int {
+    if e.kind[id] == FUSION_LAZY_LIST { return 1 }
+    if e.kind[id] == FUSION_SCROLL { return 1 }
+    shadow child = e.first_child[id]
+    while child != -1 {
+        if fusion_contains_scrollable(e, child) == 1 { return 1 }
+        child = e.next_sibling[child]
+    }
+    return 0
+}
+
 pulse fusion_layout_node(e: mut_ref Fusion, id: int, x: int, y: int, force_w: int, force_h: int, avail_w: int, avail_h: int) {
     atom kind = e.kind[id]
     if kind == FUSION_VISION {
@@ -483,10 +502,13 @@ pulse fusion_layout_node(e: mut_ref Fusion, id: int, x: int, y: int, force_w: in
         e.w[id] = fusion_pick(force_w, e.fixed_w[id], e.fill_w[id], avail_w, avail_w)
         e.h[id] = fusion_pick(force_h, e.fixed_h[id], e.fill_h[id], avail_h, avail_h)
         e.content_h[id] = fusion_lazy_count(e, id) * e.step_i[id]
-        shadow max_scroll2 = e.content_h[id] - e.h[id]
-        if max_scroll2 < 0 { max_scroll2 = 0 }
-        if e.scroll_y[id] > max_scroll2 { e.scroll_y[id] = max_scroll2 }
-        if e.scroll_y[id] < 0 { e.scroll_y[id] = 0 }
+        // No scroll clamp here: layout also runs as a provisional
+        // measure pass at the full offered bound (weight children
+        // get a force even then), which can exceed the content
+        // and would clamp scroll_y to 0 every frame -- drag
+        // scroll then never sticks. Every writer of scroll_y
+        // (drag, scroll_by/to, pull) already clamps to the real
+        // arranged viewport; paint clamps the visible window.
         return
     }
     // Containers: Orbit / OrbitH / Signal / Scroll / Overlay.
@@ -538,10 +560,8 @@ pulse fusion_layout_node(e: mut_ref Fusion, id: int, x: int, y: int, force_w: in
     e.h[id] = own_h
     if kind == FUSION_SCROLL {
         e.content_h[id] = content_main + pad_y * 2
-        shadow max_scroll = e.content_h[id] - own_h
-        if max_scroll < 0 { max_scroll = 0 }
-        if e.scroll_y[id] > max_scroll { e.scroll_y[id] = max_scroll }
-        if e.scroll_y[id] < 0 { e.scroll_y[id] = 0 }
+        // No scroll clamp here either (provisional measure pass,
+        // see the lazy list above); writers clamp, paint clips.
     }
     atom inner_w = fusion_max(own_w - pad_x * 2, 0)
     atom inner_h = fusion_max(own_h - pad_y * 2, 0)
@@ -572,16 +592,27 @@ pulse fusion_layout_node(e: mut_ref Fusion, id: int, x: int, y: int, force_w: in
     // later siblings off-screen / over each other. Without this
     // a fixed-height Scroll + weight kept its full height and
     // the footer label overlapped the scroll rows.
+    // With no weight child, a negative extra is still kept (except
+    // inside a Scroll, whose content is meant to overflow): pass 2
+    // hands the overflow to a child subtree holding a scrollable
+    // viewport, shrinking the viewport so the rows scroll. Without
+    // this a lazy list measured at the full offered height, its
+    // viewport equalled its content (max scroll 0, drag did
+    // nothing) and the rows + footer ran under the bottom bar --
+    // the Capsid command-palette bug.
     if extra < 0 {
-        if total_weight == 0 { extra = 0 }
+        if kind == FUSION_SCROLL { extra = 0 }
     }
     // Justify only moves children when no weight child consumes extra.
     shadow cursor = 0
     if kind == FUSION_SCROLL { cursor = 0 - e.scroll_y[id] }
     if total_weight == 0 {
-        if e.justify[id] == FUSION_CENTER { cursor = extra / 2 }
-        if e.justify[id] == FUSION_END { cursor = extra }
+        if extra > 0 {
+            if e.justify[id] == FUSION_CENTER { cursor = extra / 2 }
+            if e.justify[id] == FUSION_END { cursor = extra }
+        }
     }
+    shadow overflow = extra
     // Pass 2: arrange at real positions with weight/stretch forces.
     shadow seen = 0
     // RTL mirroring: horizontal containers lay children out in
@@ -622,6 +653,25 @@ pulse fusion_layout_node(e: mut_ref Fusion, id: int, x: int, y: int, force_w: in
                     if child_force_main < floor_main { child_force_main = floor_main }
                 }
                 if child_force_main < 0 { child_force_main = 0 }
+            }
+        } elif overflow < 0 {
+            // No weight anywhere: a subtree holding a scrollable
+            // viewport absorbs the overflow (down to its measured
+            // minimum), so the viewport shrinks and scrolls
+            // instead of overflowing the bounded container.
+            if horizontal == 0 {
+                if fusion_contains_scrollable(e, child) == 1 {
+                    shadow nat_main2 = e.h[child]
+                    atom child_m2 = fusion_measure6(e, child, inner_w, inner_h)
+                    shadow floor_main2 = child_m2[3]
+                    if floor_main2 > inner_main { floor_main2 = inner_main }
+                    child_force_main = nat_main2 + overflow
+                    if child_force_main < floor_main2 {
+                        child_force_main = floor_main2
+                    }
+                    if child_force_main < 0 { child_force_main = 0 }
+                    overflow = overflow + (nat_main2 - child_force_main)
+                }
             }
         }
         shadow child_force_cross = -1

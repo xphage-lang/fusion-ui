@@ -244,12 +244,16 @@ Slint-inspired, Fusion's own implementation (study plan:
 borrowing only, no Slint code/assets):
 
 - **F1 font**: Inter Regular/Medium/SemiBold SDF atlas
-  (20x24 distance cells, per-glyph advance/bearing in 1/256 em,
-  GPOS kerning pairs), mono face (DejaVu Sans Mono) reserved for
+  (40x48 distance texels per glyph -- 2 per logical px, spread
+  +-1.5px -- per-glyph advance/bearing in 1/256 em, GPOS
+  kerning pairs), mono face (DejaVu Sans Mono) reserved for
   code surfaces via `weave_font_family`. DL glyph seed carries
   the face (`face * 128 + code`); the GLES shader smoothsteps
-  the distance field with fwidth AA, the oracle samples the
-  same field bilinearly. ASCII atlas only -- non-ASCII keeps
+  the distance field with one-physical-pixel fwidth AA and a
+  half-texel-correct UV, the oracle samples the same field
+  bilinearly. (First cut was 1 texel/logical px, +-3px spread:
+  phone proof 2026-12-15 showed grey, soft stems at 3x scale
+  next to native text; the denser field is the fix.) ASCII atlas only -- non-ASCII keeps
   the shaped shell path (F2 measured shaped metrics + packed
   dynamic atlas, F3 run-based shaping, still ahead).
 - **Damage/frame scheduling**: scene signature over paint-read

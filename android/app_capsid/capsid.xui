@@ -1,16 +1,26 @@
 // capsid.xui -- Capsid mobile, declarative .xui.
-// Four real screens (Files / Editor / Run / Settings) in one
-// Scaffold; glue.xp0 owns the state machine, flips the show_*
-// flux flags and rebuilds this scene on navigation, wires every
-// emit/absorb action, live-filters the file list from the Probe
-// field, syncs the editor field, applies the light/dark theme
-// and executes the current file's beam output on Run.
+//
+// Desktop Capsid functionality translated for a phone (lessons
+// from VS Code / Xcode / JetBrains / Zed / Acode / Spck: editor
+// first, one fast way to find anything, diagnostics in status +
+// panel, sheets/palette instead of sidebars, symbol accessory
+// row above the keyboard):
+//   - Files: search names AND content, layer subtitles, preview
+//   - Editor: breadcrumb, Format / Check / Outline toolbar,
+//     symbol accessory row, Problems/Outline panel, status strip
+//   - Commands: command palette (quick open) from the top bar
+//   - Run: output card + builds counter
+//   - Settings: auto-save, Capsid Dark / Light / GitHub Dark,
+//     backend selector, editor font slider
+// glue.xp0 owns the state machine and makes every control real.
 // Compiled by the XPhage compiler's native .xui lowering.
 
 flux show_files: bool = true
 flux show_editor: bool = false
 flux show_run: bool = false
 flux show_settings: bool = false
+flux show_palette: bool = false
+flux show_panel: bool = false
 flux runs: int = 0
 flux status: str = "Ready"
 flux current_file: str = "main.xp"
@@ -18,6 +28,10 @@ flux preview: str = ""
 flux output: str = "Tap Run to execute the current file."
 flux dirty_label: str = "Saved"
 flux font_label: str = "Editor font: 14"
+flux breadcrumb: str = "capsid"
+flux status_strip: str = ""
+flux panel_title: str = "Problems"
+flux panel_text: str = ""
 
 atom card = weave().fill_width().corner_radius(20).padding(18, 20).theme(surface).elevation(3)
 
@@ -25,9 +39,27 @@ fusion CapsidMobile {
     Scaffold {
         top_bar: BeamBar("Capsid") {
             Spacer(weight: 1)
+            Trigger("Commands") { emit "palette" }
+            Spacer(8)
             Trigger("Run") { emit "run_top" }
         }
-        content: Orbit(weave().padding(20, 24).gap(16).theme(background)) {
+        content: Orbit(weave().padding(20, 24).gap(14).theme(background)) {
+            probe show_palette {
+                Orbit(weave().gap(14)) {
+                    Vision("Command Palette").type(subtitle, semibold)
+                    Probe("Search commands...") { absorb "on_palette" }.fill_width()
+                    Stream(row_h: 54) {
+                        Vision("Run")
+                    }.weight(1)
+                    OrbitH {
+                        Trigger("Close") { emit "palette_close" }
+                        Spacer(weight: 1)
+                        Vision(f"Status: {status}").type(caption).color("#8A8AA3")
+                    }.align(center)
+                }.weight(1)
+            } diverge {
+                Spacer(0)
+            }
             probe show_files {
                 Orbit(weave().gap(14)) {
                     Probe("Search files...") { absorb "on_search" }.fill_width()
@@ -47,19 +79,63 @@ fusion CapsidMobile {
                     Stream(row_h: 62) {
                         Vision("main.xp")
                     }.weight(1)
-                }
+                }.weight(1)
             } diverge {
                 Spacer(0)
             }
             probe show_editor {
-                Orbit(weave().gap(14)) {
+                Orbit(weave().gap(10)) {
                     OrbitH {
+                        Trigger("<") { emit "prev_file" }
+                        Spacer(8)
                         Vision(f"{current_file}").type(subtitle, semibold)
                         Spacer(weight: 1)
                         Vision(f"{dirty_label}").type(caption).color("#8A8AA3")
+                        Spacer(8)
+                        Trigger(">") { emit "next_file" }
+                    }.align(center)
+                    Vision(f"{breadcrumb}").type(caption).color("#8A8AA3")
+                    OrbitH {
+                        Trigger("Format") { emit "format" }
+                        Spacer(8)
+                        Trigger("Check") { emit "check" }
+                        Spacer(8)
+                        Trigger("Outline") { emit "outline" }
+                        Spacer(8)
+                        Trigger("Undo") { emit "undo" }
+                        Spacer(8)
+                        Trigger("Find") { emit "find" }
                     }.align(center)
                     Input("Code...") { absorb "editor_changed" }
-                        .fill_width().multiline(true).height(300)
+                        .fill_width().multiline(true).height(230)
+                    OrbitH {
+                        Trigger("{") { emit "sym0" }
+                        Spacer(6)
+                        Trigger("}") { emit "sym1" }
+                        Spacer(6)
+                        Trigger("(") { emit "sym2" }
+                        Spacer(6)
+                        Trigger(")") { emit "sym3" }
+                        Spacer(6)
+                        Trigger("=") { emit "sym4" }
+                        Spacer(6)
+                        Trigger(";") { emit "sym5" }
+                        Spacer(6)
+                        Trigger("->") { emit "sym6" }
+                        Spacer(6)
+                        Trigger("::") { emit "sym7" }
+                    }.align(center)
+                    probe show_panel {
+                        Signal(card) {
+                            Orbit {
+                                Vision(f"{panel_title}").type(body, semibold)
+                                Vision(f"{panel_text}").type(caption)
+                            }
+                        }
+                    } diverge {
+                        Spacer(0)
+                    }
+                    Vision(f"{status_strip}").type(caption).color("#8A8AA3")
                     OrbitH {
                         Trigger("Save") { emit "save_file" }
                         Spacer(10)
@@ -93,11 +169,17 @@ fusion CapsidMobile {
                 Spacer(0)
             }
             probe show_settings {
-                Orbit(weave().gap(14)) {
+                Orbit(weave().gap(12)) {
                     Vision("Settings").type(subtitle, semibold)
                     Tick("Auto-save", true) { absorb "autosave" }
+                    Vision("Theme").type(body, semibold)
                     Choice("Capsid Dark", group: 1, on: true) { absorb "theme_dark" }
                     Choice("Capsid Light", group: 1) { absorb "theme_light" }
+                    Choice("GitHub Dark", group: 1) { absorb "theme_github" }
+                    Vision("Backend").type(body, semibold)
+                    Choice("transpiler", group: 2, on: true) { absorb "backend" }
+                    Choice("xil", group: 2) { absorb "backend" }
+                    Choice("lysogen", group: 2) { absorb "backend" }
                     Vision(f"{font_label}").type(body)
                     Slider(12, 20, 14) { absorb "font_size" }.fill_width()
                     Vision(f"Status: {status}").type(caption).color("#8A8AA3")

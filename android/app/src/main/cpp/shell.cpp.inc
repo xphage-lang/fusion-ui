@@ -139,11 +139,22 @@ static const char *FRAG_SRC =
     "  if (v_misc.y > 1.5 && v_misc.y < 2.5) {\n" /* glyph: SDF atlas, seed = face*128+code */
     "    float face = floor(v_misc.z / 128.0);\n"
     "    float gi = clamp(mod(v_misc.z, 128.0), 32.0, 126.0) - 32.0;\n"
-    "    vec2 cell = vec2(mod(gi, 16.0), face * 6.0 + floor(gi / 16.0));\n"
-    "    vec2 uv = (cell + clamp((p - v_rect.xy) / v_rect.zw, 0.0, 1.0))"
-    "              / vec2(16.0, 24.0);\n"
-    "    float dist = (texture(u_atlas, uv).r * 15.0 - 7.5) / 2.5;\n"
-    "    float aa_w = max(fwidth(dist), 0.02);\n"
+    /* Half-texel inset: sample texel centres, never the cell
+     * boundary (the old uv averaged the neighbouring glyph's
+     * edge texels in and shifted every glyph half a texel --
+     * 1.5 physical px at phone scale 3, a visible softness). */
+    "    vec2 origin = vec2(mod(gi, 16.0) * 40.0,"
+    "                       (face * 6.0 + floor(gi / 16.0)) * 48.0);\n"
+    "    vec2 frac = clamp((p - v_rect.xy) / v_rect.zw, 0.0, 1.0);\n"
+    "    vec2 uv = (origin + 0.5 + frac * vec2(39.0, 47.0))"
+    "              / vec2(640.0, 1152.0);\n"
+    "    float dist = (texture(u_atlas, uv).r * 15.0 - 7.5) / 5.0"
+    "                 + 0.04;\n"
+    /* One physical pixel of AA transition, not two: the old
+     * +-fwidth window spread the edge over 2px and thinned
+     * stems to grey. +0.04 logical px bias compensates
+     * sRGB-space blending, matching native text weight. */
+    "    float aa_w = max(fwidth(dist) * 0.5, 0.01);\n"
     "    col.a *= smoothstep(-aa_w, aa_w, dist);\n"
     "    if (col.a < 0.004) discard;\n"
     "  } else if (v_misc.y > 2.5 && v_misc.y < 3.5) {\n" /* scroll edge fade: opaque mask first, then dissolve (no ghost rows) */
@@ -330,18 +341,19 @@ static void shell_build_scenes(Shell *s) {
         app_restore_field(*s->engine, saved_field, saved_focus ? 1 : 0);
     /* SDF glyph atlas texture from the engine font table:
      * 16 cols x 6 rows per face, 4 faces stacked (Inter
-     * Regular/Medium/SemiBold + mono), 20x24 distance cells,
-     * linear filtering + shader smoothstep = crisp text at
-     * any scale. */
+     * Regular/Medium/SemiBold + mono), 40x48 distance texels
+     * per glyph (2 per logical px, spread +-1.5px), linear
+     * filtering + shader smoothstep = crisp text at phone
+     * scale. */
     if (!s->atlas) {
-        const int AW = 16 * 20, AH = 4 * 6 * 24;
+        const int AW = 16 * 40, AH = 4 * 6 * 48;
         std::vector<unsigned char> tex(AW * AH, 0);
         for (int face = 0; face < 4; face++)
         for (int code = 32; code <= 126; code++) {
             int gi = code - 32;
-            int ox = (gi % 16) * 20, oy = (face * 6 + gi / 16) * 24;
-            for (int r = 0; r < 24; r++)
-                for (int c = 0; c < 20; c++)
+            int ox = (gi % 16) * 40, oy = (face * 6 + gi / 16) * 48;
+            for (int r = 0; r < 48; r++)
+                for (int c = 0; c < 40; c++)
                     tex[(oy + r) * AW + ox + c] = (unsigned char)(
                         fusion_font_sdf(s->engine->font, face, code, c, r) * 17);
         }

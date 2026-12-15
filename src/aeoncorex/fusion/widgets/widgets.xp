@@ -43,10 +43,13 @@ pulse fusion_vision(e: mut_ref Fusion, text: str) -> int {
 // absorbs; fusion_poll_event hands it back after a click / Enter.
 pulse fusion_trigger(e: mut_ref Fusion, label: str, action: int) -> int {
     atom id = fusion_node(e, FUSION_TRIGGER, label)
+    // Buttons read Medium (Material label weight); Regular at
+    // phone scale looked washed out next to native apps.
+    e.font_weight[id] = FUSION_WEIGHT_MEDIUM
     e.action[id] = action
     e.pad_x[id] = 18
-    e.pad_y[id] = 11
-    e.radius[id] = 12
+    e.pad_y[id] = 12
+    e.radius[id] = 14
     e.bg[id] = fusion_color("#6C63FF")
     return id
 }
@@ -632,11 +635,14 @@ pulse fusion_tabs_add(e: mut_ref Fusion, bar: int, label: str) -> int {
     atom item = fusion_trigger(e, label, e.action[bar] + index)
     e.weight[item] = 1
     e.radius[item] = 14
+    e.pad_y[item] = 12
     if index == e.value_i[bar] {
         weave_theme_role(e, item, FUSION_THEME_PRIMARY)
+        e.font_weight[item] = FUSION_WEIGHT_SEMIBOLD
     } else {
         e.bg[item] = -1
         e.fg[item] = e.th_muted
+        e.font_weight[item] = FUSION_WEIGHT_MEDIUM
     }
     fusion_add(e, bar, item)
     return item
@@ -649,10 +655,12 @@ pulse fusion_tabs_select(e: mut_ref Fusion, bar: int, index: int) -> int {
     while child != -1 {
         if i == index {
             weave_theme_role(e, child, FUSION_THEME_PRIMARY)
+            e.font_weight[child] = FUSION_WEIGHT_SEMIBOLD
         } else {
             e.theme_role[child] = FUSION_THEME_NONE
             e.bg[child] = -1
             e.fg[child] = e.th_muted
+            e.font_weight[child] = FUSION_WEIGHT_MEDIUM
         }
         i += 1
         child = e.next_sibling[child]
@@ -677,6 +685,8 @@ pulse fusion_lazy_list(e: mut_ref Fusion, row_h: int, action: int) -> int {
     e.weight[id] = 1
     weave_theme_role(e, id, FUSION_THEME_BACKGROUND)
     e.fg[id] = e.th_text
+    // Row labels Medium, sub stays caption Regular muted.
+    e.font_weight[id] = FUSION_WEIGHT_MEDIUM
     return id
 }
 

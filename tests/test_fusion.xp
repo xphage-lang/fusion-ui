@@ -2455,6 +2455,13 @@ pulse main() -> int {
     // Tabs selection moves the primary binding.
     fusion_tabs_select(e30, tabs30, 2)
     check_eq("tabs selected", fusion_tabs_selected(e30, tabs30), 2)
+    // Button polish: selected tab label Semibold, others Medium;
+    // default trigger corner radius is the modern 14.
+    atom tab_first30 = e30.first_child[tabs30]
+    atom tab_last30 = e30.next_sibling[e30.next_sibling[tab_first30]]
+    check_eq("tab unselected weight medium", e30.font_weight[tab_first30], FUSION_WEIGHT_MEDIUM)
+    check_eq("tab selected weight semibold", e30.font_weight[tab_last30], FUSION_WEIGHT_SEMIBOLD)
+    check_eq("trigger radius 14", e30.radius[ok30], 14)
     // DL parity smoke: professional screen emits commands, no crash.
     fusion_render_dl(e30, e30.th_bg)
     check("dl professional commands", e30.dl_kind.len() > 50)
@@ -2659,8 +2666,11 @@ pulse main() -> int {
         fusion_font_advance(e43.font, FUSION_FACE_MONO, 87))
     weave_font_family(e43, vis43, FUSION_FONT_UI)
     weave_font_weight(e43, vis43, FUSION_WEIGHT_REGULAR)
-    // SDF: glyph centre inside, cell corner outside.
-    check("sdf inside glyph", fusion_font_sdf(e43.font, 0, 72, 4, 12) > 7)
+    // SDF: glyph stem inside, cell corner outside. Texels are
+    // 2 per logical px (40x48) since the 2026-12-15 phone
+    // sharpness fix; H stem sits near texel (8, 24).
+    check_eq("sdf texel density", FUSION_FONT_TEX_W, FUSION_FONT_CELL_W * 2)
+    check("sdf inside glyph", fusion_font_sdf(e43.font, 0, 72, 8, 24) > 7)
     check("sdf outside glyph", fusion_font_sdf(e43.font, 0, 72, 0, 0) < 8)
     // DL seed carries the face for semibold text.
     weave_font_weight(e43, vis43, FUSION_WEIGHT_SEMIBOLD)
@@ -2731,6 +2741,61 @@ pulse main() -> int {
     check_eq("measure max clamps pref w", mbtn45b[1], 160)
     check_eq("measure max clamps min w", mbtn45b[0], 160)
 
+
+    // ---- Palette overflow: scrollable branch in a bounded column ----
+    // Regression (Capsid command palette): a branch Orbit with no
+    // weight holding title + search + lazy list (weight) + Close
+    // row, inside a bounded content column. The list measured at
+    // the full offered height, so its viewport equalled its
+    // content, drag scroll did nothing, and rows + Close ran
+    // under the bottom bar. The viewport must shrink and scroll.
+    shadow e46 = fusion_new(390, 700)
+    atom content46 = fusion_orbit(e46)
+    weave_padding(e46, content46, 20, 24)
+    weave_gap(e46, content46, 14)
+    atom branch46 = fusion_orbit(e46)
+    weave_gap(e46, branch46, 14)
+    atom title46 = fusion_vision(e46, "Command Palette")
+    atom search46 = fusion_search_field(e46, "Search commands...", 14)
+    weave_fill_width(e46, search46)
+    atom list46 = fusion_lazy_list(e46, 54, 300)
+    weave_weight(e46, list46, 1)
+    shadow ci46 = 0
+    while ci46 < 12 {
+        fusion_lazy_add(e46, list46, f"Command {ci46}", "Command")
+        ci46 += 1
+    }
+    atom close46 = fusion_trigger(e46, "Close", 301)
+    fusion_add(e46, branch46, title46)
+    fusion_add(e46, branch46, search46)
+    fusion_add(e46, branch46, list46)
+    fusion_add(e46, branch46, close46)
+    fusion_add(e46, content46, branch46)
+    fusion_set_root(e46, content46)
+    fusion_render(e46, e46.th_bg)
+    check("palette branch fits content",
+        e46.y[branch46] + e46.h[branch46] <= 700 - 24)
+    check("palette close row on screen",
+        e46.y[close46] + e46.h[close46] <= 700 - 24)
+    check("palette list viewport shrinks",
+        e46.h[list46] < e46.content_h[list46])
+    check("palette list can scroll",
+        e46.content_h[list46] - e46.h[list46] > 0)
+    // Drag up inside the list: content follows the finger.
+    fusion_pointer_down(e46, e46.x[list46] + 60, e46.y[list46] + 200)
+    fusion_pointer_move(e46, e46.x[list46] + 60, e46.y[list46] + 80)
+    fusion_pointer_up(e46, e46.x[list46] + 60, e46.y[list46] + 80)
+    check_eq("palette drag scrolls list", e46.scroll_y[list46], 120)
+    fusion_render(e46, e46.th_bg)
+    check_eq("palette scroll survives frame", e46.scroll_y[list46], 120)
+    // Last command reachable at max scroll.
+    fusion_lazy_scroll_to(e46, list46, 11)
+    fusion_render(e46, e46.th_bg)
+    check_eq("palette max scroll reached", e46.scroll_y[list46],
+        e46.content_h[list46] - e46.h[list46])
+    check("palette last row reachable",
+        e46.y[list46] + 11 * 54 - e46.scroll_y[list46] <
+            e46.y[list46] + e46.h[list46])
 
     beam f"{checks - failures}/{checks} checks passed"
     return failures

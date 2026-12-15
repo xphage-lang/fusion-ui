@@ -216,8 +216,11 @@ pulse fusion_sdf_alpha(e: ref Fusion, face: int, code: int, fx: float, fy: float
     atom v11 = cast(fusion_font_sdf(e.font, face, code, x0 + 1, y0 + 1), float)
     shadow v = (v00 * (1.0 - tx) + v10 * tx) * (1.0 - ty) +
         (v01 * (1.0 - tx) + v11 * tx) * ty
-    // Distance in logical px: texel 7.5 = edge, 2.5 texels/px.
-    shadow d = (v - 7.5) / 2.5
+    // Distance in logical px: texel 7.5 = edge, 5 steps/px
+    // (spread +-1.5px). +0.04px bias compensates sRGB-space
+    // alpha blending thinning stems vs native text (phone
+    // proof 2026-12-15); the GPU shader uses the same bias.
+    shadow d = (v - 7.5) / 5.0 + 0.04
     shadow t = (d + 0.5) / 1.0
     if t < 0.0 { t = 0.0 }
     if t > 1.0 { t = 1.0 }
@@ -270,8 +273,8 @@ pulse fusion_draw_text_face(e: mut_ref Fusion, face: int, x: int, y: int, text: 
                     while dy < quad_h {
                         shadow dx = 0
                         while dx < quad_w {
-                            atom fx = (cast(dx, float) + 0.5) * cast(FUSION_FONT_CELL_W, float) / cast(quad_w, float) - 0.5
-                            atom fy = (cast(dy, float) + 0.5) * cast(FUSION_FONT_CELL_H, float) / cast(quad_h, float) - 0.5
+                            atom fx = (cast(dx, float) + 0.5) * cast(FUSION_FONT_TEX_W, float) / cast(quad_w, float) - 0.5
+                            atom fy = (cast(dy, float) + 0.5) * cast(FUSION_FONT_TEX_H, float) / cast(quad_h, float) - 0.5
                             atom cov = fusion_sdf_alpha(e, face, cp, fx, fy)
                             if cov > 0 {
                                 fusion_set_pixel(e, qx + dx, qy + dy, color, alpha * cov / 255)
@@ -432,8 +435,8 @@ pulse fusion_text_lines(e: ref Fusion, id: int, avail_w: int) -> int {
 }
 
 // ============================================================ glyph runs
-// SDF text: the atlas (font.xp) holds a 20x24 signed-distance
-// cell per glyph per face. GPU path emits ONE quad per glyph
+// SDF text: the atlas (font.xp) holds a 40x48-texel signed-
+// distance cell (2 texels per logical px) per glyph per face. GPU path emits ONE quad per glyph
 // (FUSION_DL_GLYPH, seed = face * 128 + code); the shell samples
 // the atlas texture and smoothsteps the distance with fwidth AA,
 // so text stays crisp at any scale. The software oracle samples
@@ -505,12 +508,12 @@ pulse fusion_draw_text_xf(e: mut_ref Fusion, x: int, y: int, text: str, scale: i
                     shadow pen_px = cast((pens[ci] + 8000) / 16000, float)
                     if code2 < 128 {
                         if code2 != 32 {
-                            shadow fx = (lx - pen_px + 2.5 * cast(scale, float)) / cast(scale, float) - 0.5
-                            shadow fy = (ly + 5.0 * cast(scale, float)) / cast(scale, float) - 0.5
+                            shadow fx = ((lx - pen_px + 2.5 * cast(scale, float)) / cast(scale, float)) * 2.0 - 0.5
+                            shadow fy = ((ly + 5.0 * cast(scale, float)) / cast(scale, float)) * 2.0 - 0.5
                             if fx >= -0.5 {
                                 if fy >= -0.5 {
-                                    if fx < cast(FUSION_FONT_CELL_W, float) - 0.5 {
-                                        if fy < cast(FUSION_FONT_CELL_H, float) - 0.5 {
+                                    if fx < cast(FUSION_FONT_TEX_W, float) - 0.5 {
+                                        if fy < cast(FUSION_FONT_TEX_H, float) - 0.5 {
                                             atom cov = fusion_sdf_alpha(e, FUSION_FACE_REGULAR, code2, fx, fy)
                                             if cov > best { best = cov }
                                         }

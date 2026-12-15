@@ -925,12 +925,24 @@ pulse fusion_paint(e: mut_ref Fusion, id: int, dx: int, dy: int, alpha: int) {
         if e.bg[id] >= 0 {
             shadow color = e.bg[id]
             if e.kind[id] == FUSION_TRIGGER {
-                if e.pressed == id { color = fusion_shade(color, 75) }
+                // Button finish: a 1px outline ring (lighter on
+                // dark themes, darker on light) gives the fill a
+                // defined edge against surface cards, where a
+                // flat fill alone looked pasted on. Pressed /
+                // hover shade the whole button, ring included.
+                if e.pressed == id { color = fusion_shade(color, 82) }
                 if e.hover == id {
-                    if e.pressed != id { color = fusion_shade(color, 115) }
+                    if e.pressed != id { color = fusion_shade(color, 110) }
                 }
+                shadow ring_pct = 132
+                if e.theme_mode == 1 { ring_pct = 86 }
+                fusion_fill_rounded(e, nx, ny, e.w[id], e.h[id], e.radius[id], fusion_shade(color, ring_pct), own_alpha)
+                shadow inner_r = e.radius[id] - 1
+                if inner_r < 0 { inner_r = 0 }
+                fusion_fill_rounded(e, nx + 1, ny + 1, e.w[id] - 2, e.h[id] - 2, inner_r, color, own_alpha)
+            } else {
+                fusion_fill_rounded(e, nx, ny, e.w[id], e.h[id], e.radius[id], color, own_alpha)
             }
-            fusion_fill_rounded(e, nx, ny, e.w[id], e.h[id], e.radius[id], color, own_alpha)
         }
     }
     if e.focus == id {
