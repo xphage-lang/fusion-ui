@@ -2884,6 +2884,46 @@ pulse main() -> int {
     fusion_pointer_up(e48, e48.x[first48] + 23, e48.y[first48] + 15)
     check_eq("trigger tap still fires", fusion_poll_event(e48), 400)
 
+    // M1: DL versioning + counters + acceptance baselines.
+    check_eq("dl version is 1", fusion_dl_version(), 1)
+    check_eq("dl shell v1 accepted", fusion_dl_check_version(1), 1)
+    check_eq("dl shell v0 refused", fusion_dl_check_version(0), 0)
+    check_eq("dl shell v2 refused", fusion_dl_check_version(2), 0)
+    check("dl capabilities nonzero", fusion_dl_capabilities() > 0)
+    check("node counter counts arena", fusion_node_count(e48) > 10)
+    fusion_render_dl(e48, e48.th_bg)
+    check("dl counter counts commands", fusion_dl_count(e48) > 0)
+    check("frame counters advance", e48.frames_rendered > 0)
+    // Acceptance 6.2 baseline: 10k-row lazy list, DL stays windowed.
+    shadow e49 = fusion_new(390, 700)
+    atom root49 = fusion_orbit(e49)
+    atom stream49 = fusion_lazy_list(e49, 48, 900)
+    shadow row49 = 0
+    while row49 < 10000 {
+        fusion_lazy_add(e49, stream49, f"file{row49}.xp", "XPhage source")
+        row49 += 1
+    }
+    weave_weight(e49, stream49, 1)
+    weave_fill_width(e49, stream49)
+    fusion_add(e49, root49, stream49)
+    fusion_set_root(e49, root49)
+    fusion_render_dl(e49, e49.th_bg)
+    check("10k list dl windowed", fusion_dl_count(e49) < 500)
+    beam f"acceptance 6.2 baseline: nodes={fusion_node_count(e49)} dl={fusion_dl_count(e49)}"
+    // Acceptance 6.8 baseline: repeated rebuild growth (expected
+    // to grow until P0-2 lifecycle; harness records the number).
+    shadow e50 = fusion_new(390, 700)
+    shadow nav50 = 0
+    while nav50 < 100 {
+        atom r50 = fusion_orbit(e50)
+        atom t50 = fusion_vision(e50, "screen")
+        fusion_add(e50, r50, t50)
+        fusion_set_root(e50, r50)
+        nav50 += 1
+    }
+    beam f"acceptance 6.8 baseline: nodes after 100 rebuilds={fusion_node_count(e50)}"
+    check("6.8 baseline measured", fusion_node_count(e50) >= 200)
+
     beam f"{checks - failures}/{checks} checks passed"
     return failures
 }
