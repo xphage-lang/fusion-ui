@@ -191,7 +191,7 @@ responsibility, dependencies, and public API.
 
 ## 4b. Professional UI stage (Stage A, unreleased)
 
-Implemented and test-verified (413/413 unit + 57/57 flux,
+Implemented and test-verified (454/454 unit + 57/57 flux,
 counter golden byte-exact): navigation stack with deep links,
 overlay layer (dialog/sheet/menu/toast), lazy virtualised
 list, checkbox/radio/progress/chip/avatar/badge/divider/app
@@ -279,3 +279,17 @@ borrowing only, no Slint code/assets):
   `fusion_pointer_cancel`) ends a gesture with no activation.
   Phone report 2026-12-15: scrolling a list fired whatever
   option the finger started/ended on; this is the fix.
+
+
+## 4d. Audit roadmap M1 (2026-12-15, Android focus)
+
+M1 "scroll trust + truth + counters": touch-slop gesture
+arbitration (phone re-test pending on v25+), doc truth pass,
+display-list contract versioned (`FUSION_DL_VERSION` = 1,
+`docs/dl-spec.md`, shell refuses unknown version/kind), and
+counters + acceptance harness baselines in the unit suite
+(454/454 + flux 57/57): 10,000-row lazy list renders 321 DL
+commands (windowed); 100 rebuilds grow the arena to 200 nodes
+— the P0-2 node-lifecycle baseline. Mac/Windows/iOS remain
+future roadmap; Android is the current focus. Next: P0-2
+lifecycle + P0-3 text-run contract.
