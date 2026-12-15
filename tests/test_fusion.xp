@@ -4118,6 +4118,75 @@ pulse main() -> int {
     check("save row above bottom nav",
         e83.y[save83] + e83.h[save83] <= e83.y[nav83] + 1)
 
+    // Capsid's real nesting (probe branch weight 0 wrapping a
+    // weight-1 editor column): the split's natural height is
+    // its panes + divider, NOT the offered bound. Reporting
+    // the bound inflated the branch to 912 in a 628 column,
+    // pushing Copy/Save and the divider off-screen -- the
+    // editor box could be dragged down but never back up,
+    // and the app crashed around it (phone 2026-12-15).
+    shadow e84 = fusion_new(360, 800)
+    atom root84 = fusion_orbit(e84)
+    weave_align(e84, root84, FUSION_STRETCH)
+    fusion_add(e84, root84, fusion_trigger(e84, "Capsid", 1))
+    atom content84 = fusion_orbit(e84)
+    weave_gap(e84, content84, 14)
+    weave_padding(e84, content84, 20, 24)
+    e84.weight[content84] = 1
+    atom branch84 = fusion_orbit(e84)
+    atom col84 = fusion_orbit(e84)
+    weave_gap(e84, col84, 10)
+    e84.weight[col84] = 1
+    fusion_add(e84, col84, fusion_trigger(e84, "Outline", 2))
+    atom split84 = fusion_split(e84, FUSION_SPLIT_VERTICAL,
+        650, 120, 56)
+    weave_fill_width(e84, split84)
+    weave_weight(e84, split84, 1)
+    atom ed84 = fusion_rich_editor(e84, "Code...", 3)
+    weave_fill_width(e84, ed84)
+    weave_height(e84, ed84, 230)
+    atom panel84 = fusion_vision(e84, "No symbols in this file.")
+    fusion_add(e84, split84, ed84)
+    fusion_add(e84, split84, panel84)
+    fusion_add(e84, col84, split84)
+    atom copy84 = fusion_trigger(e84, "Copy", 4)
+    fusion_add(e84, col84, copy84)
+    atom save84 = fusion_trigger(e84, "Save", 5)
+    fusion_add(e84, col84, save84)
+    fusion_add(e84, branch84, col84)
+    fusion_add(e84, content84, branch84)
+    fusion_add(e84, root84, content84)
+    atom nav84 = fusion_trigger(e84, "Files", 6)
+    fusion_add(e84, root84, nav84)
+    fusion_set_root(e84, root84)
+    fusion_render_dl(e84, e84.th_bg)
+    check("nested split natural is panes plus divider",
+        e84.h[split84] <= 330)
+    check("nested copy row on-screen",
+        e84.y[copy84] + e84.h[copy84] <= e84.y[nav84] + 1)
+    check("nested save row on-screen",
+        e84.y[save84] + e84.h[save84] <= e84.y[nav84] + 1)
+    check("nested bottom nav on-screen",
+        e84.y[nav84] + e84.h[nav84] <= 800)
+    // Drag the divider all the way down, then back up: the
+    // divider must stay grabbable on-screen both times.
+    fusion_pointer_down(e84, 180, e84.y[panel84] - 6)
+    check_eq("nested divider grabbable",
+        fusion_gesture_state(e84), FUSION_GESTURE_SPLIT)
+    fusion_pointer_move(e84, 180, 790)
+    fusion_pointer_up(e84, 180, 790)
+    fusion_render_dl(e84, e84.th_bg)
+    check("divider stays on-screen dragged down",
+        e84.y[panel84] - 6 < e84.y[nav84])
+    atom tall84 = e84.h[ed84]
+    fusion_pointer_down(e84, 180, e84.y[panel84] - 6)
+    check_eq("divider regrabbable after drag down",
+        fusion_gesture_state(e84), FUSION_GESTURE_SPLIT)
+    fusion_pointer_move(e84, 180, e84.y[split84] + 130)
+    fusion_pointer_up(e84, 180, e84.y[split84] + 130)
+    fusion_render_dl(e84, e84.th_bg)
+    check("editor box drags back up", e84.h[ed84] < tall84)
+
     beam f"{checks - failures}/{checks} checks passed"
     return failures
 }
