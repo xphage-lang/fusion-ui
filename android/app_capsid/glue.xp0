@@ -381,10 +381,18 @@ pulse capsid_wrap_split(e: mut_ref Fusion) {
     fusion_detach(e, editor_node)
     fusion_detach(e, panel_card)
     atom split = fusion_split(e, FUSION_SPLIT_VERTICAL,
-        split_ratio, 140, 64)
+        split_ratio, 120, 56)
     weave_key(e, split, "capsid-editor-split")
     weave_fill_width(e, split)
-    weave_height(e, split, 350)
+    // No fixed height: a fixed 350 became the split's
+    // measure minimum, so weight shrink could not go below
+    // it and the bottom nav was pushed off-screen when the
+    // Outline panel opened (phone screenshot 2026-12-15).
+    // Weight alone sizes the split to the leftover column
+    // height. The editor pane's fixed 230 likewise must not
+    // become a shrink floor: the split force sizes the pane.
+    weave_weight(e, split, 1)
+    e.fixed_h[editor_node] = -1
     weave_a11y_label(e, split, "Editor and panel divider")
     if after_editor >= 0 {
         capsid_insert_before(e, parent, split, after_editor)
@@ -1110,11 +1118,16 @@ pulse capsid_rebuild(e: mut_ref Fusion) {
                     // spans, line-number gutter, virtualised
                     // lines, selection handles, undo stack.
                     weave_editor(e, i, 1)
-                    if editor_caret > 0 {
-                        if editor_caret <= e.text[i].len() {
-                            e.caret[i] = editor_caret
-                        }
-                    }
+                    // Caret is explicit, including 0: set_value
+                    // leaves caret at end-of-file, and layout
+                    // caret-follow then yanked a fresh file
+                    // into a horizontal scroll (left edge
+                    // clipped, "[package]" -> "ckage]").
+                    e.caret[i] = fusion_clamp(editor_caret, 0,
+                        e.text[i].len())
+                    e.sel_anchor[i] = -1
+                    e.text_scroll[i] = 0
+                    e.editor_follow[i] = 1
                     if editor_first > 0 {
                         e.scroll_y[i] = editor_first *
                             fusion_editor_line_h(e, i)
@@ -1795,6 +1808,14 @@ pulse app_restore_field(e: mut_ref Fusion, text: str, focused: int) {
     if field_node < 0 { return }
     if text.len() > 0 {
         fusion_set_text_field_value(e, field_node, text)
+        if tab == 1 {
+            // Editor restore (surface resize / screenshot):
+            // keep the saved caret, not end-of-file.
+            e.caret[field_node] = fusion_clamp(editor_caret, 0,
+                e.text[field_node].len())
+            e.text_scroll[field_node] = 0
+            e.editor_follow[field_node] = 1
+        }
     }
     if focused == 1 { e.focus = field_node }
 }

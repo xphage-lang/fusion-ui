@@ -403,8 +403,13 @@ static void shell_build_scenes(Shell *s) {
     int avail_h = s->height - s->inset_top_px - s->inset_bottom_px;
     if (avail_h < 320) avail_h = s->height;
     int lh = (int)((float)avail_h / s->scale + 0.5f);
-    if (lh < 480) lh = 480;
-    if (lh > 960) lh = 960;
+    /* No independent 480..960 clamp: clamping logical_h away
+     * from height/scale made vertex and fragment mappings
+     * disagree, squashing/clipping all text whenever a
+     * transient surface size (screenshot shrink animation,
+     * system-bar change) crossed the clamp (phone report
+     * 2026-12-15). Logical size must track the surface. */
+    if (lh < 240) lh = 240;
     s->logical_h = lh;
     std::string saved_field;
     bool saved_focus = false;
@@ -412,8 +417,15 @@ static void shell_build_scenes(Shell *s) {
         saved_field = app_field_text(*s->engine);
         saved_focus = app_field_focused(*s->engine) != 0;
     }
-    delete s->engine;
-    s->engine = new Fusion(fusion_new(s->logical_w, s->logical_h));
+    if (s->engine) {
+        /* Resize in place: deleting the engine on every
+         * surface change (screenshot, rotation, bar toggle)
+         * lost caret/scroll/selection and restored the field
+         * caret-to-end. Scene rebuild keeps glue state. */
+        fusion_resize(*s->engine, s->logical_w, s->logical_h);
+    } else {
+        s->engine = new Fusion(fusion_new(s->logical_w, s->logical_h));
+    }
     app_build(*s->engine);
     if (!saved_field.empty() || saved_focus)
         app_restore_field(*s->engine, saved_field, saved_focus ? 1 : 0);
@@ -864,7 +876,12 @@ static void shell_draw_dl(Shell *s, Fusion &e, float offset_y) {
     glUniform2f(s->u_res, (float)s->width, (float)s->height);
     glUniform1f(s->u_scale, s->scale);
     glUniform1f(s->u_offset_y, offset_y);
-    glUniform1f(s->u_logical_h, (float)s->logical_h);
+    /* Fragment p.y = u_logical_h - fragY/scale must invert
+     * the vertex map dev = logical*scale over u_res=height,
+     * so the uniform is height/scale, NOT the scene logical_h
+     * (they differ by the system insets / transient sizes;
+     * using logical_h shifted and squashed glyphs). */
+    glUniform1f(s->u_logical_h, (float)s->height / s->scale);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, s->atlas);
     glUniform1i(s->u_atlas, 0);

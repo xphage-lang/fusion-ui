@@ -503,6 +503,7 @@ pulse fusion_undo_apply(e: mut_ref Fusion, id: int, from_kind: int, to_kind: int
     e.text[id] = saved_text
     e.caret[id] = fusion_clamp(saved_caret, 0, saved_text.len())
     e.sel_anchor[id] = -1
+    e.editor_follow[id] = 1
     fusion_text_field_ensure_caret(e, id)
     e.undo_suppress = 0
     fusion_touch(e, id, 1, 1)
@@ -569,14 +570,27 @@ pulse fusion_text_field_ensure_caret(e: mut_ref Fusion, id: int) {
         caret_px = fusion_text_width_node(e, id, col_text)
         max_scroll = caret_px - inner + 2
     }
-    if caret_px - e.text_scroll[id] > inner - 2 {
-        e.text_scroll[id] = caret_px - inner + 2
+    // Rich editor: horizontal follow only when a caret-moving
+    // op asked (editor_follow), same rule as vertical below.
+    // Layout calls ensure_caret every frame; following there
+    // yanked a freshly opened / resized editor sideways and
+    // clipped its left edge (phone screenshot 2026-12-15).
+    shadow h_follow = 1
+    if e.editor_mode[id] == FUSION_EDITOR_RICH {
+        if e.editor_follow[id] == 0 { h_follow = 0 }
     }
-    if caret_px < e.text_scroll[id] {
-        e.text_scroll[id] = caret_px
+    if h_follow == 1 {
+        if caret_px - e.text_scroll[id] > inner - 2 {
+            e.text_scroll[id] = caret_px - inner + 2
+        }
+        if caret_px < e.text_scroll[id] {
+            e.text_scroll[id] = caret_px
+        }
+        if max_scroll < 0 { max_scroll = 0 }
+        if e.text_scroll[id] > max_scroll {
+            e.text_scroll[id] = max_scroll
+        }
     }
-    if max_scroll < 0 { max_scroll = 0 }
-    if e.text_scroll[id] > max_scroll { e.text_scroll[id] = max_scroll }
     if e.text_scroll[id] < 0 { e.text_scroll[id] = 0 }
     if e.editor_mode[id] == FUSION_EDITOR_RICH {
         // Vertical follow: scroll_y is the editor's line scroll
@@ -1955,6 +1969,7 @@ pulse fusion_editor_caret_vertical(e: mut_ref Fusion, id: int, dir: int) {
     }
     if i > pos { pos = prev }
     e.caret[id] = pos
+    e.editor_follow[id] = 1
     fusion_text_field_ensure_caret(e, id)
     fusion_touch(e, id, 0, 1)
 }

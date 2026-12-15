@@ -4027,6 +4027,14 @@ pulse main() -> int {
     e81.focus = ed81
     e81.caret[ed81] = 46
     fusion_render_dl(e81, e81.th_bg)
+    // Layout ensure must not yank horizontal scroll when no
+    // caret op asked (fresh file / resize left-clip bug).
+    e81.text_scroll[ed81] = 0
+    e81.editor_follow[ed81] = 0
+    fusion_text_field_ensure_caret(e81, ed81)
+    check_eq("editor layout ensure no h-yank",
+        e81.text_scroll[ed81], 0)
+    e81.editor_follow[ed81] = 1
     fusion_text_field_ensure_caret(e81, ed81)
     check("editor h-scroll engaged", e81.text_scroll[ed81] > 0)
     fusion_render_dl(e81, e81.th_bg)
@@ -4071,6 +4079,44 @@ pulse main() -> int {
     check("status fits inside row",
         e82.x[status82] + e82.w[status82] <= e82.x[row82] + e82.w[row82] + 1)
     check("status width positive", e82.w[status82] > 40)
+
+    // Outline split in a bounded column: weight split shrinks
+    // so the bottom bar stays on-screen (phone 2026-12-15).
+    shadow e83 = fusion_new(360, 540)
+    atom root83 = fusion_orbit(e83)
+    weave_align(e83, root83, FUSION_STRETCH)
+    atom top83 = fusion_trigger(e83, "Capsid", 1)
+    fusion_add(e83, root83, top83)
+    atom col83 = fusion_orbit(e83)
+    weave_gap(e83, col83, 10)
+    weave_padding(e83, col83, 20, 24)
+    e83.weight[col83] = 1
+    atom row83 = fusion_trigger(e83, "Format", 2)
+    fusion_add(e83, col83, row83)
+    atom split83 = fusion_split(e83, FUSION_SPLIT_VERTICAL,
+        650, 120, 56)
+    weave_fill_width(e83, split83)
+    weave_weight(e83, split83, 1)
+    atom ed83 = fusion_rich_editor(e83, "Code...", 3)
+    weave_fill_width(e83, ed83)
+    weave_height(e83, ed83, 230)
+    e83.fixed_h[ed83] = -1
+    atom panel83 = fusion_vision(e83, "No symbols in this file.")
+    fusion_add(e83, split83, ed83)
+    fusion_add(e83, split83, panel83)
+    fusion_add(e83, col83, split83)
+    atom save83 = fusion_trigger(e83, "Save", 4)
+    fusion_add(e83, col83, save83)
+    fusion_add(e83, root83, col83)
+    atom nav83 = fusion_trigger(e83, "Files", 5)
+    fusion_add(e83, root83, nav83)
+    fusion_set_root(e83, root83)
+    fusion_render_dl(e83, e83.th_bg)
+    check("split shrinks inside column", e83.h[split83] < 350)
+    check("bottom nav on-screen with panel open",
+        e83.y[nav83] + e83.h[nav83] <= 540)
+    check("save row above bottom nav",
+        e83.y[save83] + e83.h[save83] <= e83.y[nav83] + 1)
 
     beam f"{checks - failures}/{checks} checks passed"
     return failures

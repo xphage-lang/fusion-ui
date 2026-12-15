@@ -141,6 +141,7 @@ pulse fusion_set_text_field_value(e: mut_ref Fusion, id: int, value: str) {
     e.text[id] = value
     e.caret[id] = value.len()
     e.text_scroll[id] = 0
+    e.editor_follow[id] = 1
     fusion_text_field_ensure_caret(e, id)
     fusion_touch(e, id, 1, 1)
 }
