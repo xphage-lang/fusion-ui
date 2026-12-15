@@ -172,6 +172,31 @@ atom FUSION_DL_IMAGE: int = 5
 // signs render as shaped glyphs instead of '?' (seed 63).
 atom FUSION_DL_TEXT: int = 6
 
+// Display-list contract version (docs/dl-spec.md). Shells must
+// refuse a version they do not implement instead of guessing at
+// kind numbers. Bump on any kind/seed/semantics change.
+atom FUSION_DL_VERSION: int = 1
+// Capability bits a shell declares / the engine requires.
+atom FUSION_DL_CAP_SHAPED_TEXT: int = 1
+atom FUSION_DL_CAP_IMAGE: int = 2
+atom FUSION_DL_CAP_SHADOW: int = 4
+atom FUSION_DL_CAP_TRANSFORM: int = 8
+
+pulse fusion_dl_version() -> int { return FUSION_DL_VERSION }
+pulse fusion_dl_capabilities() -> int {
+    return FUSION_DL_CAP_SHAPED_TEXT + FUSION_DL_CAP_IMAGE + FUSION_DL_CAP_SHADOW + FUSION_DL_CAP_TRANSFORM
+}
+// 1 when a shell implementing `shell_version` may consume this DL.
+pulse fusion_dl_check_version(shell_version: int) -> int {
+    if shell_version == FUSION_DL_VERSION { return 1 }
+    return 0
+}
+// Counters for acceptance/perf harness (M1): live arena size and
+// current display-list command count. Node count only grows today
+// (append-only arena, P0-2) -- the harness measures that baseline.
+pulse fusion_node_count(e: ref Fusion) -> int { return e.kind.len() }
+pulse fusion_dl_count(e: ref Fusion) -> int { return e.dl_kind.len() }
+
 // Strand properties and easings.
 atom FUSION_PROP_ALPHA: int = 0
 atom FUSION_PROP_OFFSET_X: int = 1
