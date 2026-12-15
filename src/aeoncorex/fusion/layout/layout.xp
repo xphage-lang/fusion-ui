@@ -486,6 +486,11 @@ pulse fusion_pick(force: int, fixed: int, fill: int, avail: int, natural: int) -
 pulse fusion_contains_scrollable(e: ref Fusion, id: int) -> int {
     if e.kind[id] == FUSION_LAZY_LIST { return 1 }
     if e.kind[id] == FUSION_SCROLL { return 1 }
+    // A split is likewise a flexible viewport: its panes
+    // force-size to whatever axis it is given, so a bounded
+    // ancestor may shrink the branch holding it instead of
+    // pushing the divider/rows off-screen.
+    if e.kind[id] == FUSION_SPLIT { return 1 }
     shadow child = e.first_child[id]
     while child != -1 {
         if fusion_contains_scrollable(e, child) == 1 { return 1 }
@@ -758,20 +763,62 @@ pulse fusion_layout_node_impl(e: mut_ref Fusion, id: int, x: int, y: int, force_
         return
     }
     if kind == FUSION_SPLIT {
-        // Two panes + divider (gap px). Fills the offered box;
-        // first pane gets ratio per-mille of the axis minus
-        // divider, clamped by both pane min floors.
+        // Two panes + divider (gap px). A forced/fixed/fill
+        // split fills that box; otherwise its NATURAL size is
+        // the panes' natural sizes + divider -- never the
+        // whole offered bound. Reporting avail as natural
+        // inflated every ancestor column (Capsid: split
+        // natural 912 in a 628 column), pushing the rows
+        // below it and the divider itself off-screen, so the
+        // editor box could be dragged down but never back up
+        // (phone report 2026-12-15). First pane gets ratio
+        // per-mille of the axis minus divider, clamped by
+        // both pane min floors.
         if mode == 0 {
             e.x[id] = x
             e.y[id] = y
         }
-        e.w[id] = fusion_pick(force_w, e.fixed_w[id], e.fill_w[id],
-            avail_w, avail_w)
-        e.h[id] = fusion_pick(force_h, e.fixed_h[id], e.fill_h[id],
-            avail_h, avail_h)
         shadow horiz = 0
         if e.step_i[id] == FUSION_SPLIT_HORIZONTAL { horiz = 1 }
         atom divider = fusion_max(e.gap[id], 4)
+        shadow nat_w = 0
+        shadow nat_h = 0
+        shadow measure_pane = e.first_child[id]
+        shadow measure_idx = 0
+        while measure_pane != -1 {
+            if measure_idx < 2 {
+                fusion_layout_node_m(e, measure_pane, 0, 0,
+                    -1, -1, avail_w, avail_h, 1)
+                if horiz == 1 {
+                    nat_w = nat_w + e.lay_nat_w[measure_pane]
+                    nat_h = fusion_max(nat_h,
+                        e.lay_nat_h[measure_pane])
+                } else {
+                    nat_h = nat_h + e.lay_nat_h[measure_pane]
+                    nat_w = fusion_max(nat_w,
+                        e.lay_nat_w[measure_pane])
+                }
+            }
+            measure_idx = measure_idx + 1
+            measure_pane = e.next_sibling[measure_pane]
+        }
+        if measure_idx > 1 {
+            if horiz == 1 { nat_w = nat_w + divider }
+            else { nat_h = nat_h + divider }
+        }
+        if horiz == 1 {
+            if nat_w < e.min_i[id] + e.max_i[id] + divider {
+                nat_w = e.min_i[id] + e.max_i[id] + divider
+            }
+        } else {
+            if nat_h < e.min_i[id] + e.max_i[id] + divider {
+                nat_h = e.min_i[id] + e.max_i[id] + divider
+            }
+        }
+        e.w[id] = fusion_pick(force_w, e.fixed_w[id], e.fill_w[id],
+            avail_w, nat_w)
+        e.h[id] = fusion_pick(force_h, e.fixed_h[id], e.fill_h[id],
+            avail_h, nat_h)
         shadow axis = e.h[id]
         if horiz == 1 { axis = e.w[id] }
         shadow usable = axis - divider
