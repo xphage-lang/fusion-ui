@@ -430,10 +430,20 @@ static GLuint shell_text_texture(Shell *s, const std::string &cluster,
 /* Display list -> GPU draw calls (one, plus one per shaped
  * text cluster so its atlas texture can bind in paint order). */
 static void shell_draw_dl(Shell *s, Fusion &e, float offset_y) {
+    // DL contract v1 (docs/dl-spec.md): refuse unknown versions
+    // loudly instead of guessing at kind numbers.
+    if (FUSION_DL_VERSION != 1) {
+        LOGE("unsupported DL version %lld (shell implements 1)", (long long)FUSION_DL_VERSION);
+        return;
+    }
     std::vector<GpuVert> verts;
     size_t n = e.dl_kind.size();
     verts.reserve(n * 6);
     for (size_t i = 0; i < n; i++) {
+        if (e.dl_kind[i] < 0 || e.dl_kind[i] > 6) {
+            LOGE("unknown DL kind %lld skipped", (long long)e.dl_kind[i]);
+            continue;
+        }
         GpuVert base{};
         float x = (float)e.dl_x[i], y = (float)e.dl_y[i];
         float w = (float)e.dl_w[i], h = (float)e.dl_h[i];
