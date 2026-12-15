@@ -123,8 +123,8 @@ echo "== packaging APK"
 MANIFEST=app/src/main/AndroidManifest.xml
 if [ "${APP_CAPSID:-0}" = "1" ]; then
     MANIFEST="$WORK/AndroidManifest.xml"
-    sed -e 's/android:versionCode="12"/android:versionCode="24"/' \
-        -e 's/android:versionName="0.1.11-proof"/android:versionName="0.1.8-capsid-mobile"/' \
+    sed -e 's/android:versionCode="12"/android:versionCode="25"/' \
+        -e 's/android:versionName="0.1.11-proof"/android:versionName="0.1.9-capsid-mobile"/' \
         -e 's/android:label="Fusion UI Proof"/android:label="Capsid"/' \
         -e 's/package="org.aeoncorex.fusionui.proof"/package="org.aeoncorex.capsid"/' \
         app/src/main/AndroidManifest.xml > "$MANIFEST"

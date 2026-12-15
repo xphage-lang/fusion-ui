@@ -537,9 +537,9 @@ pulse fusion_paint_toggle(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha: i
     atom track_y = ny + (e.h[id] - 24) / 2
     shadow track = fusion_color("#33334F")
     if e.value_i[id] != 0 { track = fusion_color("#6C63FF") }
-    if e.pressed == id { track = fusion_shade(track, 75) }
+    if fusion_is_pressed(e, id) == 1 { track = fusion_shade(track, 75) }
     if e.hover == id {
-        if e.pressed != id { track = fusion_shade(track, 115) }
+        if fusion_is_pressed(e, id) == 0 { track = fusion_shade(track, 115) }
     }
     fusion_fill_rounded(e, track_x, track_y, 44, 24, 12, track, alpha)
     shadow knob_x = track_x + 3
@@ -570,9 +570,9 @@ pulse fusion_paint_slider(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha: i
     fusion_fill_rounded(e, track_x, cy - 3, track_w, 6, 3, fusion_color("#33334F"), alpha)
     atom thumb_x = fusion_slider_thumb_x(e, id)
     shadow fill = fusion_color("#6C63FF")
-    if e.pressed == id { fill = fusion_shade(fill, 75) }
+    if fusion_is_pressed(e, id) == 1 { fill = fusion_shade(fill, 75) }
     if e.hover == id {
-        if e.pressed != id { fill = fusion_shade(fill, 115) }
+        if fusion_is_pressed(e, id) == 0 { fill = fusion_shade(fill, 115) }
     }
     shadow fill_w = thumb_x - track_x + 1
     if fill_w > 0 {
@@ -930,9 +930,9 @@ pulse fusion_paint(e: mut_ref Fusion, id: int, dx: int, dy: int, alpha: int) {
                 // defined edge against surface cards, where a
                 // flat fill alone looked pasted on. Pressed /
                 // hover shade the whole button, ring included.
-                if e.pressed == id { color = fusion_shade(color, 82) }
+                if fusion_is_pressed(e, id) == 1 { color = fusion_shade(color, 82) }
                 if e.hover == id {
-                    if e.pressed != id { color = fusion_shade(color, 110) }
+                    if fusion_is_pressed(e, id) == 0 { color = fusion_shade(color, 110) }
                 }
                 shadow ring_pct = 132
                 if e.theme_mode == 1 { ring_pct = 86 }
@@ -1074,6 +1074,7 @@ pulse fusion_frame_signature(e: ref Fusion, background: int) -> int {
     h = fusion_sig_mix(h, e.focus_visible)
     h = fusion_sig_mix(h, e.hover)
     h = fusion_sig_mix(h, e.pressed)
+    h = fusion_sig_mix(h, e.press_cancelled)
     h = fusion_sig_mix(h, e.theme_mode)
     h = fusion_sig_mix(h, e.th_bg)
     h = fusion_sig_mix(h, e.th_surface)
@@ -2872,7 +2873,7 @@ pulse fusion_paint_checkbox(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha:
     atom box_y = ny + (e.h[id] - 24) / 2
     shadow box = e.th_border
     if e.value_i[id] != 0 { box = e.th_primary }
-    if e.pressed == id { box = fusion_shade(box, 80) }
+    if fusion_is_pressed(e, id) == 1 { box = fusion_shade(box, 80) }
     fusion_fill_rounded(e, nx + e.pad_x[id], box_y, 24, 24, 6, box, alpha)
     if e.value_i[id] == 0 {
         fusion_fill_rounded(e, nx + e.pad_x[id] + 2, box_y + 2, 20, 20, 5, e.th_surface, alpha)
@@ -2958,9 +2959,9 @@ pulse fusion_paint_chip(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha: int
         fg = e.th_on_primary
     }
     if e.hover == id {
-        if e.pressed != id { bg = fusion_shade(bg, 115) }
+        if fusion_is_pressed(e, id) == 0 { bg = fusion_shade(bg, 115) }
     }
-    if e.pressed == id { bg = fusion_shade(bg, 80) }
+    if fusion_is_pressed(e, id) == 1 { bg = fusion_shade(bg, 80) }
     fusion_fill_rounded(e, nx, ny, e.w[id], e.h[id], e.radius[id], bg, alpha)
     if e.value_i[id] == 0 {
         fusion_fill_rounded(e, nx + 1, ny + 1, e.w[id] - 2, e.h[id] - 2, e.radius[id] - 1, e.th_surface, alpha)

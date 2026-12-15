@@ -2370,6 +2370,7 @@ pulse main() -> int {
     fusion_set_text_field_value(e30, search30, "query")
     fusion_render(e30, e30.th_bg)
     fusion_pointer_down(e30, e30.x[search30] + e30.w[search30] - 10, e30.y[search30] + 10)
+    fusion_pointer_up(e30, e30.x[search30] + e30.w[search30] - 10, e30.y[search30] + 10)
     check("search clear empties", fusion_text_field_value(e30, search30) == "")
     check_eq("search clear emits", fusion_poll_event(e30), 14)
     // Theme: light switch recolours bound + verbatim-token nodes.
@@ -2796,6 +2797,92 @@ pulse main() -> int {
     check("palette last row reachable",
         e46.y[list46] + 11 * 54 - e46.scroll_y[list46] <
             e46.y[list46] + e46.h[list46])
+
+    // ---- Touch slop: scrolling must not fire the option ----
+    // Regression (phone report): in scrolling areas a slight
+    // touch while scrolling turned another option on. Cause:
+    // lazy rows selected on pointer-down and activated on
+    // pointer-up even after a scroll drag, and ACTION_CANCEL
+    // was routed to pointer-up. Now selection+activation happen
+    // only on a clean tap release within FUSION_TOUCH_SLOP.
+    shadow e47 = fusion_new(390, 700)
+    atom root47 = fusion_orbit(e47)
+    atom list47 = fusion_lazy_list(e47, 54, 300)
+    shadow ci47 = 0
+    while ci47 < 20 {
+        fusion_lazy_add(e47, list47, f"Option {ci47}", "Command")
+        ci47 += 1
+    }
+    fusion_add(e47, root47, list47)
+    fusion_set_root(e47, root47)
+    fusion_render(e47, e47.th_bg)
+    // Clean tap with a little finger jitter still selects.
+    fusion_pointer_down(e47, 60, 2 * 54 + 20)
+    fusion_pointer_move(e47, 63, 2 * 54 + 26)
+    fusion_pointer_up(e47, 63, 2 * 54 + 26)
+    check_eq("slop tap selects row", fusion_lazy_selected(e47, list47), 2)
+    check_eq("slop tap emits row", fusion_poll_event(e47), 302)
+    // Scroll drag starting on another row: scrolls, selects
+    // nothing, emits nothing -- even though the finger ends
+    // over a different row.
+    fusion_pointer_down(e47, 60, 5 * 54 + 20)
+    check_eq("scroll down does not select", fusion_lazy_selected(e47, list47), 2)
+    fusion_pointer_move(e47, 60, 5 * 54 - 100)
+    check_eq("scroll press un-presses", fusion_is_pressed(e47, list47), 0)
+    fusion_pointer_up(e47, 60, 5 * 54 - 100)
+    check_eq("scroll drag scrolls", e47.scroll_y[list47], 120)
+    check_eq("scroll drag keeps selection", fusion_lazy_selected(e47, list47), 2)
+    check_eq("scroll drag emits nothing", fusion_poll_event(e47), -1)
+    // Even a short scroll past the slop must not click.
+    fusion_pointer_down(e47, 60, 300)
+    fusion_pointer_move(e47, 60, 280)
+    fusion_pointer_up(e47, 60, 280)
+    check_eq("short scroll scrolls", e47.scroll_y[list47], 140)
+    check_eq("short scroll emits nothing", fusion_poll_event(e47), -1)
+    // Platform cancel mid-press: no activation either.
+    e47.scroll_y[list47] = 0
+    fusion_render(e47, e47.th_bg)
+    fusion_pointer_down(e47, 60, 54 + 20)
+    fusion_pointer_cancel(e47)
+    check_eq("cancel keeps selection", fusion_lazy_selected(e47, list47), 2)
+    check_eq("cancel emits nothing", fusion_poll_event(e47), -1)
+    // Trigger inside a Scroll container: drag scrolls the
+    // container and cancels the click; a clean tap still fires.
+    shadow e48 = fusion_new(390, 700)
+    atom root48 = fusion_orbit(e48)
+    atom scroll48 = fusion_scroll(e48)
+    weave_height(e48, scroll48, 200)
+    weave_fill_width(e48, scroll48)
+    shadow ti48 = 0
+    shadow first48 = -1
+    while ti48 < 10 {
+        atom btn48 = fusion_trigger(e48, f"Choice {ti48}", 400 + ti48)
+        if ti48 == 0 { first48 = btn48 }
+        fusion_add(e48, scroll48, btn48)
+        ti48 += 1
+    }
+    fusion_add(e48, root48, scroll48)
+    fusion_set_root(e48, root48)
+    fusion_render(e48, e48.th_bg)
+    atom bx48 = e48.x[first48] + 20
+    atom by48 = e48.y[first48] + 10
+    fusion_pointer_down(e48, bx48, by48)
+    fusion_pointer_move(e48, bx48, by48 - 80)
+    fusion_pointer_up(e48, bx48, by48 - 80)
+    check_eq("scroll container drag scrolls", e48.scroll_y[scroll48], 80)
+    check_eq("scroll container drag no click", fusion_poll_event(e48), -1)
+    fusion_render(e48, e48.th_bg)
+    fusion_pointer_down(e48, 380, e48.y[scroll48] + 100)
+    fusion_pointer_move(e48, 380, e48.y[scroll48] + 60)
+    fusion_pointer_up(e48, 380, e48.y[scroll48] + 60)
+    check("empty-space drag scrolls container", e48.scroll_y[scroll48] > 80)
+    check_eq("empty-space drag emits nothing", fusion_poll_event(e48), -1)
+    e48.scroll_y[scroll48] = 0
+    fusion_render(e48, e48.th_bg)
+    fusion_pointer_down(e48, e48.x[first48] + 20, e48.y[first48] + 10)
+    fusion_pointer_move(e48, e48.x[first48] + 23, e48.y[first48] + 15)
+    fusion_pointer_up(e48, e48.x[first48] + 23, e48.y[first48] + 15)
+    check_eq("trigger tap still fires", fusion_poll_event(e48), 400)
 
     beam f"{checks - failures}/{checks} checks passed"
     return failures

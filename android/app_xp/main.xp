@@ -37,8 +37,6 @@ shadow jpeg_node: int = -1
 shadow scroll_node: int = -1
 shadow field_node: int = -1
 shadow fps_label: int = -1
-shadow dragging_scroll: int = 0
-shadow last_touch_y: int = 0
 shadow chip_node: int = -1
 shadow orb_node: int = -1
 shadow anim_phase: int = 0
@@ -1185,36 +1183,15 @@ pulse app_restore_field(e: mut_ref Fusion, text: str, focused: int) {
     }
 }
 
-// kind: 0 down, 1 move, 2 up. Scroll drag is app-level: a press
-// inside the Scroll node that hits no widget drags the list.
+// kind: 0 down, 1 move, 2 up, 3 cancel. Scroll drag is
+// engine-level now (touch slop + Scroll ancestor tracking in
+// input.xp); the old app-level drag scrolled with no slop and
+// double-scrolled once the engine learned it.
 pulse app_pointer(e: mut_ref Fusion, kind: int, px: int, py: int) {
-    if kind == 0 {
-        last_touch_y = py
-        dragging_scroll = 0
-        if scroll_node >= 0 {
-            if px >= e.x[scroll_node] {
-                if px < e.x[scroll_node] + e.w[scroll_node] {
-                    if py >= e.y[scroll_node] {
-                        if py < e.y[scroll_node] + e.h[scroll_node] {
-                            dragging_scroll = 1
-                        }
-                    }
-                }
-            }
-        }
-        fusion_pointer_down(e, px, py)
-    }
-    if kind == 1 {
-        if dragging_scroll == 1 {
-            fusion_scroll_by(e, scroll_node, last_touch_y - py)
-            last_touch_y = py
-        }
-        fusion_pointer_move(e, px, py)
-    }
-    if kind == 2 {
-        dragging_scroll = 0
-        fusion_pointer_up(e, px, py)
-    }
+    if kind == 0 { fusion_pointer_down(e, px, py) }
+    if kind == 1 { fusion_pointer_move(e, px, py) }
+    if kind == 2 { fusion_pointer_up(e, px, py) }
+    if kind == 3 { fusion_pointer_cancel(e) }
     app_drain(e)
 }
 

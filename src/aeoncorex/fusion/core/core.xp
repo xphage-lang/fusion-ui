@@ -102,6 +102,13 @@ atom FUSION_WEIGHT_BOLD: int = 700
 // text, mono only for code-editor surfaces.
 atom FUSION_FONT_UI: int = 0
 atom FUSION_FONT_MONO: int = 1
+// Touch slop (logical px): a press that moves farther than this
+// from its down point is a scroll/drag, not a tap -- activation
+// is cancelled and a scrollable ancestor/list takes the gesture,
+// so scrolling a list never fires the row/button under the finger
+// on release (Android's scaledTouchSlop is 8dp; 12 logical px is
+// a slightly more forgiving tap on high-density phones).
+atom FUSION_TOUCH_SLOP: int = 12
 
 // Key codes for fusion_key. Printable ASCII (32..126) is the code
 // itself; Tab/Enter/Space/Backspace keep their ASCII values. Keys
@@ -397,6 +404,18 @@ forge Fusion {
     list_sub: Vec<str>
     last_px: int
     last_py: int
+    // Press gesture tracking (touch slop): down point, 1 once the
+    // press moved past FUSION_TOUCH_SLOP (activation cancelled,
+    // scroll owns the gesture), the lazy-list row under the down
+    // point (selected+activated only on a clean tap release, never
+    // on down -- selecting on down made scroll drags light up and
+    // fire whatever row the finger started on), and the scrollable
+    // node (lazy list / Scroll ancestor) the drag scrolls.
+    down_px: int
+    down_py: int
+    press_cancelled: int
+    press_row: int
+    press_scroll: int
     // Text-field depth: selection anchor (-1 none), keyboard
     // type, validation error flag + message, multiline flag.
     sel_anchor: Vec<int>
@@ -515,6 +534,8 @@ pulse fusion_new(fb_w: int, fb_h: int) -> Fusion {
         list_owner: spawn Vec<int> { }, list_label: spawn Vec<str> { },
         list_sub: spawn Vec<str> { },
         last_px: 0, last_py: 0,
+        down_px: 0, down_py: 0, press_cancelled: 0,
+        press_row: -1, press_scroll: -1,
         sel_anchor: spawn Vec<int> { }, kb_type: spawn Vec<int> { },
         error_i: spawn Vec<int> { }, err_text: spawn Vec<str> { },
         multiline: spawn Vec<int> { },

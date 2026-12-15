@@ -266,3 +266,16 @@ borrowing only, no Slint code/assets):
   protocol (text min = longest word), `weave_min_size` /
   `weave_max_size` bounds, overlay sizing and weight-shrink
   floors consume measured constraints.
+- **Touch slop / scroll gesture**: a press that moves past
+  `FUSION_TOUCH_SLOP` (12 logical px) from its down point is a
+  scroll/drag, not a tap -- tap activation is cancelled, the
+  pressed visual clears, and the scrollable node (lazy list, or
+  the nearest `Scroll` ancestor / the `Scroll` container under
+  an empty-space press) takes the gesture with content following
+  the finger. Lazy rows select + activate only on a clean tap
+  release (never on pointer-down), the search clear zone fires
+  only on a tap that stayed inside it, sliders keep their drag,
+  and platform cancel (`ACTION_CANCEL` ->
+  `fusion_pointer_cancel`) ends a gesture with no activation.
+  Phone report 2026-12-15: scrolling a list fired whatever
+  option the finger started/ended on; this is the fix.

@@ -10,7 +10,11 @@
 // src/aeoncorex/fusion/font/font.xp (FUSION_FONT_W for caret geometry). Slider track/thumb
 // geometry here is shared with src/aeoncorex/fusion/render/render.xp paint.
 // Public API: fusion_pointer_move, fusion_pointer_down,
-// fusion_pointer_up, fusion_key, fusion_poll_event, fusion_hit_root.
+// fusion_pointer_up, fusion_pointer_cancel, fusion_key,
+// fusion_poll_event, fusion_hit_root. Presses use a touch slop
+// (FUSION_TOUCH_SLOP): moving past it cancels tap activation and
+// hands the gesture to the scrollable list/Scroll container, so
+// scrolling never fires the option under the finger.
 // Shared-internal: fusion_is_focusable, fusion_abs_x/y,
 // fusion_slider_track_x0/x1, fusion_slider_thumb_x,
 // fusion_text_field_ensure_caret. Internal: the rest.
@@ -444,14 +448,94 @@ pulse fusion_text_field_pointer(e: mut_ref Fusion, id: int, px: int, py: int) {
     fusion_text_field_ensure_caret(e, id)
 }
 
+// 1 while id should paint its pressed state: tracked press that
+// has not been cancelled by moving past the touch slop. Once a
+// press becomes a scroll/drag the widget un-presses visually even
+// though the gesture is still tracked for scrolling.
+pulse fusion_is_pressed(e: ref Fusion, id: int) -> int {
+    if e.press_cancelled == 1 { return 0 }
+    if e.pressed == id { return 1 }
+    return 0
+}
+
+// 1 when (px, py) is farther than FUSION_TOUCH_SLOP from the
+// press down point (either axis): the gesture is a scroll/drag,
+// not a tap.
+pulse fusion_press_beyond_slop(e: ref Fusion, px: int, py: int) -> int {
+    shadow dx = px - e.down_px
+    if dx < 0 { dx = 0 - dx }
+    if dx > FUSION_TOUCH_SLOP { return 1 }
+    shadow dy = py - e.down_py
+    if dy < 0 { dy = 0 - dy }
+    if dy > FUSION_TOUCH_SLOP { return 1 }
+    return 0
+}
+
+// Deepest Scroll container under the point (later siblings on
+// top, inverse-mapped through transforms like fusion_hit), or
+// -1. Lets a drag that starts on empty space / a Vision row
+// inside a Scroll still scroll it, instead of only drags that
+// start on a focusable child.
+pulse fusion_scroll_hit(e: ref Fusion, id: int, px: int, py: int, dx: int, dy: int, xf: Vec<float>) -> int {
+    atom nx = e.x[id] + dx + e.offset_x[id]
+    atom ny = e.y[id] + dy + e.offset_y[id]
+    atom total = fusion_xf_compose(xf, fusion_node_xf(e, id, nx, ny))
+    shadow pt: Vec<float> = spawn Vec<float> { }
+    pt.push(0.0)
+    pt.push(0.0)
+    if fusion_xf_inverse_apply(total, cast(px, float), cast(py, float), pt) == 0 { return -1 }
+    if pt[0] < cast(nx, float) { return -1 }
+    if pt[1] < cast(ny, float) { return -1 }
+    if pt[0] >= cast(nx + e.w[id], float) { return -1 }
+    if pt[1] >= cast(ny + e.h[id], float) { return -1 }
+    shadow kids: Vec<int> = spawn Vec<int> { }
+    shadow child = e.first_child[id]
+    while child != -1 {
+        kids.push(child)
+        child = e.next_sibling[child]
+    }
+    shadow i = kids.len()
+    while i > 0 {
+        i = i - 1
+        atom hit = fusion_scroll_hit(e, kids[i], px, py, dx + e.offset_x[id], dy + e.offset_y[id], total)
+        if hit != -1 { return hit }
+    }
+    if e.kind[id] == FUSION_SCROLL { return id }
+    return -1
+}
+
+pulse fusion_scroll_at(e: ref Fusion, px: int, py: int) -> int {
+    atom top = fusion_overlay_top(e)
+    if top >= 0 {
+        atom hit = fusion_scroll_hit(e, top, px, py, 0, 0, fusion_xf_identity())
+        if hit != -1 { return hit }
+        if e.value_i[top] != FUSION_OVERLAY_TOAST { return -1 }
+    }
+    if e.root < 0 { return -1 }
+    return fusion_scroll_hit(e, e.root, px, py, 0, 0, fusion_xf_identity())
+}
+
+// Scroll the press's scrollable node by dy (content follows the
+// finger), clamped to its content. Lazy lists and Scroll
+// containers share scroll_y/content_h, so one path serves both.
+pulse fusion_press_scroll_by(e: mut_ref Fusion, dy: int) {
+    if e.press_scroll < 0 { return }
+    shadow max_scroll = e.content_h[e.press_scroll] - e.h[e.press_scroll]
+    if max_scroll < 0 { max_scroll = 0 }
+    e.scroll_y[e.press_scroll] = fusion_clamp(
+        e.scroll_y[e.press_scroll] + dy, 0, max_scroll)
+}
+
+pulse fusion_press_reset(e: mut_ref Fusion) {
+    e.pressed = -1
+    e.press_cancelled = 0
+    e.press_row = -1
+    e.press_scroll = -1
+}
+
 pulse fusion_pointer_move(e: mut_ref Fusion, px: int, py: int) {
     e.hover = fusion_hit_root(e, px, py)
-    // Dragging a pressed slider follows the pointer even outside
-    // the track (value clamps), like a real thumb drag.
     if e.pressed >= 0 {
-        if e.kind[e.pressed] == FUSION_SLIDER {
-            fusion_slider_pointer(e, e.pressed, px, py)
-        }
         if e.kind[e.pressed] == FUSION_LAZY_LIST {
             if e.drag_from >= 0 {
                 // Drag-reorder in progress: selection follows.
@@ -465,11 +549,46 @@ pulse fusion_pointer_move(e: mut_ref Fusion, px: int, py: int) {
                 e.last_py = py
                 return
             }
-            // Drag scroll: content follows the finger.
-            shadow max_scroll = e.content_h[e.pressed] - e.h[e.pressed]
-            if max_scroll < 0 { max_scroll = 0 }
-            e.scroll_y[e.pressed] = fusion_clamp(
-                e.scroll_y[e.pressed] + e.last_py - py, 0, max_scroll)
+        }
+        // Dragging a pressed slider follows the pointer even
+        // outside the track (value clamps), like a real thumb
+        // drag. A slider press is a drag by definition, so the
+        // touch slop never cancels it.
+        if e.kind[e.pressed] == FUSION_SLIDER {
+            fusion_slider_pointer(e, e.pressed, px, py)
+            e.last_px = px
+            e.last_py = py
+            return
+        }
+    }
+    if e.pressed >= 0 {
+        if fusion_press_beyond_slop(e, px, py) == 1 {
+            if e.press_cancelled == 0 {
+                // The tap just became a scroll/drag: cancel the
+                // activation and hand the gesture to the
+                // scrollable node, applying the full travel from
+                // the down point so content stays under the
+                // finger from here on.
+                e.press_cancelled = 1
+                e.hover = -1
+                fusion_press_scroll_by(e, e.down_py - py)
+            } else {
+                fusion_press_scroll_by(e, e.last_py - py)
+            }
+        }
+    } else {
+        // No focusable widget under the finger, but a Scroll
+        // container is: same slop, then drag-scroll it.
+        if e.press_scroll >= 0 {
+            if fusion_press_beyond_slop(e, px, py) == 1 {
+                if e.press_cancelled == 0 {
+                    e.press_cancelled = 1
+                    e.hover = -1
+                    fusion_press_scroll_by(e, e.down_py - py)
+                } else {
+                    fusion_press_scroll_by(e, e.last_py - py)
+                }
+            }
         }
     }
     e.last_px = px
@@ -479,6 +598,11 @@ pulse fusion_pointer_move(e: mut_ref Fusion, px: int, py: int) {
 pulse fusion_pointer_down(e: mut_ref Fusion, px: int, py: int) {
     e.last_px = px
     e.last_py = py
+    e.down_px = px
+    e.down_py = py
+    e.press_cancelled = 0
+    e.press_row = -1
+    e.press_scroll = -1
     if fusion_on_scrim(e, px, py) == 1 {
         atom top = fusion_overlay_top(e)
         if e.min_i[top] == 1 {
@@ -489,36 +613,57 @@ pulse fusion_pointer_down(e: mut_ref Fusion, px: int, py: int) {
     }
     e.pressed = fusion_hit_root(e, px, py)
     e.focus_visible = 0
+    // Which node a drag would scroll: the lazy list itself, the
+    // nearest Scroll ancestor of the pressed widget, or the
+    // Scroll container under an empty-space press.
+    if e.pressed >= 0 {
+        if e.kind[e.pressed] == FUSION_LAZY_LIST {
+            e.press_scroll = e.pressed
+        } else {
+            shadow cur = e.parent[e.pressed]
+            while cur != -1 {
+                if e.kind[cur] == FUSION_SCROLL {
+                    e.press_scroll = cur
+                    cur = -1
+                } else {
+                    cur = e.parent[cur]
+                }
+            }
+        }
+    } else {
+        e.press_scroll = fusion_scroll_at(e, px, py)
+    }
     if e.pressed >= 0 {
         e.focus = e.pressed
         if e.kind[e.pressed] == FUSION_SLIDER {
             fusion_slider_pointer(e, e.pressed, px, py)
         }
         if e.kind[e.pressed] == FUSION_TEXT_FIELD {
-            // Search-field clear zone: rightmost 36px clears.
-            if e.value_i[e.pressed] == 1 {
-                if e.text[e.pressed].len() > 0 {
-                    if px >= fusion_abs_x(e, e.pressed) + e.w[e.pressed] - 36 {
-                        fusion_set_text_field_value(e, e.pressed, "")
-                        fusion_emit(e, e.pressed)
-                        e.pressed = -1
-                        return
-                    }
-                }
-            }
+            // Caret placement is immediate; the search-field
+            // clear zone is NOT -- it fires on a clean tap
+            // release (fusion_pointer_up), so a scroll drag
+            // starting on the clear zone cannot wipe the query.
             fusion_text_field_pointer(e, e.pressed, px, py)
         }
         if e.kind[e.pressed] == FUSION_LAZY_LIST {
+            // Remember the row, select nothing yet: selection +
+            // activation happen on a clean tap release only.
+            // Selecting here lit up (and on release fired) the
+            // row a scroll drag started on.
             atom row = (py - fusion_abs_y(e, e.pressed) + e.scroll_y[e.pressed]) / fusion_max(e.step_i[e.pressed], 1)
             if row >= 0 {
                 if row < fusion_lazy_count(e, e.pressed) {
-                    fusion_lazy_select(e, e.pressed, row)
+                    e.press_row = row
                 }
             }
         }
     } else {
-        // Clicking empty space drops keyboard focus.
-        e.focus = -1
+        if e.press_scroll < 0 {
+            // Clicking empty space drops keyboard focus. A press
+            // inside a Scroll container may become a scroll, so
+            // it keeps focus (and the keyboard) until release.
+            e.focus = -1
+        }
     }
 }
 
@@ -535,7 +680,25 @@ pulse fusion_pointer_up(e: mut_ref Fusion, px: int, py: int) {
             }
         }
         e.drag_from = -1
-        e.pressed = -1
+        fusion_press_reset(e)
+        return
+    }
+    // A release far from the down point with no move events in
+    // between (fast flick) is still a scroll, not a tap.
+    if e.press_cancelled == 0 {
+        if e.pressed >= 0 {
+            if e.kind[e.pressed] != FUSION_SLIDER {
+                if fusion_press_beyond_slop(e, px, py) == 1 {
+                    e.press_cancelled = 1
+                    fusion_press_scroll_by(e, e.down_py - py)
+                }
+            }
+        }
+    }
+    if e.press_cancelled == 1 {
+        // Scroll/drag gesture: never activate whatever option
+        // the finger started on or ended over.
+        fusion_press_reset(e)
         return
     }
     if e.pressed >= 0 {
@@ -543,13 +706,46 @@ pulse fusion_pointer_up(e: mut_ref Fusion, px: int, py: int) {
             // Release ends the drag at the release position.
             fusion_slider_pointer(e, e.pressed, px, py)
         } else {
-            atom hit = fusion_hit_root(e, px, py)
-            if hit == e.pressed {
-                fusion_activate(e, hit)
+            if e.kind[e.pressed] == FUSION_TEXT_FIELD {
+                // Search-field clear zone: rightmost 36px, only
+                // when the whole tap stayed inside it.
+                if e.value_i[e.pressed] == 1 {
+                    if e.text[e.pressed].len() > 0 {
+                        if e.down_px >= fusion_abs_x(e, e.pressed) + e.w[e.pressed] - 36 {
+                            if px >= fusion_abs_x(e, e.pressed) + e.w[e.pressed] - 36 {
+                                fusion_set_text_field_value(e, e.pressed, "")
+                                fusion_emit(e, e.pressed)
+                            }
+                        }
+                    }
+                }
+            } else {
+                atom hit = fusion_hit_root(e, px, py)
+                if hit == e.pressed {
+                    if e.kind[e.pressed] == FUSION_LAZY_LIST {
+                        if e.press_row >= 0 {
+                            fusion_lazy_select(e, e.pressed, e.press_row)
+                            fusion_activate(e, hit)
+                        }
+                    } else {
+                        fusion_activate(e, hit)
+                    }
+                }
             }
         }
     }
-    e.pressed = -1
+    fusion_press_reset(e)
+}
+
+// Pointer cancelled by the platform (Android ACTION_CANCEL, a
+// system gesture taking over, ...): end the gesture with no
+// activation. Shells must route cancel here, never to
+// fusion_pointer_up -- a cancelled scroll used to fire the
+// option under the finger.
+pulse fusion_pointer_cancel(e: mut_ref Fusion) {
+    e.drag_from = -1
+    e.hover = -1
+    fusion_press_reset(e)
 }
 
 // Focusable widgets in tree (document) order -- the Tab order.

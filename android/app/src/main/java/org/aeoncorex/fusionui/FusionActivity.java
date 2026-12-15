@@ -215,8 +215,11 @@ public class FusionActivity extends Activity {
             switch (ev.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN: kind = 0; break;
                 case MotionEvent.ACTION_MOVE: kind = 1; break;
-                case MotionEvent.ACTION_UP:
-                case MotionEvent.ACTION_CANCEL: kind = 2; break;
+                case MotionEvent.ACTION_UP: kind = 2; break;
+                // Cancel is NOT an up: routing it to pointer-up
+                // fired whatever option the finger was over when
+                // the system took the gesture away.
+                case MotionEvent.ACTION_CANCEL: kind = 3; break;
                 default: break;
             }
             if (kind >= 0) {

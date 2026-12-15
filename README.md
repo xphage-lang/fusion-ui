@@ -101,6 +101,10 @@ headless and deterministic:
 - Input: pointer hit-testing (deepest `Trigger`, drag-off cancels),
   hover/pressed/focus states, Tab/Enter/Space keyboard focus,
   action-id event queue (the Stage 1 spelling of `emit`/`absorb`).
+  Touch slop: a press moving past 12 logical px becomes a
+  scroll/drag -- tap activation cancels and the lazy list /
+  `Scroll` container scrolls instead, so scrolling never fires
+  the option under the finger; platform cancel never activates.
 - `strand` tween animation (alpha/offset, linear/ease-out/
   ease-in-out) on an injected deterministic clock.
 - Software rasteriser framebuffer: rounded rects, alpha blending,

@@ -1444,6 +1444,7 @@ pulse app_pointer(e: mut_ref Fusion, kind: int, px: int, py: int) {
     if kind == 0 { fusion_pointer_down(e, px, py) }
     if kind == 1 { fusion_pointer_move(e, px, py) }
     if kind == 2 { fusion_pointer_up(e, px, py) }
+    if kind == 3 { fusion_pointer_cancel(e) }
     app_drain(e)
 }
 
