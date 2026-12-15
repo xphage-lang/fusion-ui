@@ -21,7 +21,7 @@ image command). The earlier native shell skeleton proof ran at
 user-verified on a real phone at 60 FPS. The `.xui`
 prototype compiler (`tools/xui_compile.py`, vision-book + README
 vocabulary) lowers declarative `.xui` to the builder API and renders;
-compiler-native lowering is still roadmap in [SPEC.md](SPEC.md).
+compiler-native lowering is implemented (see [SPEC.md](SPEC.md) §4b/§4c).
 
 ## Showcase
 
@@ -57,7 +57,7 @@ absorb "increment" { count = count + 1 }
 ```
 
 Compile and render it today through the prototype compiler
-(compiler-native `.xui` lowering is still roadmap):
+(compiler-native `.xui` lowering implemented):
 
 ```sh
 python3 tools/xui_compile.py examples/widgets.xui -o /tmp/widgets.xp --demo-clicks
@@ -175,7 +175,7 @@ headless and deterministic:
   + decoded-JPEG images, scroll list, live FPS + DL command
   count) rendered through the display-list GLES3 backend — for
   real-phone testing.
-- 384/384 unit + 57/57 flux assertions, `.xui` compile+run, and
+- 454/454 unit + 57/57 flux assertions, `.xui` compile+run, and
   byte-exact golden PPM/PNG comparison (`tests/run_tests.sh`).
 
 ## Run it
@@ -224,12 +224,12 @@ preedit paint + whole-text sync) and the accessibility semantic
 tree + actions are engine-side, and the Android bridges are
 wired: system IME via a transparent editor view, TalkBack via
 an AccessibilityNodeProvider over the tree snapshot — both
-awaiting real-phone verification. `.xui` + `flux` lower
+IME phone-verified (Gboard Bangla/English); TalkBack awaiting real-phone verification. `.xui` + `flux` lower
 natively in the compiler; the Python prototype is a test oracle
 for the original vocabulary only. Remaining honest limits:
 Vulkan/Metal/D3D12/WebGPU backends, own run-based text shaping
 (non-ASCII still shapes in the platform shell; shaped-cluster
-advance is still the fixed 13px until measured metrics land),
+advance is script-aware fixed px until shell-measured metrics land (P0-3)),
 TalkBack real-phone verification, platform hook implementations
 (haptics/share/notify are engine hooks the shells perform),
 multi-asset GPU texture cache in the Android shell (oracle +
