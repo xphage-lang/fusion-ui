@@ -87,7 +87,7 @@ pulse main() -> int {
     fusion_add(e, root, right)
     fusion_layout(e)
     check_eq("root fills framebuffer w", e.w[root], 200)
-    check_eq("text width 2 glyphs", e.w[left], 18)
+    check_eq("text width 2 glyphs", e.w[left], 22)
     check_eq("text height", e.h[left], 16)
     check_eq("left x = padding", e.x[left], 10)
     check_eq("right edge at padding", e.x[right] + e.w[right], 190)
@@ -281,14 +281,14 @@ pulse main() -> int {
     fusion_add(e9, col9, go)
     fusion_layout(e9)
     check_eq("field natural w", e9.w[field], 140)
-    check_eq("field natural h", e9.h[field], 32)
-    check_eq("toggle natural w track+label", e9.w[tog], 97)
+    check_eq("field natural h", e9.h[field], 40)
+    check_eq("toggle natural w track+label", e9.w[tog], 92)
     check_eq("toggle natural h", e9.h[tog], 28)
     check_eq("slider natural w", e9.w[sld], 180)
     check_eq("image sized w", e9.w[img], 80)
     check_eq("image sized h", e9.h[img], 48)
-    check_eq("widget column y toggle", e9.y[tog], 60)
-    check_eq("widget column y slider", e9.y[sld], 100)
+    check_eq("widget column y toggle", e9.y[tog], 68)
+    check_eq("widget column y slider", e9.y[sld], 108)
     check_eq("hit text field", fusion_hit_root(e9, e9.x[field] + 20, e9.y[field] + 16), field)
     check_eq("hit toggle", fusion_hit_root(e9, e9.x[tog] + 20, e9.y[tog] + 14), tog)
     check_eq("hit slider", fusion_hit_root(e9, e9.x[sld] + 90, e9.y[sld] + 14), sld)
@@ -296,17 +296,17 @@ pulse main() -> int {
 
     // ---- widget paint: placeholder, toggle off, slider fill, image
     fusion_render(e9, fusion_color("#000000"))
-    check("placeholder ink dimmed", count_color(e9, e9.x[field], e9.y[field], e9.x[field] + e9.w[field], e9.y[field] + e9.h[field], 0x8A8AA3FF) > 10)
+    check("placeholder ink dimmed", count_color(e9, e9.x[field], e9.y[field], e9.x[field] + e9.w[field], e9.y[field] + e9.h[field], 0xA2A2BCFF) > 10)
     check_eq("field interior bg", fusion_pixel(e9, e9.x[field] + e9.w[field] - 6, e9.y[field] + 16), 0x1A1A2EFF)
-    check_eq("field border unfocused", fusion_pixel(e9, e9.x[field] + 70, e9.y[field]), 0x3A3A55FF)
-    check_eq("toggle off track grey", fusion_pixel(e9, e9.x[tog] + 40, e9.y[tog] + 14), 0x3A3A55FF)
+    check_eq("field border unfocused", fusion_pixel(e9, e9.x[field] + 70, e9.y[field]), 0x33334FFF)
+    check_eq("toggle off track grey", fusion_pixel(e9, e9.x[tog] + 40, e9.y[tog] + 14), 0x33334FFF)
     check_eq("toggle off knob left white", fusion_pixel(e9, e9.x[tog] + 12, e9.y[tog] + 14), 0xFFFFFFFF)
     check("toggle label ink", count_color(e9, e9.x[tog] + 52, e9.y[tog], e9.x[tog] + e9.w[tog], e9.y[tog] + e9.h[tog], 0xFFFFFFFF) > 5)
-    // Slider value 25: thumb centre x=66, track y=114.
-    check_eq("slider filled track accent", fusion_pixel(e9, 40, 114), 0x6C63FFFF)
-    check_eq("slider unfilled track grey", fusion_pixel(e9, 150, 114), 0x3A3A55FF)
-    check_eq("slider thumb white ring", fusion_pixel(e9, 58, 114), 0xFFFFFFFF)
-    check_eq("slider thumb centre dot", fusion_pixel(e9, 66, 114), 0x6C63FFFF)
+    // Slider value 25: thumb centre x=66, track y=122.
+    check_eq("slider filled track accent", fusion_pixel(e9, 40, 122), 0x6C63FFFF)
+    check_eq("slider unfilled track grey", fusion_pixel(e9, 150, 122), 0x33334FFF)
+    check_eq("slider thumb white ring", fusion_pixel(e9, 58, 122), 0xFFFFFFFF)
+    check_eq("slider thumb centre dot", fusion_pixel(e9, 66, 122), 0x6C63FFFF)
     check_eq("image rounded corner cut", fusion_pixel(e9, e9.x[img], e9.y[img]), 0x000000FF)
     check("image gradient differs across", fusion_pixel(e9, e9.x[img] + 8, e9.y[img] + 8) != fusion_pixel(e9, e9.x[img] + 72, e9.y[img] + 40))
     check("image checker cells differ", fusion_pixel(e9, e9.x[img] + 4, e9.y[img] + 20) != fusion_pixel(e9, e9.x[img] + 12, e9.y[img] + 20))
@@ -339,7 +339,7 @@ pulse main() -> int {
     check_eq("click focuses field", e9.focus, field)
     fusion_render(e9, fusion_color("#000000"))
     check_eq("field border accent focused", fusion_pixel(e9, e9.x[field] + 70, e9.y[field]), 0x6C63FFFF)
-    check("caret painted at start", count_color(e9, e9.x[field] + 10, e9.y[field], e9.x[field] + 12, e9.y[field] + e9.h[field], 0xFFFFFFFF) > 10)
+    check("caret painted at start", count_color(e9, e9.x[field] + 16, e9.y[field], e9.x[field] + 18, e9.y[field] + e9.h[field], 0xFFFFFFFF) > 10)
     check_eq("type H handled", fusion_key(e9, 72), 1)
     fusion_key(e9, 105)
     fusion_key(e9, FUSION_KEY_SPACE)
@@ -368,7 +368,7 @@ pulse main() -> int {
     check("placeholder getter", fusion_text_field_placeholder(e9, field) == "Your name")
     fusion_set_text_field_placeholder(e9, field, "Name")
     fusion_render(e9, fusion_color("#000000"))
-    check("placeholder back when empty", count_color(e9, e9.x[field], e9.y[field], e9.x[field] + e9.w[field], e9.y[field] + e9.h[field], 0x8A8AA3FF) > 10)
+    check("placeholder back when empty", count_color(e9, e9.x[field], e9.y[field], e9.x[field] + e9.w[field], e9.y[field] + e9.h[field], 0xA2A2BCFF) > 10)
 
     // ---- text field: long value scrolls, clips, caret stays visible
     shadow e10 = fusion_new(200, 80)
@@ -387,10 +387,10 @@ pulse main() -> int {
         t += 1
     }
     check_eq("long value caret at end", fusion_text_field_caret(e10, narrow), 20)
-    check_eq("long value scrolled", fusion_text_field_scroll(e10, narrow), 112)
+    check_eq("long value scrolled", fusion_text_field_scroll(e10, narrow), 157)
     fusion_render(e10, fusion_color("#000000"))
     check_eq("field text clipped at right edge", count_color(e10, 100, 0, 200, 80, 0xFFFFFFFF), 0)
-    check("caret visible after scroll", count_color(e10, 88, 10, 90, 42, 0xFFFFFFFF) > 5)
+    check("caret visible after scroll", count_color(e10, 80, 10, 100, 50, 0xFFFFFFFF) > 5)
     fusion_key(e10, FUSION_KEY_HOME)
     check_eq("home scrolls back", fusion_text_field_scroll(e10, narrow), 0)
 
@@ -415,21 +415,21 @@ pulse main() -> int {
     fusion_set_toggle(e9, tog, 0)
 
     // ---- slider: click, drag with clamp, arrows, setter clamp
-    fusion_pointer_down(e9, 106, 114)
-    fusion_pointer_up(e9, 106, 114)
+    fusion_pointer_down(e9, 106, 122)
+    fusion_pointer_up(e9, 106, 122)
     check_eq("slider click sets value", fusion_slider_value(e9, sld), 50)
     check_eq("slider click event once", fusion_poll_event(e9), 33)
     check_eq("slider click no double event", fusion_poll_event(e9), -1)
-    fusion_pointer_down(e9, 105, 114)
-    fusion_pointer_move(e9, 500, 114)
+    fusion_pointer_down(e9, 105, 122)
+    fusion_pointer_move(e9, 500, 122)
     check_eq("slider drag clamps max", fusion_slider_value(e9, sld), 100)
-    fusion_pointer_move(e9, -50, 114)
+    fusion_pointer_move(e9, -50, 122)
     check_eq("slider drag clamps min", fusion_slider_value(e9, sld), 0)
-    fusion_pointer_up(e9, -50, 114)
+    fusion_pointer_up(e9, -50, 122)
     check_eq("slider drag event max", fusion_poll_event(e9), 33)
     check_eq("slider drag event min", fusion_poll_event(e9), 33)
     check_eq("slider drag events drained", fusion_poll_event(e9), -1)
-    fusion_pointer_move(e9, 106, 114)
+    fusion_pointer_move(e9, 106, 122)
     check_eq("slider move after release ignored", fusion_slider_value(e9, sld), 0)
     check_eq("slider focused after drag", e9.focus, sld)
     fusion_key(e9, FUSION_KEY_RIGHT)
@@ -460,7 +460,7 @@ pulse main() -> int {
     check_eq("slider max getter", fusion_slider_max(e9, sld), 100)
     fusion_set_slider_value(e9, sld, 100)
     fusion_render(e9, fusion_color("#000000"))
-    check_eq("slider thumb at max end", fusion_pixel(e9, 175, 114), 0xFFFFFFFF)
+    check_eq("slider thumb at max end", fusion_pixel(e9, 175, 122), 0xFFFFFFFF)
 
     // Builder clamps + defaults in a fresh scene; empty click unfocuses.
     shadow e11 = fusion_new(200, 160)
@@ -509,7 +509,7 @@ pulse main() -> int {
     check("software oracle still paints", fusion_pixel(e12, 2, 2) != fusion_color("#12121E") || dl_count > 0)
 
     // ---- Anti-aliased glyph atlas: DL glyph quads + oracle AA.
-    // One DL quad per non-space character (seed = char code); the
+    // One DL quad per non-space character (seed = face*128+code); the
     // software oracle must paint intermediate-alpha edge pixels
     // (not just bg/fg), proving coverage anti-aliasing.
     shadow e13 = fusion_new(220, 90)
@@ -776,9 +776,9 @@ pulse main() -> int {
     check("rotated button misses original end", fusion_hit_root(e19, e19.x[card19] + 3, cy19) != card19)
     weave_rotate(e19, card19, 0)
     // Translate: paint and hit move together.
-    weave_translate(e19, card19, 40, 0)
+    weave_translate(e19, card19, 60, 0)
     fusion_render(e19, fusion_color("#12121E"))
-    check_eq("translated button hit shifted", fusion_hit_root(e19, cx19 + 40, cy19), card19)
+    check_eq("translated button hit shifted", fusion_hit_root(e19, cx19 + 60, cy19), card19)
     check("translated button misses origin", fusion_hit_root(e19, cx19, cy19) != card19)
     weave_translate(e19, card19, 0, 0)
     // Scale applies to the whole subtree: child button doubles
@@ -2247,10 +2247,13 @@ pulse main() -> int {
     check_eq("units prefix caret bytes", fusion_text_units_prefix("বাংলা", 9), 2)
     // Pixel advance: shaped cluster 13px, NOT 2 cells (18px) --
     // 18px made typed Bangla look auto-spaced on the phone.
-    check_eq("width bangla word px", fusion_text_width("বাংলা", 1), FUSION_SHAPED_W * 2)
-    check_eq("width mixed px", fusion_text_width("Hi বাংলা!", 1), FUSION_FONT_W * 4 + FUSION_SHAPED_W * 2)
-    check_eq("width prefix caret px", fusion_text_width_prefix("বাংলা", 9, 1), FUSION_SHAPED_W)
+    check_eq("width bangla word px", fusion_text_width(e25, "বাংলা", 1), 24)
+    check_eq("width mixed px", fusion_text_width(e25, "Hi বাংলা!", 1), 49)
+    check_eq("width prefix caret px", fusion_text_width_prefix(e25, "বাংলা", 9, 1), 12)
     check("shaped advance tighter than 2 cells", FUSION_SHAPED_W < FUSION_FONT_W * 2)
+    check_eq("shaped advance cjk full width", fusion_shaped_advance("中文", 0), 16)
+    check_eq("shaped advance bangla letter", fusion_shaped_advance("বাংলা", 0), 12)
+    check_eq("shaped advance bangla conjunct", fusion_shaped_advance("ক্ষ", 0), 15)
     shadow e27 = fusion_new(260, 80)
     atom col27 = fusion_orbit(e27)
     fusion_set_root(e27, col27)
@@ -2265,7 +2268,7 @@ pulse main() -> int {
         if e27.dl_kind[di27] == FUSION_DL_TEXT {
             text_cmds27 = text_cmds27 + 1
             if text_cmds27 == 1 { first_cluster27 = e27.dl_text[di27] }
-            check_eq("dl text cluster shaped width", e27.dl_w[di27], FUSION_SHAPED_W)
+            check("dl text cluster shaped width", e27.dl_w[di27] == 12 || e27.dl_w[di27] == 15)
         }
         if e27.dl_kind[di27] == FUSION_DL_GLYPH {
             if e27.dl_seed[di27] == 63 { qmark27 = qmark27 + 1 }
@@ -2388,7 +2391,7 @@ pulse main() -> int {
     weave_typography(e30, vis30, FUSION_FONT_HEADLINE, FUSION_WEIGHT_BOLD)
     check_eq("font headline height 28", fusion_text_h(e30, vis30), 28)
     weave_letter_spacing(e30, vis30, 2)
-    check("letter spacing widens", fusion_text_w(e30, vis30) > 80)
+    check("letter spacing widens", fusion_text_w(e30, vis30) > 70)
     // Navigation stack + deep link + query params.
     atom root31 = fusion_orbit(e30)
     atom label31 = fusion_vision(e30, "Profile")
@@ -2625,6 +2628,108 @@ pulse main() -> int {
     fusion_key(e42, FUSION_KEY_RIGHT)
     check_eq("slider event", fusion_poll_event(e42), 7)
     check_eq("event payload value", fusion_last_event_value(e42), 43)
+
+
+    // ---- F1 font: proportional Inter + real weights + mono ----
+    shadow e43 = fusion_new(360, 240)
+    check("font proportional i narrower than W",
+        fusion_text_width(e43, "i", 1) < fusion_text_width(e43, "W", 1))
+    check("font proportional m wider than i",
+        fusion_text_width(e43, "m", 1) > fusion_text_width(e43, "i", 1))
+    check_eq("font inter AB width", fusion_text_width(e43, "AB", 1), 22)
+    check("font kerning AV tighter",
+        fusion_text_width(e43, "AV", 1) < fusion_text_width(e43, "A V", 1) - 3)
+    check("font kern pair negative",
+        fusion_font_kern(e43.font, FUSION_FACE_REGULAR, 65, 86) < 0)
+    atom vis43 = fusion_vision(e43, "Settings")
+    atom root43 = fusion_orbit(e43)
+    fusion_add(e43, root43, vis43)
+    fusion_set_root(e43, root43)
+    atom w_regular43 = fusion_text_w(e43, vis43)
+    weave_font_weight(e43, vis43, FUSION_WEIGHT_SEMIBOLD)
+    check("font semibold wider than regular",
+        fusion_text_w(e43, vis43) >= w_regular43)
+    check_eq("font face semibold", fusion_text_face_node(e43, vis43),
+        FUSION_FACE_SEMIBOLD)
+    weave_font_family(e43, vis43, FUSION_FONT_MONO)
+    check_eq("font face mono wins", fusion_text_face_node(e43, vis43),
+        FUSION_FACE_MONO)
+    check_eq("font mono advance fixed i",
+        fusion_font_advance(e43.font, FUSION_FACE_MONO, 105),
+        fusion_font_advance(e43.font, FUSION_FACE_MONO, 87))
+    weave_font_family(e43, vis43, FUSION_FONT_UI)
+    weave_font_weight(e43, vis43, FUSION_WEIGHT_REGULAR)
+    // SDF: glyph centre inside, cell corner outside.
+    check("sdf inside glyph", fusion_font_sdf(e43.font, 0, 72, 4, 12) > 7)
+    check("sdf outside glyph", fusion_font_sdf(e43.font, 0, 72, 0, 0) < 8)
+    // DL seed carries the face for semibold text.
+    weave_font_weight(e43, vis43, FUSION_WEIGHT_SEMIBOLD)
+    fusion_render_dl(e43, e43.th_bg)
+    shadow seed43 = -1
+    shadow di43 = 0
+    while di43 < e43.dl_kind.len() {
+        if e43.dl_kind[di43] == FUSION_DL_GLYPH {
+            if seed43 < 0 { seed43 = e43.dl_seed[di43] }
+        }
+        di43 += 1
+    }
+    check_eq("dl glyph seed face semibold", seed43, FUSION_FACE_SEMIBOLD * 128 + 83)
+
+    // ---- Damage / frame scheduling ----
+    shadow e44 = fusion_new(200, 120)
+    atom root44 = fusion_orbit(e44)
+    weave_background(e44, root44, "#12121E")
+    atom label44 = fusion_vision(e44, "Hello")
+    fusion_add(e44, root44, label44)
+    fusion_set_root(e44, root44)
+    fusion_render(e44, fusion_color("#12121E"))
+    atom rendered44 = e44.frames_rendered
+    fusion_render(e44, fusion_color("#12121E"))
+    check_eq("idle oracle frame skipped", e44.frames_rendered, rendered44)
+    check("idle skip counted", e44.frames_skipped > 0)
+    check_eq("needs frame idle", fusion_needs_frame(e44, fusion_color("#12121E")), 0)
+    fusion_render_dl(e44, fusion_color("#12121E"))
+    atom dl44 = e44.dl_kind.len()
+    atom skipped44 = e44.frames_skipped
+    check_eq("idle dl frame cached", fusion_render_dl(e44, fusion_color("#12121E")), dl44)
+    check("idle dl skip counted", e44.frames_skipped > skipped44)
+    // Explicit damage: partial oracle repaint preserves outside.
+    atom outside44 = fusion_pixel(e44, 190, 110)
+    fusion_set_text(e44, label44, "World")
+    fusion_invalidate_node(e44, label44)
+    check_eq("damage pending", e44.damage_valid, 1)
+    fusion_render(e44, fusion_color("#12121E"))
+    check_eq("damage cleared after repaint", e44.damage_valid, 0)
+    check_eq("partial repaint preserves outside",
+        fusion_pixel(e44, 190, 110), outside44)
+    check_eq("needs frame after change", fusion_needs_frame(e44, fusion_color("#12121E")), 0)
+
+    // ---- Layout measure constraints ----
+    shadow e45 = fusion_new(360, 400)
+    atom col45 = fusion_orbit(e45)
+    weave_padding(e45, col45, 16, 16)
+    weave_gap(e45, col45, 10)
+    atom title45 = fusion_vision(e45, "Professional layout")
+    atom body45 = fusion_vision(e45, "wrap me please wrap me")
+    atom btn45 = fusion_trigger(e45, "Continue", 99)
+    fusion_add(e45, col45, title45)
+    fusion_add(e45, col45, body45)
+    fusion_add(e45, col45, btn45)
+    fusion_set_root(e45, col45)
+    atom m45 = fusion_measure6(e45, col45, 360, 400)
+    check("measure min le pref w", m45[0] <= m45[1])
+    check("measure min le pref h", m45[3] <= m45[4])
+    check("measure pref w positive", m45[1] > 100)
+    atom mb45 = fusion_measure6(e45, body45, 360, 400)
+    check("measure text min is longest word", mb45[0] < mb45[1])
+    weave_min_size(e45, btn45, 200, 48)
+    atom mbtn45 = fusion_measure6(e45, btn45, 360, 400)
+    check_eq("measure min size honoured w", mbtn45[0], 200)
+    check_eq("measure min size honoured h", mbtn45[3], 48)
+    weave_max_size(e45, btn45, 160, 40)
+    atom mbtn45b = fusion_measure6(e45, btn45, 360, 400)
+    check_eq("measure max clamps pref w", mbtn45b[1], 160)
+    check_eq("measure max clamps min w", mbtn45b[0], 160)
 
 
     beam f"{checks - failures}/{checks} checks passed"

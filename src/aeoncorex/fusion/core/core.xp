@@ -98,6 +98,10 @@ atom FUSION_WEIGHT_REGULAR: int = 400
 atom FUSION_WEIGHT_MEDIUM: int = 500
 atom FUSION_WEIGHT_SEMIBOLD: int = 600
 atom FUSION_WEIGHT_BOLD: int = 700
+// Font families (weave_font_family): proportional Inter for UI
+// text, mono only for code-editor surfaces.
+atom FUSION_FONT_UI: int = 0
+atom FUSION_FONT_MONO: int = 1
 
 // Key codes for fusion_key. Printable ASCII (32..126) is the code
 // itself; Tab/Enter/Space/Backspace keep their ASCII values. Keys
@@ -348,6 +352,14 @@ forge Fusion {
     // weight, letter spacing px, theme role, disabled flag.
     font_milli: Vec<int>
     font_weight: Vec<int>
+    font_family: Vec<int>
+    // Layout constraint bounds (weave_min_size / weave_max_size);
+    // -1 = unconstrained. fusion_measure merges these with the
+    // natural min/preferred/max of the subtree.
+    min_w: Vec<int>
+    min_h: Vec<int>
+    max_w: Vec<int>
+    max_h: Vec<int>
     letter_spacing: Vec<int>
     theme_role: Vec<int>
     disabled: Vec<int>
@@ -414,6 +426,22 @@ forge Fusion {
     asset_h: Vec<int>
     asset_off: Vec<int>
     asset_pixels: Vec<int>
+    // Damage / frame scheduling (render.xp): explicit damage
+    // rect union since the last frame, last rendered scene
+    // signature, and rendered/skipped counters. An idle frame
+    // (signature unchanged, no damage, no caret-blink phase
+    // change) skips layout+paint and reuses the cached DL.
+    damage_x: int
+    damage_y: int
+    damage_w: int
+    damage_h: int
+    damage_valid: int
+    frame_sig: int
+    frame_rendered: int
+    oracle_sig: int
+    oracle_rendered: int
+    frames_rendered: int
+    frames_skipped: int
 }
 
 pulse fusion_new(fb_w: int, fb_h: int) -> Fusion {
@@ -472,6 +500,9 @@ pulse fusion_new(fb_w: int, fb_h: int) -> Fusion {
         xf_tx: 0.0, xf_ty: 0.0, xf_on: 0,
         img_w: 0, img_h: 0, img_pixels: spawn Vec<int> { },
         font_milli: spawn Vec<int> { }, font_weight: spawn Vec<int> { },
+        font_family: spawn Vec<int> { },
+        min_w: spawn Vec<int> { }, min_h: spawn Vec<int> { },
+        max_w: spawn Vec<int> { }, max_h: spawn Vec<int> { },
         letter_spacing: spawn Vec<int> { }, theme_role: spawn Vec<int> { },
         disabled: spawn Vec<int> { },
         theme_mode: 0, th_bg: 0, th_surface: 0, th_primary: 0,
@@ -491,7 +522,11 @@ pulse fusion_new(fb_w: int, fb_h: int) -> Fusion {
         clipboard: "", hooks: spawn Vec<str> { }, event_value: 0,
         drag_from: -1, paused: 0,
         asset_w: spawn Vec<int> { }, asset_h: spawn Vec<int> { },
-        asset_off: spawn Vec<int> { }, asset_pixels: spawn Vec<int> { }
+        asset_off: spawn Vec<int> { }, asset_pixels: spawn Vec<int> { },
+        damage_x: 0, damage_y: 0, damage_w: 0, damage_h: 0,
+        damage_valid: 0, frame_sig: 0, frame_rendered: 0,
+        oracle_sig: 0, oracle_rendered: 0,
+        frames_rendered: 0, frames_skipped: 0
     }
     fusion_theme_dark(e)
     shadow i = 0
@@ -597,6 +632,11 @@ pulse fusion_node(e: mut_ref Fusion, kind: int, text: str) -> int {
     e.hue_i.push(-1)
     e.font_milli.push(1000)
     e.font_weight.push(400)
+    e.font_family.push(FUSION_FONT_UI)
+    e.min_w.push(-1)
+    e.min_h.push(-1)
+    e.max_w.push(-1)
+    e.max_h.push(-1)
     e.letter_spacing.push(0)
     e.theme_role.push(0)
     e.disabled.push(0)
@@ -748,13 +788,13 @@ pulse fusion_ceil_int(v: float) -> int {
 
 pulse fusion_theme_dark(e: mut_ref Fusion) {
     e.theme_mode = 0
-    e.th_bg = fusion_color("#12121E")
-    e.th_surface = fusion_color("#1A1A2E")
+    e.th_bg = fusion_color("#0F0F1A")
+    e.th_surface = fusion_color("#1D1D33")
     e.th_primary = fusion_color("#6C63FF")
     e.th_on_primary = fusion_color("#FFFFFF")
     e.th_text = fusion_color("#F2F2F8")
-    e.th_muted = fusion_color("#8A8AA3")
-    e.th_border = fusion_color("#3A3A55")
+    e.th_muted = fusion_color("#A2A2BC")
+    e.th_border = fusion_color("#33334F")
     e.th_error = fusion_color("#FF5252")
     e.th_success = fusion_color("#00C853")
     fusion_theme_apply(e)
@@ -1080,6 +1120,13 @@ pulse fusion_resize(e: mut_ref Fusion, fb_w: int, fb_h: int) {
     }
     e.clip_w = e.fb_w
     e.clip_h = e.fb_h
+    e.frame_rendered = 0
+    e.oracle_rendered = 0
+    e.damage_x = 0
+    e.damage_y = 0
+    e.damage_w = e.fb_w
+    e.damage_h = e.fb_h
+    e.damage_valid = 1
 }
 
 pulse fusion_lifecycle(e: mut_ref Fusion, event: int) -> int {

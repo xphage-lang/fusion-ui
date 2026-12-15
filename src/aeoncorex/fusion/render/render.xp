@@ -10,7 +10,8 @@
 // Depends on: src/aeoncorex/fusion/core/core.xp, src/aeoncorex/fusion/text/text.xp (fusion_draw_text,
 // fusion_paint_text), src/aeoncorex/fusion/layout/layout.xp (fusion_layout, called by
 // fusion_render), src/aeoncorex/fusion/input/input.xp (slider track/thumb geometry).
-// Public API: fusion_render, fusion_pixel, fusion_save_ppm,
+// Public API: fusion_render, fusion_render_dl, fusion_invalidate,
+// fusion_invalidate_node, fusion_pixel, fusion_save_ppm,
 // fusion_save_png. Internal: fusion_blend, fusion_set_pixel,
 // fusion_fill_rounded, fusion_shade, fusion_clip_to, fusion_paint_*,
 // fusion_paint, and the screenshot encoders.
@@ -394,7 +395,9 @@ pulse fusion_paint_text_field(e: mut_ref Fusion, id: int, nx: int, ny: int, alph
     if e.ime_active == 1 {
         if e.focus == id { shown_text = shown_text + e.ime_preedit }
     }
-    // Selection highlight behind the text.
+    // Selection highlight behind the text (single-line only;
+    // multiline selection paint is not line-aware yet).
+    if e.multiline[id] == 0 {
     if e.sel_anchor[id] >= 0 {
         if e.sel_anchor[id] != e.caret[id] {
             shadow sel_lo = e.sel_anchor[id]
@@ -403,13 +406,71 @@ pulse fusion_paint_text_field(e: mut_ref Fusion, id: int, nx: int, ny: int, alph
                 sel_lo = e.caret[id]
                 sel_hi = e.sel_anchor[id]
             }
-            atom sel_x0 = nx + e.pad_x[id] + fusion_text_width_prefix_milli(shown_text, sel_lo, fusion_effective_font_milli(e, id), e.letter_spacing[id]) - e.text_scroll[id]
-            atom sel_x1 = nx + e.pad_x[id] + fusion_text_width_prefix_milli(shown_text, sel_hi, fusion_effective_font_milli(e, id), e.letter_spacing[id]) - e.text_scroll[id]
+            atom sel_x0 = nx + e.pad_x[id] + fusion_text_width_prefix_node(e, id, shown_text, sel_lo) - e.text_scroll[id]
+            atom sel_x1 = nx + e.pad_x[id] + fusion_text_width_prefix_node(e, id, shown_text, sel_hi) - e.text_scroll[id]
             fusion_fill_rounded(e, sel_x0, ny + 6, fusion_max(sel_x1 - sel_x0, 2), e.h[id] - 12, 3, e.th_primary, alpha * 45 / 100)
         }
     }
+    }
     if shown_text.len() == 0 {
-        fusion_draw_text_node(e, id, nx + e.pad_x[id], ny + (e.h[id] - lh) / 2, e.placeholder[id], e.th_muted, alpha)
+        if e.multiline[id] == 1 {
+            fusion_draw_text_node(e, id, nx + e.pad_x[id], ny + 10, e.placeholder[id], e.th_muted, alpha)
+        } else {
+            fusion_draw_text_node(e, id, nx + e.pad_x[id], ny + (e.h[id] - lh) / 2, e.placeholder[id], e.th_muted, alpha)
+        }
+    } elif e.multiline[id] == 1 {
+        // Multiline: one draw per line from the top, vertical
+        // window follows the caret line when focused.
+        atom line_h = lh + 4
+        shadow caret_line = 0
+        shadow ci = 0
+        while ci < e.caret[id] {
+            if ci < e.text[id].len() {
+                if cast(e.text[id].byte_at(ci), int) == 10 {
+                    caret_line += 1
+                }
+            }
+            ci += 1
+        }
+        shadow visible = (e.h[id] - 20) / fusion_max(line_h, 1)
+        if visible < 1 { visible = 1 }
+        shadow first_line = 0
+        if e.focus == id {
+            if caret_line >= visible {
+                first_line = caret_line - visible + 1
+            }
+        }
+        shadow line_idx = 0
+        shadow cur = ""
+        shadow ti = 0
+        while ti <= shown_text.len() {
+            shadow at_end = 0
+            if ti == shown_text.len() { at_end = 1 }
+            shadow is_nl = 0
+            if at_end == 0 {
+                if cast(shown_text.byte_at(ti), int) == 10 {
+                    is_nl = 1
+                }
+            }
+            if at_end == 1 {
+                if line_idx >= first_line {
+                    if line_idx < first_line + visible {
+                        fusion_draw_text_node(e, id, nx + e.pad_x[id] - e.text_scroll[id], ny + 10 + (line_idx - first_line) * line_h, cur, e.fg[id], alpha)
+                    }
+                }
+            } elif is_nl == 1 {
+                if line_idx >= first_line {
+                    if line_idx < first_line + visible {
+                        fusion_draw_text_node(e, id, nx + e.pad_x[id] - e.text_scroll[id], ny + 10 + (line_idx - first_line) * line_h, cur, e.fg[id], alpha)
+                    }
+                }
+                cur = ""
+                line_idx += 1
+            } else {
+                cur += fusion_byte_str(cast(shown_text.byte_at(ti), int))
+            }
+            ti += 1
+        }
     } else {
         fusion_draw_text_node(e, id, nx + e.pad_x[id] - e.text_scroll[id], ny + (e.h[id] - lh) / 2, shown_text, e.fg[id], alpha)
         if e.ime_active == 1 {
@@ -423,8 +484,41 @@ pulse fusion_paint_text_field(e: mut_ref Fusion, id: int, nx: int, ny: int, alph
     }
     if e.focus == id {
         if (e.now_ms / 500) % 2 == 0 {
-            atom caret_x = nx + e.pad_x[id] + fusion_text_width_prefix_milli(e.text[id], e.caret[id], fusion_effective_font_milli(e, id), e.letter_spacing[id]) - e.text_scroll[id]
-            fusion_fill_rounded(e, caret_x, ny + 6, 2, e.h[id] - 12, 0, e.fg[id], alpha)
+            if e.multiline[id] == 1 {
+                atom line_h = lh + 4
+                shadow caret_line = 0
+                shadow line_start = 0
+                shadow ci = 0
+                while ci < e.caret[id] {
+                    if ci < e.text[id].len() {
+                        if cast(e.text[id].byte_at(ci), int) == 10 {
+                            caret_line += 1
+                            line_start = ci + 1
+                        }
+                    }
+                    ci += 1
+                }
+                shadow visible = (e.h[id] - 20) / fusion_max(line_h, 1)
+                if visible < 1 { visible = 1 }
+                shadow first_line = 0
+                if caret_line >= visible {
+                    first_line = caret_line - visible + 1
+                }
+                shadow col_text = ""
+                shadow ki = line_start
+                while ki < e.caret[id] {
+                    if ki < e.text[id].len() {
+                        col_text += fusion_byte_str(cast(e.text[id].byte_at(ki), int))
+                    }
+                    ki += 1
+                }
+                atom caret_x = nx + e.pad_x[id] + fusion_text_width_node(e, id, col_text) - e.text_scroll[id]
+                atom caret_y = ny + 10 + (caret_line - first_line) * line_h
+                fusion_fill_rounded(e, caret_x, caret_y, 2, lh, 0, e.fg[id], alpha)
+            } else {
+                atom caret_x = nx + e.pad_x[id] + fusion_text_width_prefix_node(e, id, e.text[id], e.caret[id]) - e.text_scroll[id]
+                fusion_fill_rounded(e, caret_x, ny + 6, 2, e.h[id] - 12, 0, e.fg[id], alpha)
+            }
         }
     }
     e.clip_x = saved_x
@@ -441,7 +535,7 @@ pulse fusion_paint_toggle(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha: i
     }
     atom track_x = nx + e.pad_x[id]
     atom track_y = ny + (e.h[id] - 24) / 2
-    shadow track = fusion_color("#3A3A55")
+    shadow track = fusion_color("#33334F")
     if e.value_i[id] != 0 { track = fusion_color("#6C63FF") }
     if e.pressed == id { track = fusion_shade(track, 75) }
     if e.hover == id {
@@ -473,7 +567,7 @@ pulse fusion_paint_slider(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha: i
     atom track_x = nx + e.pad_x[id]
     atom track_w = e.w[id] - e.pad_x[id] * 2
     atom cy = ny + e.h[id] / 2
-    fusion_fill_rounded(e, track_x, cy - 3, track_w, 6, 3, fusion_color("#3A3A55"), alpha)
+    fusion_fill_rounded(e, track_x, cy - 3, track_w, 6, 3, fusion_color("#33334F"), alpha)
     atom thumb_x = fusion_slider_thumb_x(e, id)
     shadow fill = fusion_color("#6C63FF")
     if e.pressed == id { fill = fusion_shade(fill, 75) }
@@ -937,14 +1031,246 @@ pulse fusion_paint(e: mut_ref Fusion, id: int, dx: int, dy: int, alpha: int) {
     fusion_set_current_xf(e, saved_xf)
 }
 
+
+// ============================================================ damage
+// Frame scheduling + damage tracking. The scene signature is a
+// cheap hash over every state array paint reads (node kinds,
+// text, colours, widget state, focus/hover, scroll, theme,
+// overlays, caret-blink phase); when it is unchanged and no
+// explicit damage is pending, layout+paint are skipped and the
+// cached display list is reused (the shell still draws it each
+// vsync -- double-buffered swapchains cannot present a skipped
+// frame, so the saving is engine work, honestly stated).
+// Explicit damage (fusion_invalidate) unions into one rect;
+// the software oracle repaints only that rect, preserving the
+// rest of the framebuffer. Callers invalidating manually must
+// cover the changed area; state changes without invalidation
+// still repaint fully via the signature.
+pulse fusion_sig_mix(h: int, v: int) -> int {
+    shadow x = v % 1000000007
+    if x < 0 { x = x + 1000000007 }
+    return (h * 131 + x + 7) % 1000000007
+}
+
+pulse fusion_frame_signature(e: ref Fusion, background: int) -> int {
+    shadow h = 17
+    h = fusion_sig_mix(h, background)
+    h = fusion_sig_mix(h, e.fb_w)
+    h = fusion_sig_mix(h, e.fb_h)
+    h = fusion_sig_mix(h, e.root)
+    h = fusion_sig_mix(h, e.focus)
+    h = fusion_sig_mix(h, e.focus_visible)
+    h = fusion_sig_mix(h, e.hover)
+    h = fusion_sig_mix(h, e.pressed)
+    h = fusion_sig_mix(h, e.theme_mode)
+    h = fusion_sig_mix(h, e.th_bg)
+    h = fusion_sig_mix(h, e.th_surface)
+    h = fusion_sig_mix(h, e.th_primary)
+    h = fusion_sig_mix(h, e.th_text)
+    h = fusion_sig_mix(h, e.th_muted)
+    h = fusion_sig_mix(h, e.th_border)
+    h = fusion_sig_mix(h, e.rtl)
+    h = fusion_sig_mix(h, e.safe_top)
+    h = fusion_sig_mix(h, e.safe_bottom)
+    h = fusion_sig_mix(h, e.safe_left)
+    h = fusion_sig_mix(h, e.safe_right)
+    h = fusion_sig_mix(h, e.overlay_stack.len())
+    shadow oi = 0
+    while oi < e.overlay_stack.len() {
+        h = fusion_sig_mix(h, e.overlay_stack[oi])
+        oi += 1
+    }
+    if e.focus >= 0 {
+        if e.focus < e.kind.len() {
+            if e.kind[e.focus] == FUSION_TEXT_FIELD {
+                h = fusion_sig_mix(h, (e.now_ms / 500) % 2)
+            }
+        }
+    }
+    if e.ime_active == 1 {
+        shadow ii = 0
+        while ii < e.ime_preedit.len() {
+            h = fusion_sig_mix(h, cast(e.ime_preedit.byte_at(ii), int))
+            ii += 1
+        }
+    }
+    h = fusion_sig_mix(h, e.asset_w.len())
+    h = fusion_sig_mix(h, e.img_w)
+    h = fusion_sig_mix(h, e.img_h)
+    shadow i = 0
+    while i < e.kind.len() {
+        h = fusion_sig_mix(h, e.kind[i])
+        h = fusion_sig_mix(h, e.parent[i])
+        h = fusion_sig_mix(h, e.first_child[i])
+        h = fusion_sig_mix(h, e.next_sibling[i])
+        h = fusion_sig_mix(h, e.pad_x[i])
+        h = fusion_sig_mix(h, e.pad_y[i])
+        h = fusion_sig_mix(h, e.gap[i])
+        h = fusion_sig_mix(h, e.bg[i])
+        h = fusion_sig_mix(h, e.fg[i])
+        h = fusion_sig_mix(h, e.radius[i])
+        h = fusion_sig_mix(h, e.fixed_w[i])
+        h = fusion_sig_mix(h, e.fixed_h[i])
+        h = fusion_sig_mix(h, e.weight[i])
+        h = fusion_sig_mix(h, e.fill_w[i])
+        h = fusion_sig_mix(h, e.fill_h[i])
+        h = fusion_sig_mix(h, e.font_scale[i])
+        h = fusion_sig_mix(h, e.font_milli[i])
+        h = fusion_sig_mix(h, e.font_weight[i])
+        h = fusion_sig_mix(h, e.font_family[i])
+        h = fusion_sig_mix(h, e.letter_spacing[i])
+        h = fusion_sig_mix(h, e.align[i])
+        h = fusion_sig_mix(h, e.justify[i])
+        h = fusion_sig_mix(h, e.alpha[i])
+        h = fusion_sig_mix(h, e.offset_x[i])
+        h = fusion_sig_mix(h, e.offset_y[i])
+        h = fusion_sig_mix(h, e.shadow_dx[i])
+        h = fusion_sig_mix(h, e.shadow_dy[i])
+        h = fusion_sig_mix(h, e.shadow_blur[i])
+        h = fusion_sig_mix(h, e.shadow_alpha[i])
+        h = fusion_sig_mix(h, e.scale_milli[i])
+        h = fusion_sig_mix(h, e.scale_y_milli[i])
+        h = fusion_sig_mix(h, e.rotate_cdeg[i])
+        h = fusion_sig_mix(h, e.translate_x[i])
+        h = fusion_sig_mix(h, e.translate_y[i])
+        h = fusion_sig_mix(h, e.text_overflow[i])
+        h = fusion_sig_mix(h, e.scroll_y[i])
+        h = fusion_sig_mix(h, e.value_i[i])
+        h = fusion_sig_mix(h, e.min_i[i])
+        h = fusion_sig_mix(h, e.max_i[i])
+        h = fusion_sig_mix(h, e.step_i[i])
+        h = fusion_sig_mix(h, e.caret[i])
+        h = fusion_sig_mix(h, e.text_scroll[i])
+        h = fusion_sig_mix(h, e.hue_i[i])
+        h = fusion_sig_mix(h, e.theme_role[i])
+        h = fusion_sig_mix(h, e.disabled[i])
+        h = fusion_sig_mix(h, e.sel_anchor[i])
+        h = fusion_sig_mix(h, e.error_i[i])
+        h = fusion_sig_mix(h, e.multiline[i])
+        shadow ti = 0
+        while ti < e.text[i].len() {
+            h = fusion_sig_mix(h, cast(e.text[i].byte_at(ti), int))
+            ti += 1
+        }
+        shadow pi = 0
+        while pi < e.placeholder[i].len() {
+            h = fusion_sig_mix(h, cast(e.placeholder[i].byte_at(pi), int))
+            pi += 1
+        }
+        i += 1
+    }
+    shadow li = 0
+    while li < e.list_label.len() {
+        h = fusion_sig_mix(h, e.list_owner[li])
+        shadow si = 0
+        while si < e.list_label[li].len() {
+            h = fusion_sig_mix(h, cast(e.list_label[li].byte_at(si), int))
+            si += 1
+        }
+        li += 1
+    }
+    return h
+}
+
+// Mark a rect damaged (union with any pending damage).
+pulse fusion_invalidate(e: mut_ref Fusion, x: int, y: int, w: int, h: int) {
+    shadow x0 = fusion_clamp(x, 0, e.fb_w)
+    shadow y0 = fusion_clamp(y, 0, e.fb_h)
+    shadow x1 = fusion_clamp(x + w, 0, e.fb_w)
+    shadow y1 = fusion_clamp(y + h, 0, e.fb_h)
+    if x1 <= x0 { return }
+    if y1 <= y0 { return }
+    if e.damage_valid == 0 {
+        e.damage_x = x0
+        e.damage_y = y0
+        e.damage_w = x1 - x0
+        e.damage_h = y1 - y0
+        e.damage_valid = 1
+        return
+    }
+    shadow ux0 = e.damage_x
+    if x0 < ux0 { ux0 = x0 }
+    shadow uy0 = e.damage_y
+    if y0 < uy0 { uy0 = y0 }
+    shadow ux1 = e.damage_x + e.damage_w
+    if x1 > ux1 { ux1 = x1 }
+    shadow uy1 = e.damage_y + e.damage_h
+    if y1 > uy1 { uy1 = y1 }
+    e.damage_x = ux0
+    e.damage_y = uy0
+    e.damage_w = ux1 - ux0
+    e.damage_h = uy1 - uy0
+}
+
+pulse fusion_invalidate_node(e: mut_ref Fusion, id: int) {
+    if id < 0 { return }
+    if id >= e.kind.len() { return }
+    fusion_invalidate(e, e.x[id] - 8, e.y[id] - 8, e.w[id] + 16, e.h[id] + 16)
+}
+
+// 1 when the next frame must repaint (never rendered, explicit
+// damage, or signature changed).
+pulse fusion_needs_frame(e: ref Fusion, background: int) -> int {
+    if e.damage_valid == 1 { return 1 }
+    atom sig = fusion_frame_signature(e, background)
+    if e.frame_rendered == 1 {
+        if sig == e.frame_sig { return 0 }
+    }
+    if e.oracle_rendered == 1 {
+        if sig == e.oracle_sig { return 0 }
+    }
+    return 1
+}
+
 // Layout + paint one frame over a solid background colour.
 pulse fusion_render(e: mut_ref Fusion, background: int) {
+    atom sig = fusion_frame_signature(e, background)
+    if e.oracle_rendered == 1 {
+        if e.damage_valid == 0 {
+            if sig == e.oracle_sig {
+                e.frames_skipped = e.frames_skipped + 1
+                return
+            }
+        }
+    }
     fusion_set_current_xf(e, fusion_xf_identity())
+    fusion_layout(e)
+    if e.oracle_rendered == 1 {
+        if e.damage_valid == 1 {
+            // Partial repaint: only the damage rect is cleared
+            // and repainted; the rest of the framebuffer is the
+            // previous frame, preserved.
+            shadow dy = e.damage_y
+            while dy < e.damage_y + e.damage_h {
+                shadow dx = e.damage_x
+                while dx < e.damage_x + e.damage_w {
+                    e.fb[dy * e.fb_w + dx] = background
+                    dx += 1
+                }
+                dy += 1
+            }
+            e.clip_x = e.damage_x
+            e.clip_y = e.damage_y
+            e.clip_w = e.damage_w
+            e.clip_h = e.damage_h
+            if e.root >= 0 {
+                fusion_paint(e, e.root, 0, 0, 255)
+            }
+            fusion_paint_overlays(e)
+            e.clip_x = 0
+            e.clip_y = 0
+            e.clip_w = e.fb_w
+            e.clip_h = e.fb_h
+            e.damage_valid = 0
+            e.oracle_sig = sig
+            e.frames_rendered = e.frames_rendered + 1
+            return
+        }
+    }
     e.clip_x = 0
     e.clip_y = 0
     e.clip_w = e.fb_w
     e.clip_h = e.fb_h
-    fusion_layout(e)
     shadow i = 0
     while i < e.fb.len() {
         e.fb[i] = background
@@ -954,6 +1280,10 @@ pulse fusion_render(e: mut_ref Fusion, background: int) {
         fusion_paint(e, e.root, 0, 0, 255)
     }
     fusion_paint_overlays(e)
+    e.damage_valid = 0
+    e.oracle_sig = sig
+    e.oracle_rendered = 1
+    e.frames_rendered = e.frames_rendered + 1
 }
 
 // Scrim + panel for every open overlay, bottom of stack first.
@@ -978,6 +1308,17 @@ pulse fusion_paint_overlays(e: mut_ref Fusion) {
 // triangles; the software fusion_render stays the pixel oracle
 // this list must match.
 pulse fusion_render_dl(e: mut_ref Fusion, background: int) -> int {
+    atom sig = fusion_frame_signature(e, background)
+    if e.frame_rendered == 1 {
+        if e.damage_valid == 0 {
+            if sig == e.frame_sig {
+                if e.dl_kind.len() > 0 {
+                    e.frames_skipped = e.frames_skipped + 1
+                    return e.dl_kind.len()
+                }
+            }
+        }
+    }
     fusion_set_current_xf(e, fusion_xf_identity())
     e.clip_x = 0
     e.clip_y = 0
@@ -1012,6 +1353,10 @@ pulse fusion_render_dl(e: mut_ref Fusion, background: int) -> int {
     }
     fusion_paint_overlays(e)
     e.dl_on = 0
+    e.damage_valid = 0
+    e.frame_sig = sig
+    e.frame_rendered = 1
+    e.frames_rendered = e.frames_rendered + 1
     return e.dl_kind.len()
 }
 

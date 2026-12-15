@@ -71,9 +71,10 @@ $XPHAGE build /tmp/widgets.xp src/aeoncorex/fusion/fusion.xp src/aeoncorex/fusio
   the same rendering abstraction (display list → RHI → backend);
   Metal / DirectX 12 / WebGPU join the same seam later.
 - **Retained scene graph**, flat arena storage (node = integer id).
-- **Bitmap font first** (ASCII), real text shaping (bidi, Bangla /
-  Arabic conjuncts) as its own later stage — not faked, not claimed
-  until it lands.
+- **SDF font atlas** (Inter Regular/Medium/SemiBold proportional
+  UI text + mono code face, ASCII; per-glyph advance + kerning),
+  non-ASCII shaping via the platform text stack on device
+  (Bangla/Chinese phone-verified), own run-based shaping later.
 - **`.xui` syntax** is the README target API: `fusion`, `Vision`,
   `Trigger`, `Orbit`/`OrbitH`, `Signal`, `Mesh`, `Spacer`, `weave()`
   modifiers, `strand` animations, `flux` + `emit`/`absorb`, at a
@@ -90,8 +91,13 @@ headless and deterministic:
 - Retained scene graph + builder API mirroring the `.xui` names
   (`fusion_orbit`, `fusion_vision`, `fusion_trigger`, `weave_*`).
 - Flex/box layout: row/column, padding, gap, fixed size, `weight`,
-  fill, align (incl. stretch), justify.
-- Anti-aliased atlas text (9×16 logical cell, 2x supersampled coverage atlas, ASCII 32–126).
+  fill, align (incl. stretch), justify, plus a
+  `fusion_measure` min/preferred/max constraint protocol.
+- Damage/frame scheduling: scene-signature idle skip with cached
+  display list, explicit damage rect, oracle partial repaint.
+- SDF atlas text: Inter proportional advances + kerning, real
+  Medium/SemiBold weight faces, mono face for code surfaces
+  (ASCII 32–126; non-ASCII via shaped shell path).
 - Input: pointer hit-testing (deepest `Trigger`, drag-off cancels),
   hover/pressed/focus states, Tab/Enter/Space keyboard focus,
   action-id event queue (the Stage 1 spelling of `emit`/`absorb`).
@@ -191,7 +197,8 @@ every file of a multi-file build.
 SPEC.md §5 in full. Short version: the software rasteriser is
 the golden oracle; Android renders the same tree through the
 display-list GLES3 backend (Vulkan/Metal/WebGPU still roadmap).
-Text: ASCII bitmap glyphs with wrap/ellipsis/clip, plus
+Text: ASCII SDF glyphs (Inter proportional, kerning, real
+weight faces, mono code face) with wrap/ellipsis/clip, plus
 cluster-correct segmentation (Bangla conjuncts/vowel signs count
 as one cluster, 2 cells wide) and bidi-lite visual order.
 Non-ASCII clusters travel in the display list as FUSION_DL_TEXT;
@@ -216,8 +223,9 @@ an AccessibilityNodeProvider over the tree snapshot — both
 awaiting real-phone verification. `.xui` + `flux` lower
 natively in the compiler; the Python prototype is a test oracle
 for the original vocabulary only. Remaining honest limits:
-Vulkan/Metal/D3D12/WebGPU backends, own text shaping/SDF atlas
-(fractional sizes and weight double-strike the bitmap atlas),
+Vulkan/Metal/D3D12/WebGPU backends, own run-based text shaping
+(non-ASCII still shapes in the platform shell; shaped-cluster
+advance is still the fixed 13px until measured metrics land),
 TalkBack real-phone verification, platform hook implementations
 (haptics/share/notify are engine hooks the shells perform),
 multi-asset GPU texture cache in the Android shell (oracle +
@@ -237,8 +245,9 @@ build time (bound Vision templates still re-render reactively).
 - `src/aeoncorex/fusion/input/input.xp` — pointer + keyboard focus, event queue.
 - `src/aeoncorex/fusion/animation/animation.xp` — `strand` tweens on an injected clock.
 - `src/aeoncorex/fusion/render/render.xp` — software rasteriser, paint, screenshots.
-- `src/aeoncorex/fusion/font/font.xp` — generated anti-aliased glyph atlas (`tools/gen_font.py`,
-  rasterised from DejaVu Sans Mono; see file header).
+- `src/aeoncorex/fusion/font/font.xp` — generated SDF glyph atlas + metrics
+  (`tools/gen_font.py`; Inter OFL + DejaVu mono, sources and
+  licences in `assets/fonts/`).
 - `examples/counter.xp` — runnable counter demo.
 - `examples/flux_counter.xp` — flux reactive counter demo.
 - [examples/widgets.xui](examples/widgets.xui) — declarative widget screen (compiles via

@@ -152,6 +152,7 @@ public class FusionActivity extends Activity {
     private String lastKnownFieldText = "";
     private long editorFocusGraceUntilMs;
     private String editorBoundsKey = "";
+    private boolean editorMultiline;
     private int imeShowAttempts;
     private long lastImeShowMs;
     private String lastSnapshot = "";
@@ -443,10 +444,43 @@ public class FusionActivity extends Activity {
     // Place the transparent editor exactly over the engine
     // text field (snapshot bounds are logical units; the scene
     // is offset by the status inset on screen).
+    private void setEditorMode(boolean multiline) {
+        if (editor == null || editorMultiline == multiline) return;
+        editorMultiline = multiline;
+        String text = editor.getText().toString();
+        int sel = Math.max(0, Math.min(
+                editor.getSelectionStart(), text.length()));
+        syncingEditor = true;
+        editor.setSingleLine(!multiline);
+        if (multiline) {
+            // Code editor: Enter inserts a newline, no
+            // autocorrect/capitalisation rewriting the source.
+            editor.setImeOptions(EditorInfo.IME_ACTION_NONE);
+            editor.setInputType(InputType.TYPE_CLASS_TEXT
+                    | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                    | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+            editor.setGravity(Gravity.TOP | Gravity.START);
+        } else {
+            editor.setImeOptions(EditorInfo.IME_ACTION_DONE);
+            editor.setInputType(InputType.TYPE_CLASS_TEXT
+                    | InputType.TYPE_TEXT_FLAG_AUTO_CORRECT
+                    | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+            editor.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+        }
+        editor.setText(text);
+        editor.setSelection(sel);
+        syncingEditor = false;
+        Log.i("FusionUI", "editor multiline=" + multiline);
+    }
+
     private void positionEditorFromSnapshot() {
         if (editor == null) return;
+        boolean found = false;
         for (Node n : snapshotNodes) {
             if (!"textfield".equals(n.role)) continue;
+            found = true;
+            editor.setVisibility(View.VISIBLE);
+            setEditorMode(n.h > 80);
             int left = Math.round(n.x * snapshotScale);
             int top = Math.round(n.y * snapshotScale) - panPx;
             int w = Math.max(1, Math.round(n.w * snapshotScale));
@@ -464,6 +498,12 @@ public class FusionActivity extends Activity {
             editor.bringToFront();
             Log.i("FusionUI", "editor bounds " + key);
             return;
+        }
+        if (!found) {
+            // No field on this screen (Run/Settings): the
+            // overlay must not block taps where it last sat.
+            editor.setVisibility(View.GONE);
+            editorBoundsKey = "";
         }
     }
 
@@ -532,8 +572,14 @@ public class FusionActivity extends Activity {
         }
         try {
             boolean fieldFocused = nativeFieldFocused();
-            if (fieldFocused) {
-                lastKnownFieldText = nativeFieldText();
+            // app_field_text reports the current screen's field
+            // even unfocused, so after a tab switch the overlay
+            // seeds with that field's text, not the previous one.
+            for (Node n : snapshotNodes) {
+                if ("textfield".equals(n.role)) {
+                    lastKnownFieldText = nativeFieldText();
+                    break;
+                }
             }
             if (fieldFocused && !wasFieldFocused
                     && !editor.isFocused()) {

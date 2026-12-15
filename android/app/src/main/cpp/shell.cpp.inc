@@ -136,12 +136,15 @@ static const char *FRAG_SRC =
     "  float aa = clamp(0.7 - d, 0.0, 1.0);\n"
     "  if (v_misc.x < 0.5) aa = 1.0;\n" /* square rects (glyph runs): no SDF fade, match oracle */
     "  vec4 col = v_color;\n"
-    "  if (v_misc.y > 1.5 && v_misc.y < 2.5) {\n" /* glyph: atlas coverage */
-    "    float gi = clamp(v_misc.z, 32.0, 126.0) - 32.0;\n"
-    "    vec2 cell = vec2(mod(gi, 16.0), floor(gi / 16.0));\n"
+    "  if (v_misc.y > 1.5 && v_misc.y < 2.5) {\n" /* glyph: SDF atlas, seed = face*128+code */
+    "    float face = floor(v_misc.z / 128.0);\n"
+    "    float gi = clamp(mod(v_misc.z, 128.0), 32.0, 126.0) - 32.0;\n"
+    "    vec2 cell = vec2(mod(gi, 16.0), face * 6.0 + floor(gi / 16.0));\n"
     "    vec2 uv = (cell + clamp((p - v_rect.xy) / v_rect.zw, 0.0, 1.0))"
-    "              / vec2(16.0, 6.0);\n"
-    "    col.a *= texture(u_atlas, uv).r;\n"
+    "              / vec2(16.0, 24.0);\n"
+    "    float dist = (texture(u_atlas, uv).r * 15.0 - 7.5) / 2.5;\n"
+    "    float aa_w = max(fwidth(dist), 0.02);\n"
+    "    col.a *= smoothstep(-aa_w, aa_w, dist);\n"
     "    if (col.a < 0.004) discard;\n"
     "  } else if (v_misc.y > 2.5 && v_misc.y < 3.5) {\n" /* scroll edge fade: opaque mask first, then dissolve (no ghost rows) */
     "    float t = clamp((p.y - v_rect.y) / max(v_rect.w, 1.0), 0.0, 1.0);\n"
@@ -317,7 +320,7 @@ static void shell_build_scenes(Shell *s) {
     std::string saved_field;
     bool saved_focus = false;
     if (s->engine) {
-        saved_field = fusion_ime_text(*s->engine);
+        saved_field = app_field_text(*s->engine);
         saved_focus = app_field_focused(*s->engine) != 0;
     }
     delete s->engine;
@@ -325,18 +328,22 @@ static void shell_build_scenes(Shell *s) {
     app_build(*s->engine);
     if (!saved_field.empty() || saved_focus)
         app_restore_field(*s->engine, saved_field, saved_focus ? 1 : 0);
-    /* Glyph atlas texture from the engine font table: 16x6 grid
-     * of 18x32 coverage cells, linear filtering = smooth text. */
+    /* SDF glyph atlas texture from the engine font table:
+     * 16 cols x 6 rows per face, 4 faces stacked (Inter
+     * Regular/Medium/SemiBold + mono), 20x24 distance cells,
+     * linear filtering + shader smoothstep = crisp text at
+     * any scale. */
     if (!s->atlas) {
-        const int AW = 16 * 18, AH = 6 * 32;
+        const int AW = 16 * 20, AH = 4 * 6 * 24;
         std::vector<unsigned char> tex(AW * AH, 0);
+        for (int face = 0; face < 4; face++)
         for (int code = 32; code <= 126; code++) {
             int gi = code - 32;
-            int ox = (gi % 16) * 18, oy = (gi / 16) * 32;
-            for (int r = 0; r < 32; r++)
-                for (int c = 0; c < 18; c++)
+            int ox = (gi % 16) * 20, oy = (face * 6 + gi / 16) * 24;
+            for (int r = 0; r < 24; r++)
+                for (int c = 0; c < 20; c++)
                     tex[(oy + r) * AW + ox + c] = (unsigned char)(
-                        fusion_font_cov(s->engine->font, code, c, r) * 17);
+                        fusion_font_sdf(s->engine->font, face, code, c, r) * 17);
         }
         glGenTextures(1, &s->atlas);
         glBindTexture(GL_TEXTURE_2D, s->atlas);
@@ -642,7 +649,7 @@ static void shell_draw(Shell *s) {
                  s->engine->focus);
         std::lock_guard<std::mutex> lock(g_bridge_mu);
         g_a11y_snapshot = header + fusion_a11y_tree(*s->engine);
-        g_field_text = fusion_ime_text(*s->engine);
+        g_field_text = app_field_text(*s->engine);
         g_field_focused = app_field_focused(*s->engine) != 0;
     }
 

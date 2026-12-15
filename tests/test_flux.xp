@@ -104,7 +104,7 @@ pulse count_ink(e: ref Fusion, id: int) -> int {
     while py < e.y[id] + e.h[id] {
         shadow px = e.x[id]
         while px < e.x[id] + e.w[id] {
-            if fusion_pixel(e, px, py) == 0xFFFFFFFF { n = n + 1 }
+            if fusion_pixel(e, px, py) != fusion_color("#12121E") { n = n + 1 }
             px += 1
         }
         py += 1

@@ -272,14 +272,38 @@ pulse fusion_text_field_ensure_caret(e: mut_ref Fusion, id: int) {
     atom cw = fusion_max(FUSION_FONT_W * fusion_effective_font_milli(e, id) / 1000, 1)
     shadow inner = e.w[id] - e.pad_x[id] * 2
     if inner < cw { inner = cw }
-    atom caret_px = fusion_text_width_prefix_milli(e.text[id], e.caret[id], fusion_effective_font_milli(e, id), e.letter_spacing[id])
+    shadow caret_px = fusion_text_width_prefix_node(e, id, e.text[id], e.caret[id])
+    shadow max_scroll = fusion_text_width_node(e, id, e.text[id]) - inner + 2
+    if e.multiline[id] == 1 {
+        // Horizontal scroll follows the caret's own line, not
+        // the whole document width.
+        shadow line_start = 0
+        shadow ci = 0
+        while ci < e.caret[id] {
+            if ci < e.text[id].len() {
+                if cast(e.text[id].byte_at(ci), int) == 10 {
+                    line_start = ci + 1
+                }
+            }
+            ci += 1
+        }
+        shadow col_text = ""
+        shadow ki = line_start
+        while ki < e.caret[id] {
+            if ki < e.text[id].len() {
+                col_text += fusion_byte_str(cast(e.text[id].byte_at(ki), int))
+            }
+            ki += 1
+        }
+        caret_px = fusion_text_width_node(e, id, col_text)
+        max_scroll = caret_px - inner + 2
+    }
     if caret_px - e.text_scroll[id] > inner - 2 {
         e.text_scroll[id] = caret_px - inner + 2
     }
     if caret_px < e.text_scroll[id] {
         e.text_scroll[id] = caret_px
     }
-    shadow max_scroll = fusion_text_width_node(e, id, e.text[id]) - inner + 2
     if max_scroll < 0 { max_scroll = 0 }
     if e.text_scroll[id] > max_scroll { e.text_scroll[id] = max_scroll }
     if e.text_scroll[id] < 0 { e.text_scroll[id] = 0 }
@@ -411,8 +435,7 @@ pulse fusion_text_field_pointer(e: mut_ref Fusion, id: int, px: int, py: int) {
     shadow byte_i = 0
     shadow acc = 0
     while byte_i < e.text[id].len() {
-        shadow step = fusion_max(FUSION_FONT_W * fusion_effective_font_milli(e, id) / 1000, 1) + e.letter_spacing[id]
-        if fusion_utf8_cp(e.text[id], byte_i) >= 128 { step = FUSION_SHAPED_W * fusion_effective_font_milli(e, id) / 1000 + e.letter_spacing[id] }
+        shadow step = fusion_cluster_step_node(e, id, e.text[id], byte_i)
         if acc + step / 2 > rel { break }
         acc = acc + step
         byte_i = fusion_cluster_end(e.text[id], byte_i)

@@ -95,6 +95,11 @@ pulse app_field_focused(e: ref Fusion) -> int {
 
 // The Java editor overlay took focus (user tapped the field):
 // mirror it into the engine so IME text lands in the field.
+pulse app_field_text(e: ref Fusion) -> str {
+    if field_node >= 0 { return e.text[field_node] }
+    return ""
+}
+
 pulse app_focus_field(e: mut_ref Fusion) {
     if field_node >= 0 { e.focus = field_node }
 }

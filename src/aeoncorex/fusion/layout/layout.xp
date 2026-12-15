@@ -9,7 +9,8 @@
 // Depends on: src/aeoncorex/fusion/core/core.xp, src/aeoncorex/fusion/text/text.xp (fusion_text_w/h/lines for
 // leaf measurement), and fusion_text_field_ensure_caret in
 // src/aeoncorex/fusion/input/input.xp (a laid-out field re-clamps its caret scroll).
-// Public API: fusion_layout, fusion_scroll_by, fusion_scroll_to.
+// Public API: fusion_layout, fusion_measure, fusion_scroll_by,
+// fusion_scroll_to.
 // Internal: fusion_layout_node, fusion_pick.
 // Module map + canonical build list: src/MODULES.md.
 
@@ -20,6 +21,254 @@
 // the cross axis, justify on the main axis when no weight eats the
 // leftover. Deterministic integer geometry -- golden tests compare
 // exact pixels, so layout must never depend on float rounding.
+
+
+// ============================================================ measure
+// Constraint protocol (Slint LayoutInfo lesson, Fusion's own
+// shape): every node reports min / preferred / max size for the
+// space offered. Text contributes min = longest word, preferred
+// = unwrapped width, max = preferred (or the offered width when
+// it fills/wraps); containers merge children (cross axis max,
+// main axis sum + gaps + padding); fixed size pins all three;
+// weave_min_size / weave_max_size clamp the result. Dialog,
+// sheet, menu and toast sizing and weight-shrink floors consume
+// this instead of hand-tuned constants. out gets 6 slots:
+// [min_w, pref_w, max_w, min_h, pref_h, max_h]; max -1 = none.
+pulse fusion_measure(e: ref Fusion, id: int, avail_w: int, avail_h: int, out: mut_ref Vec<int>) {
+    atom kind = e.kind[id]
+    shadow min_w = 0
+    shadow pref_w = 0
+    shadow max_w = -1
+    shadow min_h = 0
+    shadow pref_h = 0
+    shadow max_h = -1
+    if kind == FUSION_VISION {
+        pref_w = fusion_text_w(e, id) + e.pad_x[id] * 2
+        min_w = fusion_text_longest_word_w(e, id) + e.pad_x[id] * 2
+        max_w = pref_w
+        if e.fill_w[id] == 1 { max_w = -1 }
+        if e.text_overflow[id] == FUSION_TEXT_WRAP { max_w = -1 }
+        shadow lines = 1
+        if avail_w > 0 { lines = fusion_text_lines(e, id, avail_w - e.pad_x[id] * 2) }
+        pref_h = lines * fusion_text_h(e, id) + e.pad_y[id] * 2
+        min_h = fusion_text_h(e, id) + e.pad_y[id] * 2
+        max_h = -1
+    } elif kind == FUSION_TRIGGER {
+        pref_w = fusion_text_w(e, id) + e.pad_x[id] * 2
+        min_w = pref_w
+        max_w = pref_w
+        pref_h = fusion_text_h(e, id) + e.pad_y[id] * 2
+        min_h = pref_h
+        max_h = pref_h
+    } elif kind == FUSION_TEXT_FIELD {
+        pref_w = fusion_text_width_node(e, id, e.placeholder[id]) + e.pad_x[id] * 2
+        if pref_w < 140 { pref_w = 140 }
+        min_w = 80
+        pref_h = fusion_text_h(e, id) + e.pad_y[id] * 2
+        min_h = pref_h
+        max_h = pref_h
+        if e.multiline[id] == 1 { max_h = -1 }
+    } elif kind == FUSION_TOGGLE {
+        pref_w = 44 + 8 + fusion_text_w(e, id) + e.pad_x[id] * 2
+        min_w = pref_w
+        max_w = pref_w
+        pref_h = fusion_max(fusion_text_h(e, id), 24) + e.pad_y[id] * 2
+        min_h = pref_h
+        max_h = pref_h
+    } elif kind == FUSION_CHECKBOX {
+        pref_w = 24 + 10 + fusion_text_w(e, id) + e.pad_x[id] * 2
+        min_w = pref_w
+        max_w = pref_w
+        pref_h = fusion_max(fusion_text_h(e, id), 24) + e.pad_y[id] * 2
+        min_h = pref_h
+        max_h = pref_h
+    } elif kind == FUSION_RADIO {
+        pref_w = 24 + 10 + fusion_text_w(e, id) + e.pad_x[id] * 2
+        min_w = pref_w
+        max_w = pref_w
+        pref_h = fusion_max(fusion_text_h(e, id), 24) + e.pad_y[id] * 2
+        min_h = pref_h
+        max_h = pref_h
+    } elif kind == FUSION_SLIDER {
+        min_w = 80
+        pref_w = 180
+        pref_h = 28
+        min_h = 28
+        max_h = 28
+    } elif kind == FUSION_IMAGE {
+        min_w = 24
+        pref_w = 96
+        min_h = 24
+        pref_h = 64
+    } elif kind == FUSION_PROGRESS {
+        min_w = 60
+        pref_w = 180
+        pref_h = 8
+        min_h = 8
+        max_h = 8
+    } elif kind == FUSION_CHIP {
+        pref_w = fusion_text_w(e, id) + e.pad_x[id] * 2
+        min_w = pref_w
+        max_w = pref_w
+        pref_h = fusion_text_h(e, id) + e.pad_y[id] * 2
+        min_h = pref_h
+        max_h = pref_h
+    } elif kind == FUSION_AVATAR {
+        min_w = 48
+        pref_w = 48
+        max_w = 48
+        min_h = 48
+        pref_h = 48
+        max_h = 48
+    } elif kind == FUSION_BADGE {
+        if e.text[id].len() == 0 {
+            min_w = 0
+            pref_w = 0
+            max_w = 0
+            min_h = 0
+            pref_h = 0
+            max_h = 0
+        } else {
+            pref_w = fusion_max(fusion_text_w(e, id) + e.pad_x[id] * 2, 22)
+            min_w = pref_w
+            max_w = pref_w
+            pref_h = fusion_text_h(e, id) + e.pad_y[id] * 2
+            min_h = pref_h
+            max_h = pref_h
+        }
+    } elif kind == FUSION_DIVIDER {
+        min_w = 0
+        pref_w = avail_w
+        if pref_w < 0 { pref_w = 0 }
+        pref_h = 1
+        min_h = 1
+        max_h = 1
+    } elif kind == FUSION_ICON {
+        min_w = 24
+        pref_w = 24
+        max_w = 24
+        min_h = 24
+        pref_h = 24
+        max_h = 24
+    } elif kind == FUSION_SPACER {
+        min_w = 0
+        pref_w = 0
+        min_h = 0
+        pref_h = 0
+    } elif kind == FUSION_LAZY_LIST {
+        min_w = 120
+        pref_w = avail_w
+        if pref_w < min_w { pref_w = min_w }
+        min_h = 80
+        pref_h = avail_h
+        if pref_h < min_h { pref_h = min_h }
+    } else {
+        // Containers merge children.
+        shadow horizontal = 0
+        if kind == FUSION_ORBIT_H { horizontal = 1 }
+        shadow child: Vec<int> = spawn Vec<int> { }
+        child.push(0)
+        child.push(0)
+        child.push(0)
+        child.push(0)
+        child.push(0)
+        child.push(0)
+        shadow count = 0
+        shadow cur = e.first_child[id]
+        while cur != -1 {
+            fusion_measure(e, cur, avail_w, avail_h, child)
+            if horizontal == 1 {
+                min_w = min_w + child[0]
+                pref_w = pref_w + child[1]
+                min_h = fusion_max(min_h, child[3])
+                pref_h = fusion_max(pref_h, child[4])
+            } else {
+                min_w = fusion_max(min_w, child[0])
+                pref_w = fusion_max(pref_w, child[1])
+                min_h = min_h + child[3]
+                pref_h = pref_h + child[4]
+            }
+            count = count + 1
+            cur = e.next_sibling[cur]
+        }
+        if count > 1 {
+            if horizontal == 1 {
+                min_w = min_w + e.gap[id] * (count - 1)
+                pref_w = pref_w + e.gap[id] * (count - 1)
+            } else {
+                min_h = min_h + e.gap[id] * (count - 1)
+                pref_h = pref_h + e.gap[id] * (count - 1)
+            }
+        }
+        min_w = min_w + e.pad_x[id] * 2
+        pref_w = pref_w + e.pad_x[id] * 2
+        min_h = min_h + e.pad_y[id] * 2
+        pref_h = pref_h + e.pad_y[id] * 2
+        max_w = -1
+        max_h = -1
+    }
+    if e.fixed_w[id] >= 0 {
+        min_w = e.fixed_w[id]
+        pref_w = e.fixed_w[id]
+        max_w = e.fixed_w[id]
+    }
+    if e.fixed_h[id] >= 0 {
+        // A Scroll's fixed height is its preferred height, not
+        // its minimum: weight shrink may go below it (the
+        // short-screen keyboard case), down to padding.
+        if kind != FUSION_SCROLL { min_h = e.fixed_h[id] }
+        pref_h = e.fixed_h[id]
+        max_h = e.fixed_h[id]
+    }
+    if kind == FUSION_SCROLL {
+        if min_h > e.pad_y[id] * 2 { min_h = e.pad_y[id] * 2 }
+    }
+    if e.min_w[id] >= 0 { min_w = fusion_max(min_w, e.min_w[id]) }
+    if e.min_h[id] >= 0 { min_h = fusion_max(min_h, e.min_h[id]) }
+    if e.max_w[id] >= 0 { max_w = e.max_w[id] }
+    if e.max_h[id] >= 0 { max_h = e.max_h[id] }
+    // An explicit minimum overrides the natural maximum (a
+    // button asked to be at least 200 wide is 200 wide); an
+    // explicit maximum still wins over both.
+    if e.max_w[id] < 0 {
+        if max_w >= 0 {
+            if max_w < min_w { max_w = min_w }
+        }
+    }
+    if e.max_h[id] < 0 {
+        if max_h >= 0 {
+            if max_h < min_h { max_h = min_h }
+        }
+    }
+    if pref_w < min_w { pref_w = min_w }
+    if pref_h < min_h { pref_h = min_h }
+    if max_w >= 0 {
+        if pref_w > max_w { pref_w = max_w }
+        if min_w > max_w { min_w = max_w }
+    }
+    if max_h >= 0 {
+        if pref_h > max_h { pref_h = max_h }
+        if min_h > max_h { min_h = max_h }
+    }
+    out[0] = min_w
+    out[1] = pref_w
+    out[2] = max_w
+    out[3] = min_h
+    out[4] = pref_h
+    out[5] = max_h
+}
+
+pulse fusion_measure6(e: ref Fusion, id: int, avail_w: int, avail_h: int) -> Vec<int> {
+    shadow out: Vec<int> = spawn Vec<int> { }
+    out.push(0)
+    out.push(0)
+    out.push(0)
+    out.push(0)
+    out.push(0)
+    out.push(0)
+    fusion_measure(e, id, avail_w, avail_h, out)
+    return out
+}
 
 pulse fusion_layout(e: mut_ref Fusion) {
     if e.root >= 0 {
@@ -47,18 +296,23 @@ pulse fusion_layout_overlay(e: mut_ref Fusion, id: int) {
         return
     }
     if mode == FUSION_OVERLAY_MENU {
-        atom w = fusion_min(e.fb_w - 16, 260)
+        atom menu_m = fusion_measure6(e, id, e.fb_w - 16, e.fb_h)
+        atom w = fusion_clamp(menu_m[1], fusion_min(menu_m[0], e.fb_w - 16), fusion_min(e.fb_w - 16, 320))
         fusion_layout_node(e, id, e.fb_w - w - 8, 56, w, -1, w, e.fb_h)
         return
     }
     if mode == FUSION_OVERLAY_TOAST {
+        atom toast_m = fusion_measure6(e, id, e.fb_w - 32, e.fb_h)
         fusion_layout_node(e, id, 0, 0, -1, -1, e.fb_w - 32, e.fb_h)
-        atom w = fusion_min(e.w[id], e.fb_w - 32)
+        atom w = fusion_min(fusion_max(e.w[id], toast_m[0]), e.fb_w - 32)
         fusion_layout_node(e, id, (e.fb_w - w) / 2, e.fb_h - e.h[id] - 24, w, e.h[id], e.fb_w, e.fb_h)
         return
     }
-    // Dialog: centred card, at most 420 wide / 88% of the screen.
-    atom dw = fusion_min(e.fb_w * 88 / 100, 420)
+    // Dialog: centred card sized by its measured preferred
+    // width, clamped to [min, 420 / 88% of the screen].
+    atom dlg_m = fusion_measure6(e, id, e.fb_w * 88 / 100, e.fb_h)
+    atom dw = fusion_clamp(dlg_m[1], fusion_min(dlg_m[0], e.fb_w * 88 / 100),
+        fusion_min(e.fb_w * 88 / 100, 420))
     fusion_layout_node(e, id, 0, 0, dw, -1, dw, e.fb_h)
     atom dh = fusion_min(e.h[id], e.fb_h * 88 / 100)
     fusion_layout_node(e, id, (e.fb_w - dw) / 2, (e.fb_h - dh) / 2, dw, dh, e.fb_w, e.fb_h)
@@ -106,7 +360,7 @@ pulse fusion_layout_node(e: mut_ref Fusion, id: int, x: int, y: int, force_w: in
     if kind == FUSION_TEXT_FIELD {
         // Natural width fits the placeholder (min 140); the value
         // itself scrolls, so typing never resizes the field.
-        shadow nw = fusion_text_width_milli(e.placeholder[id], fusion_effective_font_milli(e, id)) + e.pad_x[id] * 2
+        shadow nw = fusion_text_width_node(e, id, e.placeholder[id]) + e.pad_x[id] * 2
         if nw < 140 { nw = 140 }
         atom nh = fusion_text_h(e, id) + e.pad_y[id] * 2
         e.x[id] = x
@@ -356,6 +610,17 @@ pulse fusion_layout_node(e: mut_ref Fusion, id: int, x: int, y: int, force_w: in
                 shadow nat_main = e.h[child]
                 if horizontal == 1 { nat_main = e.w[child] }
                 child_force_main = nat_main + extra * e.weight[child] / total_weight
+                if extra < 0 {
+                    // Shrink floor: a weight child never goes
+                    // below its measured minimum on the main
+                    // axis (unless the container itself is
+                    // smaller than that minimum).
+                    atom child_m = fusion_measure6(e, child, inner_w, inner_h)
+                    shadow floor_main = child_m[3]
+                    if horizontal == 1 { floor_main = child_m[0] }
+                    if floor_main > inner_main { floor_main = inner_main }
+                    if child_force_main < floor_main { child_force_main = floor_main }
+                }
                 if child_force_main < 0 { child_force_main = 0 }
             }
         }

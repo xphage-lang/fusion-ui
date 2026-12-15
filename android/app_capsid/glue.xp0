@@ -1,100 +1,820 @@
-// glue.xp0 -- thin shell glue for the .xui proof APK.
-// Scene = capsid.xui (compiler-native lowering); this file only
-// implements the app_* pulses the GLES3 shell calls.
+// glue.xp0 -- Capsid mobile state machine over capsid.xui.
+//
+// The .xui scene declares four screens (Files / Editor / Run /
+// Settings); this glue owns the app state and makes every
+// control real:
+//   - bottom NavOrbit tabs switch screens (show_* flux + rebuild)
+//   - Probe search live-filters the Stream file list per frame
+//   - tapping a file row opens it in the Editor; Open/New work
+//   - the editor is a multiline field; edits sync per frame,
+//     dirty state shows, Save / Auto-save clear it
+//   - Run executes the current file's beam output (string and
+//     integer expressions) into the Run screen output card
+//   - Settings: Auto-save tick, Capsid Dark/Light radios apply
+//     the real engine theme, font slider resizes editor text
+// Rebuilds append to the node arena (old roots are retained but
+// unreachable); state lives in these shadows + the .xui flux
+// vars, so rotation (shell rebuilds the engine) keeps the app.
+
+shadow tab: int = 0
+shadow file_idx: int = 0
+shadow query: str = ""
+shadow autosave: int = 1
+shadow theme_light: int = 0
+shadow font_px: int = 14
+shadow dirty: int = 0
+shadow untitled: int = 0
+shadow initialized: int = 0
+// Aggregate globals cannot be used inside pulses (XP2062), so
+// the file store is fixed scalar slots (12 files max).
+shadow file_count: int = 0
+shadow row_count: int = 0
+shadow name_0: str = ""
+shadow name_1: str = ""
+shadow name_2: str = ""
+shadow name_3: str = ""
+shadow name_4: str = ""
+shadow name_5: str = ""
+shadow name_6: str = ""
+shadow name_7: str = ""
+shadow name_8: str = ""
+shadow name_9: str = ""
+shadow name_10: str = ""
+shadow name_11: str = ""
+shadow content_0: str = ""
+shadow content_1: str = ""
+shadow content_2: str = ""
+shadow content_3: str = ""
+shadow content_4: str = ""
+shadow content_5: str = ""
+shadow content_6: str = ""
+shadow content_7: str = ""
+shadow content_8: str = ""
+shadow content_9: str = ""
+shadow content_10: str = ""
+shadow content_11: str = ""
+shadow row_0: int = -1
+shadow row_1: int = -1
+shadow row_2: int = -1
+shadow row_3: int = -1
+shadow row_4: int = -1
+shadow row_5: int = -1
+shadow row_6: int = -1
+shadow row_7: int = -1
+shadow row_8: int = -1
+shadow row_9: int = -1
+shadow row_10: int = -1
+shadow row_11: int = -1
+
+pulse capsid_name(i: int) -> str {
+    if i == 0 { return name_0 }
+    if i == 1 { return name_1 }
+    if i == 2 { return name_2 }
+    if i == 3 { return name_3 }
+    if i == 4 { return name_4 }
+    if i == 5 { return name_5 }
+    if i == 6 { return name_6 }
+    if i == 7 { return name_7 }
+    if i == 8 { return name_8 }
+    if i == 9 { return name_9 }
+    if i == 10 { return name_10 }
+    return name_11
+}
+
+// Row subtitle: tri-modular layer / file kind, not a repeated hint.
+pulse capsid_sub(i: int) -> str {
+    atom n = capsid_name(i)
+    if capsid_contains(n, ".xui") == 1 { return "UI layer - .xui" }
+    if capsid_contains(n, ".xh") == 1 { return "Logic layer - .xh" }
+    if capsid_contains(n, ".xp0") == 1 { return "Engine layer - .xp0" }
+    if capsid_contains(n, ".xp") == 1 { return "XPhage source - .xp" }
+    if capsid_contains(n, ".toml") == 1 { return "Package manifest - .toml" }
+    if capsid_contains(n, ".md") == 1 { return "Documentation - .md" }
+    return "File"
+}
+
+pulse capsid_content(i: int) -> str {
+    if i == 0 { return content_0 }
+    if i == 1 { return content_1 }
+    if i == 2 { return content_2 }
+    if i == 3 { return content_3 }
+    if i == 4 { return content_4 }
+    if i == 5 { return content_5 }
+    if i == 6 { return content_6 }
+    if i == 7 { return content_7 }
+    if i == 8 { return content_8 }
+    if i == 9 { return content_9 }
+    if i == 10 { return content_10 }
+    return content_11
+}
+
+pulse capsid_set_content(i: int, value: str) {
+    if i == 0 { content_0 = value }
+    if i == 1 { content_1 = value }
+    if i == 2 { content_2 = value }
+    if i == 3 { content_3 = value }
+    if i == 4 { content_4 = value }
+    if i == 5 { content_5 = value }
+    if i == 6 { content_6 = value }
+    if i == 7 { content_7 = value }
+    if i == 8 { content_8 = value }
+    if i == 9 { content_9 = value }
+    if i == 10 { content_10 = value }
+    if i == 11 { content_11 = value }
+}
+
+pulse capsid_add_file(name: str, content: str) -> int {
+    if file_count >= 12 { return file_count - 1 }
+    atom i = file_count
+    if i == 0 { name_0 = name }
+    if i == 1 { name_1 = name }
+    if i == 2 { name_2 = name }
+    if i == 3 { name_3 = name }
+    if i == 4 { name_4 = name }
+    if i == 5 { name_5 = name }
+    if i == 6 { name_6 = name }
+    if i == 7 { name_7 = name }
+    if i == 8 { name_8 = name }
+    if i == 9 { name_9 = name }
+    if i == 10 { name_10 = name }
+    if i == 11 { name_11 = name }
+    capsid_set_content(i, content)
+    file_count += 1
+    return i
+}
+
+pulse capsid_row_at(i: int) -> int {
+    if i == 0 { return row_0 }
+    if i == 1 { return row_1 }
+    if i == 2 { return row_2 }
+    if i == 3 { return row_3 }
+    if i == 4 { return row_4 }
+    if i == 5 { return row_5 }
+    if i == 6 { return row_6 }
+    if i == 7 { return row_7 }
+    if i == 8 { return row_8 }
+    if i == 9 { return row_9 }
+    if i == 10 { return row_10 }
+    return row_11
+}
+
+pulse capsid_row_push(v: int) {
+    atom i = row_count
+    if i == 0 { row_0 = v }
+    if i == 1 { row_1 = v }
+    if i == 2 { row_2 = v }
+    if i == 3 { row_3 = v }
+    if i == 4 { row_4 = v }
+    if i == 5 { row_5 = v }
+    if i == 6 { row_6 = v }
+    if i == 7 { row_7 = v }
+    if i == 8 { row_8 = v }
+    if i == 9 { row_9 = v }
+    if i == 10 { row_10 = v }
+    if i == 11 { row_11 = v }
+    row_count += 1
+}
 
 shadow field_node: int = -1
-shadow fps_node: int = -1
-shadow image_node: int = -1
-shadow anim_phase: int = 0
-shadow anim_next_ms: int = 0
+shadow search_node: int = -1
+shadow editor_node: int = -1
+shadow list_node: int = -1
+shadow list_action: int = -1
+shadow status_node: int = -1
+shadow dirty_node: int = -1
+shadow font_node: int = -1
+shadow checkbox_node: int = -1
+shadow slider_node: int = -1
+shadow act_run: int = -1
+shadow act_run_again: int = -1
+shadow act_open: int = -1
+shadow act_new: int = -1
+shadow act_save: int = -1
+shadow act_clear: int = -1
+shadow act_autosave: int = -1
+shadow act_dark: int = -1
+shadow act_light: int = -1
+shadow act_font: int = -1
+shadow act_search: int = -1
 
-pulse app_scan(e: ref Fusion) {
-    field_node = -1
-    fps_node = -1
-    image_node = -1
-    shadow n = 0
-    while n < e.kind.len() {
-        if e.kind[n] == FUSION_TEXT_FIELD { field_node = n }
-        if e.kind[n] == FUSION_IMAGE { image_node = n }
-        if e.kind[n] == FUSION_VISION { fps_node = n }
-        n += 1
+pulse capsid_init() {
+    if initialized == 1 { return }
+    initialized = 1
+    capsid_add_file("main.xp", "pulse main() {\n    beam \"Hello, XPhage\"\n    beam 20 + 22\n}\n")
+    capsid_add_file("app.xui", "fusion App {\n    Scaffold {\n        content: Vision(\"Capsid\")\n    }\n}\n")
+    capsid_add_file("xpm.toml", "[package]\nname = \"capsid\"\nversion = \"0.1.2\"\n")
+    capsid_add_file("README.md", "# Capsid\nThe XPhage IDE.\nbeam \"docs\"\n")
+    capsid_add_file("tests/golden.xp", "pulse main() {\n    beam \"golden ok\"\n}\n")
+}
+
+// ------------------------------------------------------------ text utils
+
+pulse capsid_lower(c: int) -> int {
+    if c >= 65 {
+        if c <= 90 { return c + 32 }
+    }
+    return c
+}
+
+pulse capsid_contains(hay: str, needle: str) -> int {
+    if needle.len() == 0 { return 1 }
+    shadow i = 0
+    while i + needle.len() <= hay.len() {
+        shadow j = 0
+        shadow ok = 1
+        while j < needle.len() {
+            atom a = capsid_lower(cast(hay.byte_at(i + j), int))
+            atom b = capsid_lower(cast(needle.byte_at(j), int))
+            if a != b { ok = 0 }
+            j += 1
+        }
+        if ok == 1 { return 1 }
+        i += 1
+    }
+    return 0
+}
+
+pulse capsid_starts(s: str, prefix: str) -> int {
+    if s.len() < prefix.len() { return 0 }
+    shadow i = 0
+    while i < prefix.len() {
+        if cast(s.byte_at(i), int) != cast(prefix.byte_at(i), int) {
+            return 0
+        }
+        i += 1
+    }
+    return 1
+}
+
+pulse capsid_lines(s: str) -> Vec<str> {
+    shadow out: Vec<str> = spawn Vec<str> { }
+    shadow cur = ""
+    shadow i = 0
+    while i < s.len() {
+        atom c = cast(s.byte_at(i), int)
+        if c == 10 {
+            out.push(cur)
+            cur = ""
+        } else {
+            cur += fusion_byte_str(c)
+        }
+        i += 1
+    }
+    if cur.len() > 0 { out.push(cur) }
+    return out
+}
+
+pulse capsid_trim(s: str) -> str {
+    shadow i = 0
+    while i < s.len() {
+        atom c = cast(s.byte_at(i), int)
+        if c == 32 { i += 1 }
+        elif c == 9 { i += 1 }
+        else { break }
+    }
+    shadow out = ""
+    while i < s.len() {
+        out += fusion_byte_str(cast(s.byte_at(i), int))
+        i += 1
+    }
+    return out
+}
+
+pulse capsid_preview(content: str) -> str {
+    atom lines = capsid_lines(content)
+    shadow out = ""
+    shadow i = 0
+    while i < lines.len() {
+        if i >= 3 { break }
+        if i > 0 { out += "\n" }
+        out += lines[i]
+        i += 1
+    }
+    return out
+}
+
+// Evaluate an integer expression: digits, + - * / and spaces,
+// left to right. Returns the value; ok flag via capsid_eval_ok.
+shadow capsid_eval_ok: int = 0
+pulse capsid_eval_int(expr: str) -> int {
+    capsid_eval_ok = 0
+    shadow i = 0
+    shadow value = 0
+    shadow op = 43
+    shadow any = 0
+    while i < expr.len() {
+        atom c = cast(expr.byte_at(i), int)
+        if c == 32 {
+            i += 1
+        } elif c >= 48 {
+            if c <= 57 {
+                shadow num = 0
+                while i < expr.len() {
+                    atom d = cast(expr.byte_at(i), int)
+                    if d < 48 { break }
+                    if d > 57 { break }
+                    num = num * 10 + (d - 48)
+                    i += 1
+                }
+                if any == 0 {
+                    value = num
+                    any = 1
+                } elif op == 43 {
+                    value = value + num
+                } elif op == 45 {
+                    value = value - num
+                } elif op == 42 {
+                    value = value * num
+                } elif op == 47 {
+                    if num == 0 { return 0 }
+                    value = value / num
+                }
+            } else {
+                return 0
+            }
+        } elif c == 43 {
+            op = 43
+            i += 1
+        } elif c == 45 {
+            op = 45
+            i += 1
+        } elif c == 42 {
+            op = 42
+            i += 1
+        } elif c == 47 {
+            op = 47
+            i += 1
+        } else {
+            return 0
+        }
+    }
+    if any == 1 { capsid_eval_ok = 1 }
+    return value
+}
+
+// Run = execute the file's beam statements: string literals,
+// f-string literal text and integer expressions, one per line.
+pulse capsid_run_output(content: str) -> str {
+    if capsid_contains(content, "pulse main") == 1 {
+        if capsid_contains(content, "}") == 0 {
+            return "error: missing closing brace in main"
+        }
+    }
+    atom lines = capsid_lines(content)
+    shadow out = ""
+    shadow i = 0
+    while i < lines.len() {
+        atom line = capsid_trim(lines[i])
+        if capsid_starts(line, "beam ") == 1 {
+            shadow rest = ""
+            shadow k = 5
+            while k < line.len() {
+                rest += fusion_byte_str(cast(line.byte_at(k), int))
+                k += 1
+            }
+            rest = capsid_trim(rest)
+            if rest.len() > 0 {
+                atom first = cast(rest.byte_at(0), int)
+                if first == 34 {
+                    shadow j = 1
+                    shadow text = ""
+                    while j < rest.len() {
+                        atom c = cast(rest.byte_at(j), int)
+                        if c == 34 { break }
+                        if c == 92 {
+                            j += 1
+                            if j < rest.len() {
+                                atom esc = cast(rest.byte_at(j), int)
+                                if esc == 110 { text += "\n" }
+                                elif esc == 116 { text += "\t" }
+                                else { text += fusion_byte_str(esc) }
+                            }
+                        } else {
+                            text += fusion_byte_str(c)
+                        }
+                        j += 1
+                    }
+                    out += text
+                    out += "\n"
+                } elif first == 102 {
+                    // f"..." literal parts, {..} skipped.
+                    shadow j = 2
+                    shadow text = ""
+                    shadow depth = 0
+                    while j < rest.len() {
+                        atom c = cast(rest.byte_at(j), int)
+                        if c == 34 {
+                            if depth == 0 { break }
+                        }
+                        if c == 123 { depth += 1 }
+                        elif c == 125 {
+                            if depth > 0 { depth -= 1 }
+                        } elif depth == 0 {
+                            text += fusion_byte_str(c)
+                        }
+                        j += 1
+                    }
+                    out += text
+                    out += "\n"
+                } else {
+                    atom value = capsid_eval_int(rest)
+                    if capsid_eval_ok == 1 {
+                        out += f"{value}"
+                        out += "\n"
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    if out.len() == 0 {
+        return "Program finished with no output."
+    }
+    return out
+}
+
+// ------------------------------------------------------------ scene build
+
+pulse capsid_in_tree(e: ref Fusion, id: int) -> int {
+    shadow cur = id
+    while cur != -1 {
+        if cur == e.root { return 1 }
+        cur = e.parent[cur]
+    }
+    return 0
+}
+
+pulse capsid_refilter(e: mut_ref Fusion) {
+    if list_node < 0 { return }
+    // Drop this list's rows from the item arena, re-add matches.
+    shadow owners: Vec<int> = spawn Vec<int> { }
+    shadow labels: Vec<str> = spawn Vec<str> { }
+    shadow subs: Vec<str> = spawn Vec<str> { }
+    shadow i = 0
+    while i < e.list_owner.len() {
+        if e.list_owner[i] != list_node {
+            owners.push(e.list_owner[i])
+            labels.push(e.list_label[i])
+            subs.push(e.list_sub[i])
+        }
+        i += 1
+    }
+    e.list_owner = owners
+    e.list_label = labels
+    e.list_sub = subs
+    row_count = 0
+    shadow f = 0
+    shadow selected = -1
+    while f < file_count {
+        if capsid_contains(capsid_name(f), query) == 1 {
+            if f == file_idx { selected = row_count }
+            capsid_row_push(f)
+            fusion_lazy_add(e, list_node, capsid_name(f), capsid_sub(f))
+        }
+        f += 1
+    }
+    if row_count == 0 {
+        fusion_lazy_add(e, list_node, "No files match", "Clear the search")
+        e.value_i[list_node] = -1
+    } elif selected >= 0 {
+        e.value_i[list_node] = selected
+    } else {
+        e.value_i[list_node] = 0
+    }
+    e.scroll_y[list_node] = 0
+}
+
+pulse capsid_set_status(e: mut_ref Fusion, text: str) {
+    status = text
+    if status_node >= 0 {
+        fusion_set_text(e, status_node, f"Status: {text}")
     }
 }
 
-pulse app_build(e: mut_ref Fusion) {
+pulse capsid_set_dirty(e: mut_ref Fusion, value: int) {
+    dirty = value
+    if dirty == 1 {
+        dirty_label = "Unsaved changes"
+    } else {
+        dirty_label = "Saved"
+    }
+    if dirty_node >= 0 {
+        fusion_set_text(e, dirty_node, dirty_label)
+    }
+}
+
+pulse capsid_rebuild(e: mut_ref Fusion) {
+    capsid_init()
+    show_files = tab == 0
+    show_editor = tab == 1
+    show_run = tab == 2
+    show_settings = tab == 3
+    current_file = capsid_name(file_idx)
+    preview = capsid_preview(capsid_content(file_idx))
+    if dirty == 1 {
+        dirty_label = "Unsaved changes"
+    } else {
+        dirty_label = "Saved"
+    }
+    font_label = f"Editor font: {font_px}"
+    atom start = e.kind.len()
     atom root = build_CapsidMobile(e)
     fusion_set_root(e, root)
-    app_scan(e)
-    anim_phase = 0
-    anim_next_ms = 0
+    if theme_light == 1 {
+        fusion_theme_light(e)
+    } else {
+        fusion_theme_dark(e)
+    }
+    search_node = -1
+    editor_node = -1
+    list_node = -1
+    status_node = -1
+    dirty_node = -1
+    font_node = -1
+    checkbox_node = -1
+    slider_node = -1
+    list_action = -1
+    act_run = -1
+    act_run_again = -1
+    act_open = -1
+    act_new = -1
+    act_save = -1
+    act_clear = -1
+    act_autosave = -1
+    act_dark = -1
+    act_light = -1
+    act_font = -1
+    act_search = -1
+    shadow radio_dark = -1
+    shadow radio_light = -1
+    shadow i = start
+    while i < e.kind.len() {
+        if capsid_in_tree(e, i) == 1 {
+            atom kind = e.kind[i]
+            if kind == FUSION_TEXT_FIELD {
+                if e.placeholder[i] == "Search files..." {
+                    search_node = i
+                    act_search = e.action[i]
+                    fusion_set_text_field_value(e, i, query)
+                    weave_theme_role(e, i, FUSION_THEME_SURFACE)
+                }
+                if e.placeholder[i] == "Code..." {
+                    editor_node = i
+                    fusion_set_text_field_value(e, i, capsid_content(file_idx))
+                    weave_theme_role(e, i, FUSION_THEME_SURFACE)
+                    weave_font_size(e, i, font_px)
+                    weave_font_family(e, i, FUSION_FONT_MONO)
+                }
+                e.fg[i] = e.th_text
+            }
+            if kind == FUSION_VISION {
+                if e.text[i] == preview {
+                    weave_font_family(e, i, FUSION_FONT_MONO)
+                }
+            }
+            if kind == FUSION_LAZY_LIST {
+                list_node = i
+                list_action = e.action[i]
+            }
+            if kind == FUSION_CHECKBOX {
+                checkbox_node = i
+                act_autosave = e.action[i]
+                fusion_set_checkbox(e, i, autosave)
+                e.fg[i] = e.th_text
+            }
+            if kind == FUSION_RADIO {
+                e.fg[i] = e.th_text
+                if e.text[i] == "Capsid Dark" {
+                    radio_dark = i
+                    act_dark = e.action[i]
+                }
+                if e.text[i] == "Capsid Light" {
+                    radio_light = i
+                    act_light = e.action[i]
+                }
+            }
+            if kind == FUSION_SLIDER {
+                slider_node = i
+                act_font = e.action[i]
+                e.value_i[i] = font_px
+            }
+            if kind == FUSION_TRIGGER {
+                // Bottom tab "Run" is action 3; named emits start at 5.
+                if e.text[i] == "Run" {
+                    if e.action[i] > 4 { act_run = e.action[i] }
+                }
+                if e.text[i] == "Run again" { act_run_again = e.action[i] }
+                if e.text[i] == "Open" { act_open = e.action[i] }
+                if e.text[i] == "New file" { act_new = e.action[i] }
+                if e.text[i] == "Save" { act_save = e.action[i] }
+                if e.text[i] == "Clear" { act_clear = e.action[i] }
+            }
+            if kind == FUSION_VISION {
+                if capsid_starts(e.text[i], "Status: ") == 1 {
+                    status_node = i
+                }
+                if e.text[i] == dirty_label {
+                    dirty_node = i
+                }
+                if capsid_starts(e.text[i], "Editor font:") == 1 {
+                    font_node = i
+                }
+                // Theme-follow text: default white and the dark
+                // code colours become readable in light mode.
+                if e.fg[i] == 0xFFFFFFFF {
+                    e.fg[i] = e.th_text
+                }
+                if e.fg[i] == fusion_color("#C9C9D6") {
+                    e.fg[i] = e.th_text
+                }
+                if e.fg[i] == fusion_color("#8A8AA3") {
+                    e.fg[i] = e.th_muted
+                }
+                if theme_light == 1 {
+                    if e.fg[i] == fusion_color("#A8D8FF") {
+                        e.fg[i] = fusion_color("#2456A6")
+                    }
+                }
+            }
+            if kind == FUSION_ORBIT_H {
+                atom first = e.first_child[i]
+                if first >= 0 {
+                    if e.text[first] == "Files" {
+                        fusion_tabs_select(e, i, tab)
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    if radio_dark >= 0 {
+        if theme_light == 1 {
+            fusion_radio_select(e, radio_light)
+        } else {
+            fusion_radio_select(e, radio_dark)
+        }
+    }
+    if list_node >= 0 {
+        capsid_refilter(e)
+    }
+    field_node = -1
+    if tab == 0 { field_node = search_node }
+    if tab == 1 { field_node = editor_node }
+    e.focus = -1
+}
+
+pulse app_build(e: mut_ref Fusion) {
+    capsid_rebuild(e)
+}
+
+// ------------------------------------------------------------ events
+
+pulse capsid_open(e: mut_ref Fusion, index: int) {
+    file_idx = index
+    dirty = 0
+    tab = 1
+    status = f"Opened {capsid_name(file_idx)}"
+    capsid_rebuild(e)
+}
+
+pulse capsid_run(e: mut_ref Fusion) {
+    output = capsid_run_output(capsid_content(file_idx))
+    runs = runs + 1
+    tab = 2
+    status = f"Ran {capsid_name(file_idx)}"
+    capsid_rebuild(e)
 }
 
 pulse app_drain(e: mut_ref Fusion) {
     shadow ev = fusion_poll_event(e)
     while ev != -1 {
-        absorb_event(e, ev)
-        ev = fusion_poll_event(e)
-    }
-    // Slider drives the image hue live (drag emits continuously).
-    shadow pct = -1
-    shadow tog = 1
-    shadow n = 0
-    while n < e.kind.len() {
-        if e.kind[n] == FUSION_SLIDER { pct = e.value_i[n] }
-        if e.kind[n] == FUSION_TOGGLE { tog = e.value_i[n] }
-        n += 1
-    }
-    if pct >= 0 {
-        fusion_set_image_hue(e, image_node, pct * 360 / 100)
-    }
-    if tog == 0 {
-        if anim_next_ms != -1 {
-            anim_next_ms = -1
-            fusion_anim_stop(e, image_node)
-            e.offset_x[image_node] = 0
+        if ev >= 1 {
+            if ev <= 4 {
+                if tab != ev - 1 {
+                    tab = ev - 1
+                    status = "Ready"
+                    capsid_rebuild(e)
+                }
+            } elif ev == act_run {
+                capsid_run(e)
+            } elif ev == act_run_again {
+                capsid_run(e)
+            } elif ev == act_open {
+                capsid_open(e, file_idx)
+            } elif ev == act_new {
+                untitled += 1
+                atom created = capsid_add_file(f"untitled{untitled}.xp", "pulse main() {\n    beam \"New file\"\n}\n")
+                capsid_open(e, created)
+            } elif ev == act_save {
+                capsid_set_dirty(e, 0)
+                capsid_set_status(e, f"Saved {capsid_name(file_idx)}")
+            } elif ev == act_clear {
+                output = "Output cleared."
+                status = "Ready"
+                capsid_rebuild(e)
+            } elif ev == act_autosave {
+                if checkbox_node >= 0 {
+                    autosave = fusion_checkbox_value(e, checkbox_node)
+                }
+                if autosave == 1 {
+                    capsid_set_dirty(e, 0)
+                    capsid_set_status(e, "Auto-save on")
+                } else {
+                    capsid_set_status(e, "Auto-save off")
+                }
+            } elif ev == act_dark {
+                if theme_light != 0 {
+                    theme_light = 0
+                    status = "Capsid Dark"
+                    capsid_rebuild(e)
+                }
+            } elif ev == act_light {
+                if theme_light != 1 {
+                    theme_light = 1
+                    status = "Capsid Light"
+                    capsid_rebuild(e)
+                }
+            } elif ev == act_font {
+                if slider_node >= 0 {
+                    font_px = fusion_slider_value(e, slider_node)
+                    font_label = f"Editor font: {font_px}"
+                    if font_node >= 0 {
+                        fusion_set_text(e, font_node, font_label)
+                    }
+                }
+            } elif ev == act_search {
+                if search_node >= 0 {
+                    query = fusion_text_field_value(e, search_node)
+                    capsid_refilter(e)
+                }
+            } elif list_action >= 0 {
+                if ev >= list_action {
+                    atom row = ev - list_action
+                    if row < row_count {
+                        capsid_open(e, capsid_row_at(row))
+                    }
+                }
+            }
         }
+        ev = fusion_poll_event(e)
     }
 }
 
 pulse app_frame(e: mut_ref Fusion, now_ms: int) -> int {
     fusion_tick(e, now_ms)
     app_drain(e)
-    // Animation toggle ON: image slides ping-pong (strand).
-    shadow tog = 1
-    shadow n = 0
-    while n < e.kind.len() {
-        if e.kind[n] == FUSION_TOGGLE { tog = e.value_i[n] }
-        n += 1
-    }
-    if tog == 1 {
-        if anim_next_ms == -1 { anim_next_ms = 0 }
-        if now_ms >= anim_next_ms {
-            if anim_phase == 0 {
-                fusion_strand(e, image_node, FUSION_PROP_OFFSET_X, 0.0, 12.0, 800, FUSION_EASE_IN_OUT)
-                anim_phase = 1
-            } else {
-                fusion_strand(e, image_node, FUSION_PROP_OFFSET_X, 12.0, 0.0, 800, FUSION_EASE_IN_OUT)
-                anim_phase = 0
+    // Live sync: search filters as you type, editor edits mark
+    // dirty (or auto-save) without waiting for Enter.
+    if tab == 0 {
+        if search_node >= 0 {
+            atom value = fusion_text_field_value(e, search_node)
+            if value != query {
+                query = value
+                capsid_refilter(e)
+                capsid_set_status(e, f"{row_count} file(s)")
             }
-            anim_next_ms = now_ms + 800
         }
+    }
+    if tab == 1 {
+        if editor_node >= 0 {
+            atom value = fusion_text_field_value(e, editor_node)
+            if value != capsid_content(file_idx) {
+                capsid_set_content(file_idx, value)
+                if autosave == 1 {
+                    capsid_set_dirty(e, 0)
+                    capsid_set_status(e, "Auto-saved")
+                } else {
+                    capsid_set_dirty(e, 1)
+                }
+            }
+        }
+    }
+    if theme_light == 1 {
+        return fusion_render_dl(e, fusion_color("#F6F6FB"))
     }
     return fusion_render_dl(e, fusion_color("#0D0D1A"))
 }
 
 pulse app_set_fps(e: mut_ref Fusion, fps: int, ms10: int, cmds: int) {
-    if fps_node >= 0 {
-        fusion_set_text(e, fps_node, f"FPS {fps}  {ms10 / 10}.{ms10 % 10} MS  DL {cmds}")
-    }
 }
 
 pulse app_field_focused(e: ref Fusion) -> int {
-    if e.focus == field_node { return 1 }
+    if field_node >= 0 {
+        if e.focus == field_node { return 1 }
+    }
     return 0
 }
 
-// The Java editor overlay took focus (user tapped the field):
-// mirror it into the engine so IME text lands in the field.
+// Current screen's field text regardless of focus, so the Java
+// IME bridge seeds the overlay with the right file/query after
+// a tab switch instead of the previous field's text.
+pulse app_field_text(e: ref Fusion) -> str {
+    if field_node >= 0 {
+        return e.text[field_node]
+    }
+    return ""
+}
+
 pulse app_focus_field(e: mut_ref Fusion) {
     if field_node >= 0 { e.focus = field_node }
 }
@@ -105,7 +825,9 @@ pulse app_unfocus(e: mut_ref Fusion) {
 
 pulse app_restore_field(e: mut_ref Fusion, text: str, focused: int) {
     if field_node < 0 { return }
-    fusion_set_text_field_value(e, field_node, text)
+    if text.len() > 0 {
+        fusion_set_text_field_value(e, field_node, text)
+    }
     if focused == 1 { e.focus = field_node }
 }
 

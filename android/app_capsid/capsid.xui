@@ -1,68 +1,117 @@
 // capsid.xui -- Capsid mobile, declarative .xui.
-// The whole screen is Fusion UI built from .xui: BeamBar,
-// Probe search, Stream project files, editor card, NavOrbit.
+// Four real screens (Files / Editor / Run / Settings) in one
+// Scaffold; glue.xp0 owns the state machine, flips the show_*
+// flux flags and rebuilds this scene on navigation, wires every
+// emit/absorb action, live-filters the file list from the Probe
+// field, syncs the editor field, applies the light/dark theme
+// and executes the current file's beam output on Run.
 // Compiled by the XPhage compiler's native .xui lowering.
 
+flux show_files: bool = true
+flux show_editor: bool = false
+flux show_run: bool = false
+flux show_settings: bool = false
 flux runs: int = 0
-flux show_build: bool = true
+flux status: str = "Ready"
+flux current_file: str = "main.xp"
+flux preview: str = ""
+flux output: str = "Tap Run to execute the current file."
+flux dirty_label: str = "Saved"
+flux font_label: str = "Editor font: 14"
 
-atom card = weave().fill_width().corner_radius(16).padding(14, 16).theme(surface).elevation(2)
-
-forge FileRow(name: str, kind: str) {
-    OrbitH {
-        Glyph("menu", size: 20)
-        Spacer(10)
-        Orbit {
-            Vision(name).type(body, semibold)
-            Vision(kind).type(caption).color("#8A8AA3")
-        }
-        Spacer(weight: 1)
-        Beacon(">")
-    }.align(center)
-}
+atom card = weave().fill_width().corner_radius(20).padding(18, 20).theme(surface).elevation(3)
 
 fusion CapsidMobile {
     Scaffold {
         top_bar: BeamBar("Capsid") {
             Spacer(weight: 1)
-            Trigger("Run") { emit "run" }
+            Trigger("Run") { emit "run_top" }
         }
-        content: Orbit(weave().padding(16, 20).gap(12).theme(background)) {
-            Probe("Search files...") { absorb "on_search" }.fill_width()
-            Signal(card) {
-                Orbit {
-                    Vision("main.xp").type(subtitle, semibold)
-                    Vision("pulse main() {").type(body).color("#A8D8FF")
-                    Vision("    beam \"Hello, XPhage\"").type(body).color("#C9C9D6")
-                    Vision("}").type(body).color("#A8D8FF")
-                }
-            }
-            probe show_build {
-                Orbit {
-                    Vision(f"Builds run: {runs}").type(body, semibold)
-                    PulseBar(value: 100).fill_width()
+        content: Orbit(weave().padding(20, 24).gap(16).theme(background)) {
+            probe show_files {
+                Orbit(weave().gap(14)) {
+                    Probe("Search files...") { absorb "on_search" }.fill_width()
+                    Signal(card) {
+                        Orbit {
+                            Vision(f"{current_file}").type(subtitle, semibold)
+                            Vision(f"{preview}").type(body).color("#A8D8FF")
+                        }
+                    }
+                    OrbitH {
+                        Trigger("Open") { emit "open_file" }
+                        Spacer(10)
+                        Trigger("New file") { emit "new_file" }
+                        Spacer(weight: 1)
+                        Vision(f"Status: {status}").type(caption).color("#8A8AA3")
+                    }.align(center)
+                    Stream(row_h: 62) {
+                        Vision("main.xp")
+                    }.weight(1)
                 }
             } diverge {
-                Vision("Build hidden").type(body)
+                Spacer(0)
             }
-            Tick("Auto-save", true) { absorb "autosave" }
-            Choice("Capsid Dark", group: 1, on: true) { absorb "theme_dark" }
-            Choice("Capsid Light", group: 1) { absorb "theme_light" }
-            Stream(row_h: 52) {
-                Vision("main.xp")
-                Vision("app.xui")
-                Vision("xpm.toml")
-                Vision("README.md")
-                Vision("tests/golden.xp")
-            }.weight(1)
+            probe show_editor {
+                Orbit(weave().gap(14)) {
+                    OrbitH {
+                        Vision(f"{current_file}").type(subtitle, semibold)
+                        Spacer(weight: 1)
+                        Vision(f"{dirty_label}").type(caption).color("#8A8AA3")
+                    }.align(center)
+                    Input("Code...") { absorb "editor_changed" }
+                        .fill_width().multiline(true).height(300)
+                    OrbitH {
+                        Trigger("Save") { emit "save_file" }
+                        Spacer(10)
+                        Trigger("Run") { emit "run_top" }
+                        Spacer(weight: 1)
+                        Vision(f"Status: {status}").type(caption).color("#8A8AA3")
+                    }.align(center)
+                    Spacer(weight: 1)
+                }
+            } diverge {
+                Spacer(0)
+            }
+            probe show_run {
+                Orbit(weave().gap(14)) {
+                    Vision(f"Output - {current_file}").type(subtitle, semibold)
+                    Signal(card) {
+                        Vision(f"{output}").type(body).color("#C9C9D6")
+                    }
+                    Vision(f"Builds run: {runs}").type(body, semibold)
+                    PulseBar(value: 100).fill_width()
+                    OrbitH {
+                        Trigger("Run again") { emit "run_again" }
+                        Spacer(10)
+                        Trigger("Clear") { emit "clear_output" }
+                        Spacer(weight: 1)
+                        Vision(f"Status: {status}").type(caption).color("#8A8AA3")
+                    }.align(center)
+                    Spacer(weight: 1)
+                }
+            } diverge {
+                Spacer(0)
+            }
+            probe show_settings {
+                Orbit(weave().gap(14)) {
+                    Vision("Settings").type(subtitle, semibold)
+                    Tick("Auto-save", true) { absorb "autosave" }
+                    Choice("Capsid Dark", group: 1, on: true) { absorb "theme_dark" }
+                    Choice("Capsid Light", group: 1) { absorb "theme_light" }
+                    Vision(f"{font_label}").type(body)
+                    Slider(12, 20, 14) { absorb "font_size" }.fill_width()
+                    Vision(f"Status: {status}").type(caption).color("#8A8AA3")
+                    Spacer(weight: 1)
+                }
+            } diverge {
+                Spacer(0)
+            }
         }
         bottom_bar: NavOrbit {
             Trigger("Files") { emit "nav_files" }
             Trigger("Editor") { emit "nav_editor" }
-            Trigger("Run") { emit "run" }
+            Trigger("Run") { emit "nav_run" }
             Trigger("Settings") { emit "nav_settings" }
         }
     }
 }
-
-absorb "run" { runs = runs + 1 }
