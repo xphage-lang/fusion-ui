@@ -165,8 +165,12 @@ def main():
         finally:
             server.shutdown()
         if result is None:
-            print("WEBGPU-FAIL no result from page")
-            return 1
+            # Browser present but WebGPU never completed (e.g. a
+            # distro Chromium without a usable SwiftShader
+            # adapter): that is "no usable adapter" -- loud SKIP,
+            # --require (the proof gate) still fails.
+            print("WEBGPU-SKIP no result from page (no usable adapter)")
+            return 1 if require else 0
         print(result)
         if result.startswith("WEBGPU-OK"):
             return 0

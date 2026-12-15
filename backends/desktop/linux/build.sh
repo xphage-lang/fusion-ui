@@ -22,6 +22,12 @@ else
     BIN=xphage
 fi
 XPHAGE_REPO="${XPHAGE_REPO:-$HOME/workspace/xphage_analysis/X-Phage}"
+# Installed-toolchain layout (setup-xphage CI): xprt.c ships in
+# $XPHAGE_HOME when there is no sibling checkout.
+if [ ! -e "$XPHAGE_REPO/xprt/xprt.c" ] && [ -n "${XPHAGE_HOME:-}" ] && \
+   [ -e "$XPHAGE_HOME/xprt/xprt.c" ]; then
+    XPHAGE_REPO="$XPHAGE_HOME"
+fi
 NDK="${ANDROID_NDK:-$HOME/workspace/tools/android/sdk/ndk/27.2.12479018}"
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT

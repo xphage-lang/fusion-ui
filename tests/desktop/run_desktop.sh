@@ -37,6 +37,14 @@ if [ ! -e /usr/include/vulkan/vulkan.h ] && \
     exit 0
 fi
 
+XPHAGE_REPO="${XPHAGE_REPO:-$HOME/workspace/xphage_analysis/X-Phage}"
+if [ ! -e "$XPHAGE_REPO/xprt/xprt.c" ] && \
+   { [ -z "${XPHAGE_HOME:-}" ] || [ ! -e "$XPHAGE_HOME/xprt/xprt.c" ]; }; then
+    echo "DESKTOP-SKIP no xprt.c (sibling checkout or \$XPHAGE_HOME) on this host"
+    [ -n "$REQUIRE" ] && exit 2
+    exit 0
+fi
+
 echo "== desktop shell build =="
 sh backends/desktop/linux/build.sh "$WORK/fusion-desktop" >/dev/null
 echo "desktop build ok"
