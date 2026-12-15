@@ -327,10 +327,14 @@ Java_org_aeoncorex_fusionui_FusionActivity_nativeVulkanDrawFrame(
         offset_y, (float)g_shell.logical_h, 0.0f};
     static_assert(sizeof(GpuVert) == sizeof(fusion_vk::Vertex),
                   "GLES/Vulkan vertex layout must match");
+    /* Clear in the theme background (no dark flash in light). */
+    float cr = 0.05f, cg = 0.05f, cb = 0.10f, ca = 1.0f;
+    if (g_shell.engine)
+        unpack(g_shell.engine->th_bg, 255, &cr, &cg, &cb, &ca);
     fusion_vk::PresentResult result = g_vk.present_frame(
         (const fusion_vk::Vertex *)verts.data(),
         (uint32_t)verts.size(), segments, push,
-        0.05f, 0.05f, 0.10f);
+        cr, cg, cb);
     g_gl_env = nullptr;
     if (result == fusion_vk::PresentResult::kRecreate) {
         g_vk_recreate = true;

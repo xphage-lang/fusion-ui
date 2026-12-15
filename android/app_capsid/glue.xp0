@@ -982,6 +982,17 @@ pulse capsid_rebuild(e: mut_ref Fusion) {
     } else {
         breadcrumb = f"capsid > {current_file}"
     }
+    // Panel must describe the CURRENT file: switching files
+    // with the Outline/Problems panel open used to keep the
+    // previous file's symbols (phone video 2026-12-15: app.xui
+    // and xpm.toml both showed main.xp's pulse main outline).
+    if show_panel {
+        if panel_title == "Outline" {
+            panel_text = capsid_outline(capsid_content(file_idx))
+        } else {
+            panel_text = capsid_check(capsid_content(file_idx))
+        }
+    }
     atom checked = capsid_check(capsid_content(file_idx))
     atom line_total = capsid_lines(capsid_content(file_idx)).len()
     status_strip = f"{line_total} lines - {capsid_problem_count} problems - {capsid_backend_name()} - {capsid_theme_name()}"
@@ -1246,6 +1257,13 @@ pulse capsid_rebuild(e: mut_ref Fusion) {
                 if capsid_starts(e.text[i], "Status: ") == 1 {
                     status_node = i
                     weave_a11y_live(e, i, FUSION_A11Y_LIVE_POLITE)
+                    // Status shares a row with buttons: give it
+                    // the leftover width (weight) and ellipsise
+                    // inside it instead of painting past the
+                    // right edge / under the buttons.
+                    e.weight[i] = 3
+                    weave_text_overflow(e, i, FUSION_TEXT_ELLIPSIS)
+                    e.align[i] = FUSION_END
                 }
                 if e.text[i] == dirty_label {
                     dirty_node = i
@@ -1328,6 +1346,11 @@ pulse app_build(e: mut_ref Fusion) {
 pulse capsid_open(e: mut_ref Fusion, index: int) {
     file_idx = index
     dirty = 0
+    // A new file starts at its top-left: carrying the old
+    // file's caret into it yanked the editor into a horizontal
+    // scroll on open (gutter/text collision in the video).
+    editor_caret = 0
+    editor_first = 0
     tab = 1
     status = f"Opened {capsid_name(file_idx)}"
     capsid_rebuild(e)

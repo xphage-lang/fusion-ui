@@ -307,6 +307,10 @@ static std::vector<BridgeCmd> g_bridge_queue;
 static std::string g_a11y_snapshot;
 static std::string g_field_text;
 static bool g_field_focused = false;
+/* Engine theme background (RGBA packed), published each frame
+ * so Java can paint system bars in the app theme instead of
+ * flashing dark bars around a light scene. */
+static long long g_theme_bg = 0x0D0D1AFFLL;
 static std::vector<std::string> g_hooks_out;
 static bool g_ime_bridge_active = false;
 /* True only when the SYSTEM keyboard is actually on screen
@@ -1088,6 +1092,7 @@ static bool shell_advance_frame(Shell *s, float *offset_y_out) {
         g_a11y_snapshot = header + fusion_a11y_tree(*s->engine);
         g_field_text = app_field_text(*s->engine);
         g_field_focused = app_field_focused(*s->engine) != 0;
+        g_theme_bg = s->engine->th_bg;
     }
 
     *offset_y_out = -(float)s->pan_px.load() / s->scale;
@@ -1098,7 +1103,12 @@ static void shell_draw(Shell *s) {
     float offset_y = 0;
     if (!shell_advance_frame(s, &offset_y)) return;
     glViewport(0, 0, s->width, s->height);
-    glClearColor(0.05f, 0.05f, 0.10f, 1.0f);
+    /* Clear in the THEME background, not a fixed dark navy:
+     * a light scene used to flash dark at the edges / during
+     * theme switches (phone video 2026-12-15). */
+    float cr = 0.05f, cg = 0.05f, cb = 0.10f, ca = 1.0f;
+    if (s->engine) unpack(s->engine->th_bg, 255, &cr, &cg, &cb, &ca);
+    glClearColor(cr, cg, cb, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
     shell_draw_dl(s, *s->engine, offset_y);
     /* GLSurfaceView swaps buffers after onDrawFrame. */
@@ -1294,6 +1304,13 @@ Java_org_aeoncorex_fusionui_FusionActivity_nativeFieldText(
     JNIEnv *env, jobject) {
     std::lock_guard<std::mutex> lock(g_bridge_mu);
     return jni_from_utf8(env, g_field_text);
+}
+
+JNIEXPORT jint JNICALL
+Java_org_aeoncorex_fusionui_FusionActivity_nativeThemeBg(
+    JNIEnv *, jobject) {
+    std::lock_guard<std::mutex> lock(g_bridge_mu);
+    return (jint)g_theme_bg;
 }
 
 JNIEXPORT void JNICALL

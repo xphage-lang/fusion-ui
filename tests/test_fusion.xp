@@ -4012,6 +4012,66 @@ pulse main() -> int {
     check("budget fling settled in ticks", tick68 <= 200)
 
 
+    // ---- Video bugs 2026-12-15: editor h-scroll gutter clip,
+    // status row ellipsis (outline/theme fixes are glue/shell).
+    shadow e81 = fusion_new(360, 400)
+    atom root81 = fusion_orbit(e81)
+    weave_padding(e81, root81, 12, 12)
+    atom ed81 = fusion_rich_editor(e81, "Code...", 7)
+    weave_fill_width(e81, ed81)
+    weave_height(e81, ed81, 200)
+    fusion_add(e81, root81, ed81)
+    fusion_set_root(e81, root81)
+    fusion_set_text_field_value(e81, ed81,
+        "fusion App {\n        content: Vision(\"Capsid\")\n}\n")
+    e81.focus = ed81
+    e81.caret[ed81] = 46
+    fusion_render_dl(e81, e81.th_bg)
+    fusion_text_field_ensure_caret(e81, ed81)
+    check("editor h-scroll engaged", e81.text_scroll[ed81] > 0)
+    fusion_render_dl(e81, e81.th_bg)
+    atom gutter_edge81 = e81.x[ed81] + e81.pad_x[ed81] +
+        fusion_editor_gutter_w(e81, ed81)
+    shadow bad_clip81 = 0
+    shadow saw_glyph81 = 0
+    shadow gi81 = 0
+    while gi81 < e81.dl_kind.len() {
+        if e81.dl_kind[gi81] == FUSION_DL_GLYPH {
+            // Code glyphs right of the gutter must clip at the
+            // gutter edge; gutter numbers clip wider (left).
+            if e81.dl_x[gi81] >= gutter_edge81 - 2 {
+                saw_glyph81 = 1
+                if e81.dl_clip_x[gi81] < gutter_edge81 - 1 {
+                    bad_clip81 = 1
+                }
+            }
+        }
+        gi81 += 1
+    }
+    check_eq("editor scrolled glyphs present", saw_glyph81, 1)
+    check_eq("editor text clips at gutter", bad_clip81, 0)
+    // Status row: long status ellipsises inside leftover width.
+    shadow e82 = fusion_new(360, 200)
+    atom root82 = fusion_orbit(e82)
+    weave_padding(e82, root82, 20, 24)
+    atom row82 = fusion_orbit_h(e82)
+    fusion_add(e82, row82, fusion_trigger(e82, "Save", 1))
+    atom spacer82 = fusion_spacer(e82, 10)
+    e82.weight[spacer82] = 1
+    fusion_add(e82, row82, spacer82)
+    atom status82 = fusion_vision(e82,
+        "Status: Opened tests/golden.xp")
+    e82.weight[status82] = 3
+    weave_text_overflow(e82, status82, FUSION_TEXT_ELLIPSIS)
+    e82.align[status82] = FUSION_END
+    fusion_add(e82, row82, status82)
+    fusion_add(e82, root82, row82)
+    fusion_set_root(e82, root82)
+    fusion_render_dl(e82, e82.th_bg)
+    check("status fits inside row",
+        e82.x[status82] + e82.w[status82] <= e82.x[row82] + e82.w[row82] + 1)
+    check("status width positive", e82.w[status82] > 40)
+
     beam f"{checks - failures}/{checks} checks passed"
     return failures
 }

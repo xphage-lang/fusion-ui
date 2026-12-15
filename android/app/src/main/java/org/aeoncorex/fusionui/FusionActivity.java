@@ -95,6 +95,7 @@ public class FusionActivity extends Activity {
     private native void nativeA11yAction(int id, int action);
     private native boolean nativeFieldFocused();
     private native String nativeFieldText();
+    private native int nativeThemeBg();
     private native void nativeImeBegin();
     private native void nativeImeUpdate(String text);
     private native void nativeImeCommit(String text);
@@ -897,6 +898,9 @@ public class FusionActivity extends Activity {
         editor.setBackgroundColor(Color.TRANSPARENT);
         editor.setTextColor(Color.TRANSPARENT);
         editor.setHintTextColor(Color.TRANSPARENT);
+        // Android selection highlight/handles must not paint
+        // a ghost over the engine editor (engine paints its own).
+        editor.setHighlightColor(Color.TRANSPARENT);
         editor.setCursorVisible(false);
         editor.setSingleLine(true);
         editor.setFocusable(true);
@@ -1142,6 +1146,40 @@ public class FusionActivity extends Activity {
         imeShown = false;
     }
 
+    private int lastThemeBg = 0;
+    // System bars + root follow the engine theme background:
+    // fixed dark bars flashed around the light theme and made
+    // the status bar look like a separate black strip.
+    private void updateSystemBarsFromTheme() {
+        int packed;
+        try {
+            packed = nativeThemeBg();
+        } catch (UnsatisfiedLinkError ex) {
+            return;
+        }
+        if (packed == 0 || packed == lastThemeBg) return;
+        lastThemeBg = packed;
+        int r = (packed >> 24) & 255;
+        int g = (packed >> 16) & 255;
+        int b = (packed >> 8) & 255;
+        int color = Color.rgb(r, g, b);
+        getWindow().setStatusBarColor(color);
+        getWindow().setNavigationBarColor(color);
+        if (root != null) root.setBackgroundColor(color);
+        // Light background needs dark status icons.
+        int luminance = (r * 299 + g * 587 + b * 114) / 1000;
+        int flags = getWindow().getDecorView()
+                .getSystemUiVisibility();
+        if (luminance > 160) {
+            flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+            flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+        } else {
+            flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+            flags &= ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+        }
+        getWindow().getDecorView().setSystemUiVisibility(flags);
+    }
+
     private void pollBridge() {
         if (!tryInstallBridge()) {
             handler.postDelayed(this::pollBridge, 250);
@@ -1149,6 +1187,7 @@ public class FusionActivity extends Activity {
         }
         try {
             drainHooks();
+            updateSystemBarsFromTheme();
             boolean fieldFocused = nativeFieldFocused();
             // app_field_text reports the current screen's field
             // even unfocused, so after a tab switch the overlay

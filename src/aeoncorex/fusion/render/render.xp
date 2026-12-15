@@ -526,6 +526,18 @@ pulse fusion_paint_text_field(e: mut_ref Fusion, id: int, nx: int, ny: int, alph
         e.editor_lines_total[id] = total_lines
         atom gutter_w = fusion_editor_gutter_w(e, id)
         atom text_x = nx + e.pad_x[id] + gutter_w - e.text_scroll[id]
+        // Horizontally scrolled text must clip at the gutter
+        // edge, not paint under/over the line numbers (phone
+        // video: "3ontent", numbers vanished under scrolled
+        // text). Gutter strip + numbers paint after, opaque.
+        shadow clip2_x = e.clip_x
+        shadow clip2_y = e.clip_y
+        shadow clip2_w = e.clip_w
+        shadow clip2_h = e.clip_h
+        if gutter_w > 0 {
+            fusion_clip_to(e, nx + e.pad_x[id] + gutter_w, ny,
+                e.w[id] - e.pad_x[id] * 2 - gutter_w, e.h[id])
+        }
         // Selection range (line-aware paint + handles below).
         shadow sel_lo = -1
         shadow sel_hi = -1
@@ -595,27 +607,10 @@ pulse fusion_paint_text_field(e: mut_ref Fusion, id: int, nx: int, ny: int, alph
             } else {
                 fusion_draw_text_node(e, id, text_x, ly, cur, e.fg[id], alpha)
             }
-            if gutter_w > 0 {
-                atom num = f"{line_idx + 1}"
-                atom num_w = fusion_text_width_node(e, id, num)
-                shadow num_color = e.th_muted
-                shadow num_weight = 0
-                if line_idx == caret_line {
-                    num_color = e.fg[id]
-                    num_weight = FUSION_WEIGHT_SEMIBOLD
-                }
-                fusion_draw_text_node_styled(e, id,
-                    nx + e.pad_x[id] + gutter_w - 8 - num_w, ly,
-                    num, num_color, alpha, num_weight)
-            }
             painted += 1
             line_idx += 1
         }
         e.editor_lines_painted[id] = painted
-        if gutter_w > 0 {
-            fusion_fill_rounded(e, nx + e.pad_x[id] + gutter_w - 4,
-                ny + 6, 1, e.h[id] - 12, 0, e.th_border, alpha)
-        }
         // Selection handles at both ends (drag targets).
         if sel_lo >= 0 {
             if e.editor_mode[id] == FUSION_EDITOR_RICH {
@@ -644,6 +639,35 @@ pulse fusion_paint_text_field(e: mut_ref Fusion, id: int, nx: int, ny: int, alph
                     ei += 1
                 }
             }
+        }
+        e.clip_x = clip2_x
+        e.clip_y = clip2_y
+        e.clip_w = clip2_w
+        e.clip_h = clip2_h
+        if gutter_w > 0 {
+            // Opaque gutter strip first (covers any scrolled
+            // glyph remnant), then numbers, then divider.
+            fusion_fill_rounded(e, nx + 2, ny + 2,
+                e.pad_x[id] + gutter_w - 2, e.h[id] - 4, 0, fill, alpha)
+            shadow gi = first_line
+            while gi < first_line + visible {
+                if gi >= total_lines { break }
+                atom gnum = f"{gi + 1}"
+                atom gnum_w = fusion_text_width_node(e, id, gnum)
+                shadow gcolor = e.th_muted
+                shadow gweight = 0
+                if gi == caret_line {
+                    gcolor = e.fg[id]
+                    gweight = FUSION_WEIGHT_SEMIBOLD
+                }
+                fusion_draw_text_node_styled(e, id,
+                    nx + e.pad_x[id] + gutter_w - 8 - gnum_w,
+                    ny + 10 + (gi - first_line) * line_h,
+                    gnum, gcolor, alpha, gweight)
+                gi += 1
+            }
+            fusion_fill_rounded(e, nx + e.pad_x[id] + gutter_w - 4,
+                ny + 6, 1, e.h[id] - 12, 0, e.th_border, alpha)
         }
     } else {
         fusion_draw_text_node(e, id, nx + e.pad_x[id] - e.text_scroll[id], ny + (e.h[id] - lh) / 2, shown_text, e.fg[id], alpha)
@@ -692,7 +716,9 @@ pulse fusion_paint_text_field(e: mut_ref Fusion, id: int, nx: int, ny: int, alph
                 atom caret_y = ny + 10 + (caret_line - first_line) * line_h
                 if caret_line >= first_line {
                     if caret_line < first_line + visible {
-                        fusion_fill_rounded(e, caret_x, caret_y, 2, lh, 0, e.fg[id], alpha)
+                        if caret_x >= nx + e.pad_x[id] + fusion_editor_gutter_w(e, id) - 1 {
+                            fusion_fill_rounded(e, caret_x, caret_y, 2, lh, 0, e.fg[id], alpha)
+                        }
                     }
                 }
             } else {
