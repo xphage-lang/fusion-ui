@@ -10,7 +10,7 @@ lowers the subset below to the Stage 1 builder API in src/aeoncorex/fusion/widge
 that renders one frame and writes a PNG screenshot:
 
     python3 tools/xui_compile.py examples/widgets.xui -o examples/widgets.xp
-    $XPHAGE build examples/widgets.xp src/aeoncorex/fusion/fusion.xp src/aeoncorex/fusion/font/font.xp src/aeoncorex/fusion/core/core.xp src/aeoncorex/fusion/widgets/widgets.xp src/aeoncorex/fusion/text/text.xp src/aeoncorex/fusion/layout/layout.xp src/aeoncorex/fusion/input/input.xp src/aeoncorex/fusion/animation/animation.xp src/aeoncorex/fusion/render/render.xp
+    $XPHAGE build examples/widgets.xp src/aeoncorex/fusion/fusion.xp src/aeoncorex/fusion/font/font.xp src/aeoncorex/fusion/core/core.xp src/aeoncorex/fusion/widgets/widgets.xp src/aeoncorex/fusion/text/text.xp src/aeoncorex/fusion/layout/layout.xp src/aeoncorex/fusion/input/input.xp src/aeoncorex/fusion/animation/animation.xp src/aeoncorex/fusion/render/render.xp src/aeoncorex/fusion/resource/resource.xp
     ./a.out [output-dir]        # writes <output-dir>/widgets.png
 
 Names from the vision book / README (canonical here):
@@ -98,7 +98,7 @@ from pathlib import Path
 # in the same commit; generated headers stamp this into every .xp.
 ENGINE_FILES = ("src/aeoncorex/fusion/fusion.xp src/aeoncorex/fusion/font/font.xp src/aeoncorex/fusion/core/core.xp src/aeoncorex/fusion/widgets/widgets.xp "
                 "src/aeoncorex/fusion/text/text.xp src/aeoncorex/fusion/layout/layout.xp src/aeoncorex/fusion/input/input.xp "
-                "src/aeoncorex/fusion/animation/animation.xp src/aeoncorex/fusion/render/render.xp")
+                "src/aeoncorex/fusion/animation/animation.xp src/aeoncorex/fusion/render/render.xp src/aeoncorex/fusion/resource/resource.xp")
 
 CONTAINERS = {"Orbit": "fusion_orbit", "OrbitH": "fusion_orbit_h",
               "Signal": "fusion_signal"}

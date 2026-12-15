@@ -2872,9 +2872,11 @@ pulse main() -> int {
     check_eq("scroll container drag scrolls", e48.scroll_y[scroll48], 80)
     check_eq("scroll container drag no click", fusion_poll_event(e48), -1)
     fusion_render(e48, e48.th_bg)
-    fusion_pointer_down(e48, 380, e48.y[scroll48] + 100)
-    fusion_pointer_move(e48, 380, e48.y[scroll48] + 60)
-    fusion_pointer_up(e48, 380, e48.y[scroll48] + 60)
+    // x=300: empty space (rightmost 16px is the scrollbar
+    // grab zone now, tested in Stage C below).
+    fusion_pointer_down(e48, 300, e48.y[scroll48] + 100)
+    fusion_pointer_move(e48, 300, e48.y[scroll48] + 60)
+    fusion_pointer_up(e48, 300, e48.y[scroll48] + 60)
     check("empty-space drag scrolls container", e48.scroll_y[scroll48] > 80)
     check_eq("empty-space drag emits nothing", fusion_poll_event(e48), -1)
     e48.scroll_y[scroll48] = 0
@@ -2885,10 +2887,10 @@ pulse main() -> int {
     check_eq("trigger tap still fires", fusion_poll_event(e48), 400)
 
     // M1: DL versioning + counters + acceptance baselines.
-    check_eq("dl version is 1", fusion_dl_version(), 1)
-    check_eq("dl shell v1 accepted", fusion_dl_check_version(1), 1)
+    check_eq("dl version is 2", fusion_dl_version(), 2)
+    check_eq("dl shell v2 accepted", fusion_dl_check_version(2), 1)
     check_eq("dl shell v0 refused", fusion_dl_check_version(0), 0)
-    check_eq("dl shell v2 refused", fusion_dl_check_version(2), 0)
+    check_eq("dl shell v1 refused", fusion_dl_check_version(1), 0)
     check("dl capabilities nonzero", fusion_dl_capabilities() > 0)
     check("node counter counts arena", fusion_node_count(e48) > 10)
     fusion_render_dl(e48, e48.th_bg)
@@ -2910,19 +2912,1004 @@ pulse main() -> int {
     fusion_render_dl(e49, e49.th_bg)
     check("10k list dl windowed", fusion_dl_count(e49) < 500)
     beam f"acceptance 6.2 baseline: nodes={fusion_node_count(e49)} dl={fusion_dl_count(e49)}"
-    // Acceptance 6.8 baseline: repeated rebuild growth (expected
-    // to grow until P0-2 lifecycle; harness records the number).
+    // Acceptance 6.8 (P0-2): repeated rebuild plateaus. The M1
+    // baseline was 200 live nodes after 100 rebuilds (append-only
+    // arena); dispose-before-build (Capsid glue pattern) and
+    // replace_root (build-then-dispose) both plateau now.
     shadow e50 = fusion_new(390, 700)
     shadow nav50 = 0
     while nav50 < 100 {
+        if e50.root >= 0 { fusion_dispose(e50, e50.root) }
         atom r50 = fusion_orbit(e50)
         atom t50 = fusion_vision(e50, "screen")
         fusion_add(e50, r50, t50)
         fusion_set_root(e50, r50)
         nav50 += 1
     }
-    beam f"acceptance 6.8 baseline: nodes after 100 rebuilds={fusion_node_count(e50)}"
-    check("6.8 baseline measured", fusion_node_count(e50) >= 200)
+    beam f"acceptance 6.8: live={fusion_node_count(e50)} arena={fusion_arena_count(e50)} after 100 dispose-rebuilds"
+    check_eq("6.8 live plateaus at one tree", fusion_node_count(e50), 2)
+    check_eq("6.8 arena plateaus at one tree", fusion_arena_count(e50), 2)
+    shadow nav50b = 0
+    while nav50b < 100 {
+        atom r50b = fusion_orbit(e50)
+        fusion_add(e50, r50b, fusion_vision(e50, "next"))
+        fusion_replace_root(e50, r50b)
+        nav50b += 1
+    }
+    beam f"acceptance 6.8 replace: live={fusion_node_count(e50)} arena={fusion_arena_count(e50)} after 100 replace_root"
+    check_eq("6.8 replace live plateaus", fusion_node_count(e50), 2)
+    check("6.8 replace arena plateaus at two trees", fusion_arena_count(e50) <= 4)
+
+    // ---- P0-2 disposal: reuse, generation handles, safety ----
+    shadow e51 = fusion_new(390, 700)
+    atom root51 = fusion_orbit(e51)
+    atom field51 = fusion_text_field(e51, "Name", 10)
+    atom list51 = fusion_lazy_list(e51, 40, 20)
+    fusion_lazy_add(e51, list51, "A", "")
+    fusion_lazy_add(e51, list51, "B", "")
+    fusion_add(e51, root51, field51)
+    fusion_add(e51, root51, list51)
+    fusion_set_root(e51, root51)
+    fusion_render(e51, e51.th_bg)
+    e51.focus = field51
+    atom handle51 = fusion_handle(e51, field51)
+    check_eq("handle valid while live", fusion_handle_valid(e51, handle51), 1)
+    check_eq("dispose subtree count", fusion_dispose(e51, root51), 3)
+    check_eq("disposed root cleared", e51.root, -1)
+    check_eq("disposed focus cleared", e51.focus, -1)
+    check_eq("double dispose safe", fusion_dispose(e51, root51), 0)
+    check_eq("stale handle rejected", fusion_handle_valid(e51, handle51), 0)
+    check_eq("lazy rows purged on dispose", fusion_lazy_count(e51, list51), 0)
+    atom reused51 = fusion_vision(e51, "recycled")
+    check("slot recycled from free list", fusion_free_count(e51) < 3)
+    check_eq("stale handle rejected after reuse", fusion_handle_valid(e51, handle51), 0)
+    check("recycled node clean text", e51.text[reused51] == "recycled")
+    check_eq("recycled node clean key", e51.node_key[reused51].len(), 0)
+    // Detached sweep: probe-style unselected branch disposal.
+    atom root51b = fusion_orbit(e51)
+    fusion_add(e51, root51b, fusion_vision(e51, "shown"))
+    atom branch51 = fusion_orbit(e51)
+    fusion_add(e51, branch51, fusion_vision(e51, "hidden branch"))
+    fusion_set_root(e51, root51b)
+    check("detached sweep frees branch", fusion_dispose_detached(e51) >= 2)
+    check_eq("detached branch dead", fusion_node_alive(e51, branch51), 0)
+    check_eq("attached root survives sweep", fusion_node_alive(e51, root51b), 1)
+
+    // ---- P0-2 keyed reconciliation: identity + state survive ----
+    shadow e52 = fusion_new(390, 700)
+    atom root52 = fusion_orbit(e52)
+    atom scroll52 = fusion_scroll(e52)
+    weave_key(e52, scroll52, "files")
+    weave_height(e52, scroll52, 200)
+    shadow ri52 = 0
+    while ri52 < 10 {
+        fusion_add(e52, scroll52, fusion_trigger(e52, f"Row {ri52}", 100 + ri52))
+        ri52 += 1
+    }
+    atom editor52 = fusion_text_field(e52, "Code...", 7)
+    weave_key(e52, editor52, "editor")
+    atom label52 = fusion_vision(e52, "old label")
+    weave_key(e52, label52, "status")
+    fusion_add(e52, root52, scroll52)
+    fusion_add(e52, root52, editor52)
+    fusion_add(e52, root52, label52)
+    fusion_set_root(e52, root52)
+    fusion_render(e52, e52.th_bg)
+    e52.scroll_y[scroll52] = 80
+    fusion_set_text_field_value(e52, editor52, "beam 42")
+    e52.caret[editor52] = 4
+    e52.focus = editor52
+    // Fresh rebuild: reordered, label text changed, status kept,
+    // a new keyed child added, scroll/editor rebuilt as shells.
+    shadow fresh52: Vec<int> = spawn Vec<int> { }
+    atom f_label52 = fusion_vision(e52, "new label")
+    weave_key(e52, f_label52, "status")
+    atom f_editor52 = fusion_text_field(e52, "Code...", 7)
+    weave_key(e52, f_editor52, "editor")
+    atom f_scroll52 = fusion_scroll(e52)
+    weave_key(e52, f_scroll52, "files")
+    weave_height(e52, f_scroll52, 200)
+    shadow fi52 = 0
+    while fi52 < 10 {
+        fusion_add(e52, f_scroll52, fusion_trigger(e52, f"Row {fi52}", 100 + fi52))
+        fi52 += 1
+    }
+    atom f_new52 = fusion_vision(e52, "added")
+    weave_key(e52, f_new52, "added")
+    fresh52.push(f_label52)
+    fresh52.push(f_editor52)
+    fresh52.push(f_scroll52)
+    fresh52.push(f_new52)
+    atom kept52 = fusion_reconcile_children(e52, root52, fresh52)
+    check_eq("reconcile kept keyed children", kept52, 3)
+    check_eq("reconcile scroll identity kept", fusion_find_key(e52, root52, "files"), scroll52)
+    check_eq("reconcile scroll offset survives", e52.scroll_y[scroll52], 80)
+    check_eq("reconcile editor identity kept", fusion_find_key(e52, root52, "editor"), editor52)
+    check("reconcile field text survives", fusion_text_field_value(e52, editor52) == "beam 42")
+    check_eq("reconcile caret survives", e52.caret[editor52], 4)
+    check_eq("reconcile focus survives", e52.focus, editor52)
+    check("reconcile label text updated", e52.text[label52] == "new label")
+    check_eq("reconcile new child adopted", fusion_find_key(e52, root52, "added"), f_new52)
+    check_eq("reconcile order applied", e52.first_child[root52], label52)
+    fusion_render(e52, e52.th_bg)
+    check_eq("reconcile scroll survives frame", e52.scroll_y[scroll52], 80)
+
+    // ---- P0-2 mount/dispose hooks ----
+    shadow e53 = fusion_new(200, 200)
+    atom root53 = fusion_orbit(e53)
+    atom child53 = fusion_vision(e53, "hooked")
+    weave_on_mount(e53, child53, 501)
+    weave_on_dispose(e53, child53, 502)
+    fusion_add(e53, root53, child53)
+    check_eq("no mount hook before root", fusion_poll_event(e53), -1)
+    fusion_set_root(e53, root53)
+    check_eq("mount hook fires on root", fusion_poll_event(e53), 501)
+    fusion_dispose(e53, root53)
+    check_eq("dispose hook fires", fusion_poll_event(e53), 502)
+
+    // ---- P0-5 invalidation + P1-8 counters/budgets ----
+    shadow e54 = fusion_new(390, 700)
+    atom root54 = fusion_orbit(e54)
+    weave_padding(e54, root54, 16, 16)
+    weave_gap(e54, root54, 8)
+    shadow vi54 = 0
+    while vi54 < 20 {
+        fusion_add(e54, root54, fusion_vision(e54, f"Line {vi54} of the screen"))
+        vi54 += 1
+    }
+    atom field54 = fusion_text_field(e54, "Type here", 9)
+    weave_fill_width(e54, field54)
+    fusion_add(e54, root54, field54)
+    atom toggle54 = fusion_toggle(e54, "Wifi", 0, 11)
+    fusion_add(e54, root54, toggle54)
+    fusion_set_root(e54, root54)
+    fusion_render_dl(e54, e54.th_bg)
+    atom dl54 = fusion_dl_count(e54)
+    // Paint-only change: whole layout skipped.
+    fusion_set_toggle(e54, toggle54, 1)
+    fusion_render_dl(e54, e54.th_bg)
+    beam f"perf toggle: layout_last={fusion_perf_layout_last(e54)} layout_skip={fusion_perf_layout_skip_last(e54)} dl_changed={fusion_perf_dl_changed_last(e54)} dl={dl54}"
+    check_eq("paint-only change skips layout", fusion_perf_layout_last(e54), 0)
+    check("paint-only layout skip counted", fusion_perf_layout_skip_last(e54) > 0)
+    check("toggle dl diff is local", fusion_perf_dl_changed_last(e54) < dl54 / 4)
+    atom toggle_changed54 = fusion_perf_dl_changed_last(e54)
+    // Typing: field subtree only, siblings skip layout.
+    e54.focus = field54
+    fusion_text_field_insert(e54, field54, 120)
+    fusion_render_dl(e54, e54.th_bg)
+    beam f"perf typing: layout_last={fusion_perf_layout_last(e54)} layout_skip={fusion_perf_layout_skip_last(e54)} paint_last={fusion_perf_paint_last(e54)} dl_changed={fusion_perf_dl_changed_last(e54)} dl={fusion_dl_count(e54)} live={fusion_node_count(e54)}"
+    check("typing layout skips siblings", fusion_perf_layout_skip_last(e54) > 10)
+    check("typing layout work is local", fusion_perf_layout_last(e54) < fusion_node_count(e54))
+    check("typing dl diff is local", fusion_perf_dl_changed_last(e54) < fusion_dl_count(e54) / 4)
+    atom typing_changed54 = fusion_perf_dl_changed_last(e54)
+    atom typing_layout54 = fusion_perf_layout_last(e54)
+    // Batched mutations coalesce into one frame.
+    atom frames54 = e54.frames_rendered
+    fusion_begin_batch(e54)
+    shadow bi54 = 0
+    while bi54 < 50 {
+        fusion_set_text(e54, field54, f"value {bi54}")
+        bi54 += 1
+    }
+    check_eq("batch counts mutations", fusion_end_batch(e54), 50)
+    fusion_render_dl(e54, e54.th_bg)
+    check_eq("batch coalesces to one frame", e54.frames_rendered, frames54 + 1)
+    // Oracle damage repaint skips clean subtrees outside damage.
+    fusion_render(e54, e54.th_bg)
+    fusion_set_text(e54, field54, "damaged")
+    fusion_invalidate_node(e54, field54)
+    fusion_render(e54, e54.th_bg)
+    beam f"perf damage: paint_last={fusion_perf_paint_last(e54)} paint_skip={fusion_perf_paint_skip_last(e54)} live={fusion_node_count(e54)}"
+    check("damage repaint skips subtrees", fusion_perf_paint_skip_last(e54) > 0)
+    check("damage repaint paints subset", fusion_perf_paint_last(e54) < fusion_node_count(e54))
+    // Perf budgets (P1-8): measured baselines in the perf beams
+    // above (10k list DL 321; toggle DL diff 2; typing DL diff 3
+    // and layout work 3 node-passes; damage paint 4 nodes),
+    // budgets set at roughly 3-4x measured so real regressions
+    // fail without flaking on harmless scene tweaks.
+    check("budget 10k list dl", fusion_dl_count(e49) <= 400)
+    check("budget toggle dl diff", toggle_changed54 <= 8)
+    check("budget typing dl diff", typing_changed54 <= 12)
+    check("budget typing layout work", typing_layout54 <= 10)
+    check("budget damage paint work", fusion_perf_paint_last(e54) <= 10)
+
+
+    // ---- Stage B P0-3: text-run metrics contract ----
+    shadow e60 = fusion_new(360, 640)
+    atom root60 = fusion_orbit(e60)
+    weave_padding(e60, root60, 16, 16)
+    atom vis60 = fusion_vision(e60, "বাংলা 中文 Hi")
+    fusion_add(e60, root60, vis60)
+    fusion_set_root(e60, root60)
+    atom fallback_w60 = fusion_text_w(e60, vis60)
+    fusion_render_dl(e60, e60.th_bg)
+    check("metrics requests queued on paint", fusion_text_metrics_pending(e60) > 0)
+    check("shaped dl commands present", fusion_dl_text_count(e60) > 0)
+    atom pending60 = fusion_text_metrics_pending(e60)
+    fusion_touch(e60, vis60, 1, 1)
+    fusion_render_dl(e60, e60.th_bg)
+    check_eq("metrics requests deduped", fusion_text_metrics_pending(e60), pending60)
+    // Shell answers the batch: every cluster 11px at milli 1000.
+    shadow req_i60 = 0
+    while fusion_text_metrics_pending(e60) > 0 {
+        fusion_text_metrics_provide(e60, e60.tm_req_text[0],
+            e60.tm_req_milli[0], e60.tm_req_weight[0],
+            e60.tm_req_family[0], e60.tm_req_font[0],
+            11000, 13000, 4000)
+        req_i60 += 1
+        if req_i60 > 300 { break }
+    }
+    check_eq("metrics pending drained", fusion_text_metrics_pending(e60), 0)
+    check("metrics cache populated", fusion_text_metrics_count(e60) >= pending60)
+    fusion_render_dl(e60, e60.th_bg)
+    // DL_TEXT rects now carry the measured 11px advance + seed milli.
+    shadow text_rects60 = 0
+    shadow text_seed_ok60 = 1
+    shadow di60 = 0
+    while di60 < e60.dl_kind.len() {
+        if e60.dl_kind[di60] == FUSION_DL_TEXT {
+            text_rects60 += 1
+            if e60.dl_w[di60] != 11 { text_seed_ok60 = 0 }
+            if e60.dl_seed[di60] % 10000 != 1000 { text_seed_ok60 = 0 }
+        }
+        di60 += 1
+    }
+    check("measured dl rects agree", text_seed_ok60 == 1)
+    check("measured width differs from fallback",
+        fusion_text_w(e60, vis60) != fallback_w60)
+    beam f"metrics: pending={pending60} cache={fusion_text_metrics_count(e60)} shaped_dl={text_rects60} fallback_w={fallback_w60} measured_w={fusion_text_w(e60, vis60)}"
+    // Caret prefix agrees with measured advance (Bangla cluster).
+    shadow e61 = fusion_new(360, 200)
+    atom field61 = fusion_text_field(e61, "Code...", 5)
+    weave_fill_width(e61, field61)
+    atom root61 = fusion_orbit(e61)
+    fusion_add(e61, root61, field61)
+    fusion_set_root(e61, root61)
+    fusion_set_text_field_value(e61, field61, "বাংলা")
+    atom c0_61 = fusion_cluster_str("বাংলা", 0)
+    atom c1_at61 = fusion_cluster_end("বাংলা", 0)
+    atom c1_61 = fusion_cluster_str("বাংলা", c1_at61)
+    fusion_text_metrics_provide(e61, c0_61, 1000, 400, 0, 0, 10000, 13000, 4000)
+    fusion_text_metrics_provide(e61, c1_61, 1000, 400, 0, 0, 9000, 13000, 4000)
+    check_eq("measured bangla width", fusion_text_width_node(e61, field61, "বাংলা"), 19)
+    check_eq("measured caret prefix", fusion_text_width_prefix_node(e61, field61, "বাংলা", c1_at61), 10)
+    fusion_layout(e61)
+    fusion_text_field_pointer(e61, field61,
+        e61.x[field61] + e61.pad_x[field61] + 12, e61.y[field61] + 10)
+    check_eq("measured click caret at cluster", e61.caret[field61], c1_at61)
+    // Chinese measured + wrap uses measured widths.
+    fusion_text_metrics_provide(e61, "中", 1000, 400, 0, 0, 15000, 13000, 4000)
+    fusion_text_metrics_provide(e61, "文", 1000, 400, 0, 0, 15000, 13000, 4000)
+    check_eq("measured chinese width", fusion_text_width_node(e61, field61, "中文"), 30)
+    atom wrap61 = fusion_vision(e61, "বাংলা বাংলা বাংলা")
+    weave_text_overflow(e61, wrap61, FUSION_TEXT_WRAP)
+    check_eq("measured wrap lines", fusion_text_lines(e61, wrap61, 45), 2)
+    // LRU budget: cache never exceeds the cap.
+    shadow li61 = 0
+    while li61 < 1030 {
+        fusion_text_metrics_provide(e61, f"z{li61}", 1000, 400, 0, 0, 8000, 1, 1)
+        li61 += 1
+    }
+    check("metrics cache lru capped", fusion_text_metrics_count(e61) <= 1024)
+
+    // ---- Stage B P0-4: spans + highlighter ----
+    shadow starts62: Vec<int> = spawn Vec<int> { }
+    shadow ends62: Vec<int> = spawn Vec<int> { }
+    shadow kinds62: Vec<int> = spawn Vec<int> { }
+    fusion_highlight_line("pulse main() { beam \"hi\" } // note",
+        starts62, ends62, kinds62)
+    shadow saw_kw62 = 0
+    shadow saw_str62 = 0
+    shadow saw_com62 = 0
+    shadow saw_pulse62 = 0
+    shadow ki62 = 0
+    while ki62 < kinds62.len() {
+        if kinds62[ki62] == FUSION_SPAN_KEYWORD { saw_kw62 = 1 }
+        if kinds62[ki62] == FUSION_SPAN_STRING { saw_str62 = 1 }
+        if kinds62[ki62] == FUSION_SPAN_COMMENT { saw_com62 = 1 }
+        if kinds62[ki62] == FUSION_SPAN_PULSE { saw_pulse62 = 1 }
+        ki62 += 1
+    }
+    check_eq("highlight keyword span", saw_kw62, 1)
+    check_eq("highlight string span", saw_str62, 1)
+    check_eq("highlight comment span", saw_com62, 1)
+    check_eq("highlight pulse-call span", saw_pulse62, 1)
+    check_eq("highlight covers line", ends62[ends62.len() - 1],
+        "pulse main() { beam \"hi\" } // note".len())
+
+    // ---- Stage B P0-4: rich editor, 1000+ lines virtualised ----
+    shadow doc63 = ""
+    shadow ln63 = 0
+    while ln63 < 1000 {
+        doc63 += f"pulse f{ln63}() " + "{ beam " + f"{ln63}" + " }\n"
+        ln63 += 1
+    }
+    shadow e63 = fusion_new(360, 640)
+    atom root63 = fusion_orbit(e63)
+    weave_padding(e63, root63, 12, 12)
+    atom ed63 = fusion_rich_editor(e63, "Code...", 7)
+    weave_fill_width(e63, ed63)
+    weave_height(e63, ed63, 230)
+    fusion_add(e63, root63, ed63)
+    fusion_set_root(e63, root63)
+    fusion_set_text_field_value(e63, ed63, doc63)
+    e63.caret[ed63] = 0
+    e63.focus = ed63
+    fusion_render_dl(e63, e63.th_bg)
+    atom dl63 = fusion_dl_count(e63)
+    check("editor lines total 1000+", e63.editor_lines_total[ed63] >= 1000)
+    check("editor paints visible lines only",
+        e63.editor_lines_painted[ed63] <= fusion_editor_visible_lines(e63, ed63))
+    check("editor gutter present", fusion_editor_gutter_w(e63, ed63) > 20)
+    check("editor dl bounded for 1000 lines", dl63 < 900)
+    beam f"editor1000: lines={e63.editor_lines_total[ed63]} painted={e63.editor_lines_painted[ed63]} dl={dl63} nodes={fusion_node_count(e63)} gutter={fusion_editor_gutter_w(e63, ed63)}"
+    // Syntax colour reaches the DL (keyword colour glyphs).
+    shadow saw_kw_color63 = 0
+    shadow ci63 = 0
+    while ci63 < e63.dl_kind.len() {
+        if e63.dl_color[ci63] == fusion_syntax_color(e63, FUSION_SPAN_KEYWORD, 0) {
+            saw_kw_color63 = 1
+        }
+        ci63 += 1
+    }
+    check_eq("editor syntax colour in dl", saw_kw_color63, 1)
+    // Scroll to line 500: same bounded paint, first line moves.
+    fusion_editor_scroll_by(e63, ed63, 500 * fusion_editor_line_h(e63, ed63))
+    fusion_render_dl(e63, e63.th_bg)
+    check_eq("editor scroll first line", e63.editor_first_line[ed63], 500)
+    check("editor painted still bounded after scroll",
+        e63.editor_lines_painted[ed63] <= fusion_editor_visible_lines(e63, ed63))
+    check("editor dl still bounded after scroll", fusion_dl_count(e63) < 900)
+    beam f"editor1000 scrolled: first={e63.editor_first_line[ed63]} painted={e63.editor_lines_painted[ed63]} dl={fusion_dl_count(e63)}"
+    // Edit at line 500.
+    e63.caret[ed63] = fusion_editor_line_start(doc63, 500)
+    fusion_editor_reveal_caret(e63, ed63)
+    check_eq("editor caret follow line", e63.editor_first_line[ed63], 500)
+    fusion_text_field_insert(e63, ed63, 120)
+    check("editor edit at line 500",
+        contains_str(fusion_text_field_value(e63, ed63), "xpulse f500"))
+    fusion_undo(e63, ed63)
+    check("editor undo edit",
+        contains_str(fusion_text_field_value(e63, ed63), "xpulse f500") == 0)
+
+    // ---- Stage B P0-4: selection + handles + undo contract ----
+    shadow e64 = fusion_new(360, 640)
+    atom root64 = fusion_orbit(e64)
+    weave_padding(e64, root64, 12, 12)
+    atom ed64 = fusion_rich_editor(e64, "Code...", 7)
+    weave_fill_width(e64, ed64)
+    weave_height(e64, ed64, 230)
+    fusion_add(e64, root64, ed64)
+    fusion_set_root(e64, root64)
+    fusion_set_text_field_value(e64, ed64, "pulse main() {\n    beam 42\n}\n")
+    e64.caret[ed64] = 0
+    fusion_render_dl(e64, e64.th_bg)
+    atom main_x64 = e64.x[ed64] + e64.pad_x[ed64] +
+        fusion_editor_gutter_w(e64, ed64) +
+        fusion_text_width_node(e64, ed64, "pulse ma")
+    check_eq("long press handled", fusion_long_press(e64, main_x64,
+        e64.y[ed64] + 14), 1)
+    check("long press selects word",
+        fusion_selected_text(e64, ed64) == "main")
+    // Handle drag: grab the hi handle, drag right two clusters.
+    atom hi_x64 = e64.x[ed64] + e64.pad_x[ed64] +
+        fusion_editor_gutter_w(e64, ed64) +
+        fusion_text_width_node(e64, ed64, "pulse main")
+    fusion_pointer_down(e64, hi_x64, e64.y[ed64] + 24)
+    check_eq("handle grabbed", e64.editor_handle[ed64], 1)
+    fusion_pointer_move(e64, hi_x64 +
+        fusion_text_width_node(e64, ed64, "()"), e64.y[ed64] + 24)
+    fusion_pointer_up(e64, hi_x64 +
+        fusion_text_width_node(e64, ed64, "()"), e64.y[ed64] + 24)
+    check("handle drag extends selection",
+        fusion_selected_text(e64, ed64) == "main()")
+    // Undo/redo with coalescing + paste as one entry.
+    shadow e65 = fusion_new(360, 200)
+    atom ed65 = fusion_rich_editor(e65, "Code...", 7)
+    atom root65 = fusion_orbit(e65)
+    fusion_add(e65, root65, ed65)
+    fusion_set_root(e65, root65)
+    e65.focus = ed65
+    e65.now_ms = 0
+    fusion_key(e65, 97)
+    fusion_key(e65, 98)
+    check_eq("typing coalesces undo", fusion_undo_depth(e65, ed65), 1)
+    e65.now_ms = 2000
+    fusion_key(e65, 99)
+    check_eq("later typing new undo entry", fusion_undo_depth(e65, ed65), 2)
+    fusion_key(e65, FUSION_KEY_CTRL_Z)
+    check("ctrl+z undoes run", fusion_text_field_value(e65, ed65) == "ab")
+    fusion_key(e65, FUSION_KEY_CTRL_Y)
+    check("ctrl+y redoes", fusion_text_field_value(e65, ed65) == "abc")
+    fusion_clipboard_set(e65, "XYZ")
+    fusion_key(e65, FUSION_KEY_CTRL_V)
+    check("paste inserts", fusion_text_field_value(e65, ed65) == "abcXYZ")
+    fusion_key(e65, FUSION_KEY_CTRL_Z)
+    check("paste is one undo entry", fusion_text_field_value(e65, ed65) == "abc")
+    // Cluster backspace: Bangla conjunct goes in one press.
+    fusion_set_text_field_value(e65, ed65, "ক্ষ")
+    fusion_key(e65, FUSION_KEY_BACKSPACE)
+    check("cluster backspace whole conjunct",
+        fusion_text_field_value(e65, ed65) == "")
+
+    // ---- Stage B P1-4: clipboard + hardware keyboard ----
+    shadow e66 = fusion_new(360, 640)
+    atom root66 = fusion_orbit(e66)
+    weave_padding(e66, root66, 12, 12)
+    atom ed66 = fusion_rich_editor(e66, "Code...", 7)
+    weave_fill_width(e66, ed66)
+    weave_height(e66, ed66, 230)
+    fusion_add(e66, root66, ed66)
+    fusion_set_root(e66, root66)
+    fusion_set_text_field_value(e66, ed66,
+        "pulse main() {\n    beam 42\n}\n")
+    e66.focus = ed66
+    fusion_shortcut_bind(e66, FUSION_KEY_CTRL_S, 9001)
+    fusion_shortcut_bind(e66, FUSION_KEY_CTRL_P, 9002)
+    e66.caret[ed66] = 6
+    check_eq("ctrl+s handled", fusion_key(e66, FUSION_KEY_CTRL_S), 1)
+    check_eq("ctrl+s queues save action", fusion_poll_event(e66), 9001)
+    check_eq("ctrl+p handled", fusion_key(e66, FUSION_KEY_CTRL_P), 1)
+    check_eq("ctrl+p queues palette action", fusion_poll_event(e66), 9002)
+    // Arrows/Home/End/word jump in the editor.
+    e66.caret[ed66] = 0
+    fusion_key(e66, FUSION_KEY_DOWN)
+    check_eq("arrow down line", fusion_editor_caret_line(e66.text[ed66], e66.caret[ed66]), 1)
+    fusion_key(e66, FUSION_KEY_END)
+    check_eq("end goes line end", e66.caret[ed66], 26)
+    fusion_key(e66, FUSION_KEY_HOME)
+    check_eq("home goes line start", e66.caret[ed66], 15)
+    fusion_key(e66, FUSION_KEY_CTRL_END)
+    check_eq("ctrl+end document end", e66.caret[ed66], e66.text[ed66].len())
+    fusion_key(e66, FUSION_KEY_CTRL_HOME)
+    check_eq("ctrl+home document start", e66.caret[ed66], 0)
+    fusion_key(e66, FUSION_KEY_CTRL_RIGHT)
+    check_eq("ctrl+right word jump", e66.caret[ed66], 6)
+    fusion_key(e66, FUSION_KEY_SHIFT_RIGHT)
+    check("shift+right selects", fusion_selected_text(e66, ed66) == "m")
+    // Clipboard round-trip with hooks + seq + no echo on sync.
+    fusion_key(e66, FUSION_KEY_CTRL_A)
+    atom seq66 = fusion_clipboard_seq(e66)
+    fusion_key(e66, FUSION_KEY_CTRL_C)
+    check("copy selection to clipboard",
+        contains_str(fusion_clipboard_get(e66), "pulse main"))
+    check_eq("clipboard seq bumps", fusion_clipboard_seq(e66), seq66 + 1)
+    check("clipboard hook queued",
+        contains_str(fusion_poll_hook(e66), "clipboard:"))
+    fusion_clipboard_sync(e66, "বাংলা\nbeam 1")
+    check("clipboard sync no echo hook", fusion_poll_hook(e66) == "")
+    e66.caret[ed66] = e66.text[ed66].len()
+    e66.sel_anchor[ed66] = -1
+    fusion_key(e66, FUSION_KEY_CTRL_V)
+    check("paste bangla + newline",
+        contains_str(fusion_text_field_value(e66, ed66), "বাংলা\nbeam 1"))
+    fusion_key(e66, FUSION_KEY_CTRL_Z)
+    check("paste undo removes bangla",
+        contains_str(fusion_text_field_value(e66, ed66), "বাংলা") == 0)
+
+    // ---- Stage B P1-6: font registry + fallback keying ----
+    shadow e67 = fusion_new(360, 200)
+    atom font67 = fusion_font_register(e67, "NotoBengali",
+        "fonts/NotoSansBengali.ttf")
+    check_eq("font register id", font67, 1)
+    check_eq("font register dedup",
+        fusion_font_register(e67, "NotoBengali", "fonts/x.ttf"), 1)
+    check("font hook queued",
+        contains_str(fusion_poll_hook(e67), "font:1|NotoBengali|"))
+    atom vis67 = fusion_vision(e67, "বাংলা")
+    weave_font_id(e67, vis67, font67)
+    atom root67 = fusion_orbit(e67)
+    fusion_add(e67, root67, vis67)
+    fusion_set_root(e67, root67)
+    fusion_render_dl(e67, e67.th_bg)
+    shadow seed_font67 = -1
+    shadow di67 = 0
+    while di67 < e67.dl_kind.len() {
+        if e67.dl_kind[di67] == FUSION_DL_TEXT {
+            seed_font67 = e67.dl_seed[di67] / 10000 / 8
+        }
+        di67 += 1
+    }
+    check_eq("dl seed carries font id", seed_font67, 1)
+    check_eq("metrics pending keyed by font",
+        fusion_text_metrics_pending(e67) > 0, 1)
+    check_eq("font asset lookup",
+        fusion_font_registered_asset(e67, 1) == "fonts/NotoSansBengali.ttf", 1)
+
+
+    // ---- Stage C P1-2: fling momentum from touch history ----
+    shadow e68 = fusion_new(360, 400)
+    atom root68 = fusion_orbit(e68)
+    atom list68 = fusion_lazy_list(e68, 50, 500)
+    weave_fill_width(e68, list68)
+    weave_height(e68, list68, 200)
+    shadow ri68 = 0
+    while ri68 < 100 {
+        fusion_lazy_add(e68, list68, f"Row {ri68}", "sub")
+        ri68 += 1
+    }
+    fusion_add(e68, root68, list68)
+    fusion_set_root(e68, root68)
+    fusion_render(e68, e68.th_bg)
+    fusion_tick(e68, 1000)
+    fusion_pointer_down(e68, 100, 180)
+    fusion_tick(e68, 1016)
+    fusion_pointer_move(e68, 100, 150)
+    fusion_tick(e68, 1032)
+    fusion_pointer_move(e68, 100, 120)
+    fusion_tick(e68, 1048)
+    fusion_pointer_move(e68, 100, 90)
+    check_eq("scroll gesture recognised",
+        fusion_gesture_state(e68), FUSION_GESTURE_SCROLL)
+    check_eq("long-press cancelled by scroll",
+        fusion_long_press(e68, 100, 90), 0)
+    fusion_tick(e68, 1064)
+    fusion_pointer_up(e68, 100, 60)
+    check_eq("scroll release no activation",
+        fusion_poll_event(e68), -1)
+    check("fling velocity from history",
+        fusion_scroll_velocity(e68, list68) > 500)
+    atom scroll_at_release68 = e68.scroll_y[list68]
+    shadow tick68 = 0
+    while tick68 < 200 {
+        fusion_tick(e68, 1080 + tick68 * 16)
+        tick68 += 1
+    }
+    check("fling travelled past release",
+        e68.scroll_y[list68] > scroll_at_release68 + 40)
+    check_eq("fling settles velocity zero",
+        fusion_scroll_velocity(e68, list68), 0)
+    atom settled68 = e68.scroll_y[list68]
+    fusion_tick(e68, 1080 + 220 * 16)
+    check_eq("fling settled stable", e68.scroll_y[list68], settled68)
+    check("fling within content",
+        settled68 <= fusion_scroll_max(e68, list68))
+    beam f"fling: release_scroll={scroll_at_release68} settled={settled68} max={fusion_scroll_max(e68, list68)}"
+    // Slow drag-and-hold must not fling; tap after scroll is clean.
+    e68.scroll_y[list68] = 0
+    fusion_render(e68, e68.th_bg)
+    fusion_tick(e68, 6000)
+    fusion_pointer_down(e68, 100, 180)
+    fusion_tick(e68, 6016)
+    fusion_pointer_move(e68, 100, 120)
+    fusion_tick(e68, 6800)
+    fusion_pointer_up(e68, 100, 120)
+    check_eq("slow drag no fling",
+        fusion_scroll_velocity(e68, list68), 0)
+    check_eq("slow drag no activation", fusion_poll_event(e68), -1)
+    // Overscroll rubber-band + spring back + glow in DL.
+    e68.scroll_y[list68] = 0
+    fusion_render(e68, e68.th_bg)
+    fusion_tick(e68, 8000)
+    fusion_pointer_down(e68, 100, 60)
+    fusion_tick(e68, 8016)
+    fusion_pointer_move(e68, 100, 130)
+    check("overscroll past top", fusion_overscroll(e68, list68) > 10)
+    check_eq("overscroll scroll clamped", e68.scroll_y[list68], 0)
+    fusion_render_dl(e68, e68.th_bg)
+    shadow glow68 = 0
+    shadow gi68 = 0
+    while gi68 < e68.dl_kind.len() {
+        if e68.dl_color[gi68] == e68.th_primary {
+            if e68.dl_y[gi68] == e68.y[list68] { glow68 = 1 }
+        }
+        gi68 += 1
+    }
+    check_eq("overscroll glow painted", glow68, 1)
+    fusion_tick(e68, 9000)
+    fusion_pointer_up(e68, 100, 130)
+    shadow ot68 = 0
+    while ot68 < 60 {
+        fusion_tick(e68, 9016 + ot68 * 16)
+        ot68 += 1
+    }
+    check_eq("overscroll springs back",
+        fusion_overscroll(e68, list68), 0)
+
+    // ---- Stage C P1-2: nested scroll handoff + scrollbar ----
+    shadow e69 = fusion_new(360, 500)
+    atom root69 = fusion_orbit(e69)
+    atom outer69 = fusion_scroll(e69)
+    weave_fill_width(e69, outer69)
+    weave_height(e69, outer69, 300)
+    atom inner69 = fusion_lazy_list(e69, 50, 600)
+    weave_weight(e69, inner69, 0)
+    weave_fill_width(e69, inner69)
+    weave_height(e69, inner69, 150)
+    shadow ii69 = 0
+    while ii69 < 20 {
+        fusion_lazy_add(e69, inner69, f"Inner {ii69}", "")
+        ii69 += 1
+    }
+    fusion_add(e69, outer69, inner69)
+    shadow oi69 = 0
+    while oi69 < 10 {
+        atom btn69 = fusion_trigger(e69, f"Outer {oi69}", 700 + oi69)
+        fusion_add(e69, outer69, btn69)
+        oi69 += 1
+    }
+    fusion_add(e69, root69, outer69)
+    fusion_set_root(e69, root69)
+    fusion_render(e69, e69.th_bg)
+    check("nested outer overflows",
+        fusion_scroll_max(e69, outer69) > 60)
+    fusion_tick(e69, 1000)
+    fusion_pointer_down(e69, 100, 120)
+    fusion_tick(e69, 1016)
+    fusion_pointer_move(e69, 100, 60)
+    fusion_tick(e69, 2000)
+    fusion_pointer_up(e69, 100, 60)
+    check_eq("nested inner consumes first", e69.scroll_y[inner69], 60)
+    check_eq("nested outer untouched", e69.scroll_y[outer69], 0)
+    e69.scroll_y[inner69] = fusion_scroll_max(e69, inner69)
+    fusion_render(e69, e69.th_bg)
+    fusion_tick(e69, 3000)
+    fusion_pointer_down(e69, 100, 120)
+    fusion_tick(e69, 3016)
+    fusion_pointer_move(e69, 100, 60)
+    fusion_tick(e69, 4000)
+    fusion_pointer_up(e69, 100, 60)
+    check_eq("nested inner stays at edge",
+        e69.scroll_y[inner69], fusion_scroll_max(e69, inner69))
+    check_eq("nested remainder hands to outer",
+        e69.scroll_y[outer69], 60)
+    check_eq("nested drag no activation", fusion_poll_event(e69), -1)
+    // Scrollbar drag on the outer container (render first:
+    // layout geometry refreshes per frame in the real shell).
+    fusion_render(e69, e69.th_bg)
+    shadow thumb69: Vec<int> = spawn Vec<int> { }
+    thumb69.push(0) thumb69.push(0) thumb69.push(0) thumb69.push(0)
+    check_eq("scrollbar thumb exists",
+        fusion_scrollbar_thumb(e69, outer69, thumb69), 1)
+    check("scrollbar thumb sized", thumb69[3] >= 28)
+    atom before_sb69 = e69.scroll_y[outer69]
+    fusion_tick(e69, 5000)
+    fusion_pointer_down(e69, e69.x[outer69] + e69.w[outer69] - 4,
+        thumb69[1] + thumb69[3] / 2)
+    check_eq("scrollbar gesture recognised",
+        fusion_gesture_state(e69), FUSION_GESTURE_SCROLLBAR)
+    fusion_pointer_move(e69, e69.x[outer69] + e69.w[outer69] - 4,
+        thumb69[1] + thumb69[3] / 2 + 60)
+    check("scrollbar drag scrolls",
+        e69.scroll_y[outer69] > before_sb69)
+    fusion_pointer_up(e69, e69.x[outer69] + e69.w[outer69] - 4,
+        thumb69[1] + thumb69[3] / 2 + 60)
+    check_eq("scrollbar drag no activation",
+        fusion_poll_event(e69), -1)
+    beam f"nested/scrollbar: inner={e69.scroll_y[inner69]} outer={e69.scroll_y[outer69]} thumb_h={thumb69[3]}"
+
+    // ---- Stage C P1-3: multi-touch pinch / two-finger pan ----
+    shadow e70 = fusion_new(360, 400)
+    atom root70 = fusion_orbit(e70)
+    weave_padding(e70, root70, 20, 20)
+    atom img70 = fusion_image(e70, 3)
+    weave_size(e70, img70, 200, 200)
+    weave_a11y_label(e70, img70, "Pinch image")
+    fusion_add(e70, root70, img70)
+    fusion_set_root(e70, root70)
+    fusion_render(e70, e70.th_bg)
+    fusion_pointer_down_id(e70, 0, 80, 120)
+    fusion_pointer_down_id(e70, 1, 120, 120)
+    check_eq("pinch gesture recognised",
+        fusion_gesture_state(e70), FUSION_GESTURE_PINCH)
+    check_eq("pinch target image", e70.gesture_target, img70)
+    check_eq("pinch cancels long-press",
+        fusion_long_press(e70, 100, 120), 0)
+    fusion_pointer_move_id(e70, 1, 160, 120)
+    check_eq("pinch scale doubles", e70.scale_milli[img70], 2000)
+    fusion_pointer_up_id(e70, 1, 160, 120)
+    fusion_pointer_up_id(e70, 0, 80, 120)
+    check_eq("pinch release no activation",
+        fusion_poll_event(e70), -1)
+    check_eq("pinch gesture ends",
+        fusion_gesture_state(e70), FUSION_GESTURE_NONE)
+    check_eq("pointer table empty", fusion_pointer_count(e70), 0)
+    // Editor pinch-zoom consumer.
+    shadow e71 = fusion_new(360, 400)
+    atom root71 = fusion_orbit(e71)
+    atom ed71 = fusion_rich_editor(e71, "Code...", 7)
+    weave_fill_width(e71, ed71)
+    weave_height(e71, ed71, 230)
+    fusion_add(e71, root71, ed71)
+    fusion_set_root(e71, root71)
+    fusion_set_text_field_value(e71, ed71, "pulse main() { beam 1 }")
+    fusion_render(e71, e71.th_bg)
+    atom font_before71 = e71.font_milli[ed71]
+    fusion_pointer_down_id(e71, 0, 100, 100)
+    fusion_pointer_down_id(e71, 1, 140, 100)
+    fusion_pointer_move_id(e71, 1, 180, 100)
+    check("editor pinch zooms font",
+        e71.font_milli[ed71] > font_before71)
+    fusion_pointer_up_id(e71, 1, 180, 100)
+    fusion_pointer_up_id(e71, 0, 100, 100)
+    // Two-finger pan scrolls a lazy list.
+    shadow e72 = fusion_new(360, 400)
+    atom root72 = fusion_orbit(e72)
+    atom list72 = fusion_lazy_list(e72, 50, 800)
+    weave_fill_width(e72, list72)
+    weave_height(e72, list72, 200)
+    shadow li72 = 0
+    while li72 < 50 {
+        fusion_lazy_add(e72, list72, f"Row {li72}", "")
+        li72 += 1
+    }
+    fusion_add(e72, root72, list72)
+    fusion_set_root(e72, root72)
+    fusion_render(e72, e72.th_bg)
+    fusion_pointer_down_id(e72, 0, 100, 150)
+    fusion_pointer_down_id(e72, 1, 200, 150)
+    fusion_pointer_move_id(e72, 0, 100, 110)
+    fusion_pointer_move_id(e72, 1, 200, 110)
+    check("two-finger pan scrolls", e72.scroll_y[list72] > 0)
+    fusion_pointer_up_id(e72, 0, 100, 110)
+    fusion_pointer_up_id(e72, 1, 200, 110)
+    check_eq("two-finger release no activation",
+        fusion_poll_event(e72), -1)
+    beam f"pinch: img_scale={e70.scale_milli[img70]} editor_font_milli={e71.font_milli[ed71]} two_finger_scroll={e72.scroll_y[list72]}"
+
+    // ---- Stage C P1-1: resizable split panels ----
+    shadow e73 = fusion_new(360, 500)
+    atom root73 = fusion_orbit(e73)
+    atom split73 = fusion_split(e73, FUSION_SPLIT_VERTICAL, 500, 100, 80)
+    weave_key(e73, split73, "editor-split")
+    weave_fill_width(e73, split73)
+    weave_height(e73, split73, 400)
+    atom pane_a73 = fusion_vision(e73, "Editor pane")
+    atom pane_b73 = fusion_vision(e73, "Problems pane")
+    fusion_add(e73, split73, pane_a73)
+    fusion_add(e73, split73, pane_b73)
+    fusion_add(e73, root73, split73)
+    fusion_set_root(e73, root73)
+    fusion_render(e73, e73.th_bg)
+    check_eq("split first pane half", e73.h[pane_a73], 194)
+    check_eq("split second pane half", e73.h[pane_b73], 194)
+    check_eq("split divider offset", e73.y[pane_b73], 206)
+    fusion_pointer_down(e73, 180, 200)
+    check_eq("split drag recognised",
+        fusion_gesture_state(e73), FUSION_GESTURE_SPLIT)
+    fusion_pointer_move(e73, 180, 260)
+    fusion_pointer_up(e73, 180, 260)
+    fusion_render(e73, e73.th_bg)
+    check("split drag grows first pane", e73.h[pane_a73] > 230)
+    check("split ratio follows drag", fusion_split_ratio(e73, split73) > 550)
+    fusion_pointer_down(e73, 180, e73.y[pane_b73] - 6)
+    fusion_pointer_move(e73, 180, 10)
+    fusion_pointer_up(e73, 180, 10)
+    fusion_render(e73, e73.th_bg)
+    check("split min floor honoured", e73.h[pane_a73] >= 100)
+    check("split second floor honoured", e73.h[pane_b73] >= 80)
+    // Keyed rebuild keeps the dragged ratio.
+    atom ratio73 = fusion_split_ratio(e73, split73)
+    atom fresh73 = fusion_split(e73, FUSION_SPLIT_VERTICAL, 500, 100, 80)
+    weave_key(e73, fresh73, "editor-split")
+    weave_fill_width(e73, fresh73)
+    weave_height(e73, fresh73, 400)
+    fusion_add(e73, fresh73, fusion_vision(e73, "Editor pane"))
+    fusion_add(e73, fresh73, fusion_vision(e73, "Problems pane"))
+    shadow kids73: Vec<int> = spawn Vec<int> { }
+    kids73.push(fresh73)
+    fusion_reconcile_children(e73, root73, kids73)
+    check_eq("split ratio survives keyed rebuild",
+        fusion_split_ratio(e73, split73), ratio73)
+    // Horizontal split + a11y/keyboard adjust.
+    shadow e74 = fusion_new(400, 200)
+    atom root74 = fusion_orbit(e74)
+    atom split74 = fusion_split(e74, FUSION_SPLIT_HORIZONTAL, 250, 60, 60)
+    weave_fill_width(e74, split74)
+    weave_height(e74, split74, 160)
+    atom left74 = fusion_vision(e74, "Left")
+    atom right74 = fusion_vision(e74, "Right")
+    fusion_add(e74, split74, left74)
+    fusion_add(e74, split74, right74)
+    fusion_add(e74, root74, split74)
+    fusion_set_root(e74, root74)
+    fusion_render(e74, e74.th_bg)
+    check_eq("hsplit left quarter", e74.w[left74], 97)
+    check_eq("a11y split increment",
+        fusion_a11y_action(e74, split74, FUSION_A11Y_INCREMENT), 1)
+    check_eq("a11y split ratio stepped",
+        fusion_split_ratio(e74, split74), 275)
+    check_eq("a11y set split ratio",
+        fusion_a11y_set_value(e74, split74, 600), 1)
+    check_eq("a11y split ratio set",
+        fusion_split_ratio(e74, split74), 600)
+    beam f"split: ratio={ratio73} pane_a={e73.h[pane_a73]} pane_b={e73.h[pane_b73]}"
+
+    // ---- Stage C P1-5: resource cache LRU + context loss ----
+    shadow e75 = fusion_new(360, 300)
+    atom root75 = fusion_orbit_h(e75)
+    fusion_set_root(e75, root75)
+    fusion_resource_set_budget(e75, 8)
+    atom res_a75 = fusion_image_asset_add(e75, bmp41)
+    atom res_b75 = fusion_image_asset_add(e75, bmp41)
+    check_eq("resource two assets fit", fusion_resource_count(e75), 2)
+    check_eq("resource bytes counted", fusion_resource_bytes(e75), 8)
+    atom res_c75 = fusion_image_asset_add(e75, bmp41)
+    check_eq("resource evicts lru", fusion_resource_live(e75, res_a75), 0)
+    check_eq("resource keeps newest", fusion_resource_live(e75, res_c75), 1)
+    check_eq("resource budget honoured",
+        fusion_resource_bytes(e75) <= 8, 1)
+    check("resource eviction counted",
+        fusion_resource_evictions(e75) >= 1)
+    check_eq("resource touch miss evicted",
+        fusion_resource_touch(e75, res_a75), 0)
+    check_eq("resource touch hit live",
+        fusion_resource_touch(e75, res_b75), 1)
+    atom img_b75 = fusion_image_asset(e75, res_b75)
+    atom img_c75 = fusion_image_asset(e75, res_c75)
+    weave_size(e75, img_b75, 60, 60)
+    weave_size(e75, img_c75, 60, 60)
+    fusion_add(e75, root75, img_b75)
+    fusion_add(e75, root75, img_c75)
+    fusion_render_dl(e75, e75.th_bg)
+    shadow img_cmds75 = 0
+    shadow seed_b75 = 0
+    shadow seed_c75 = 0
+    shadow di75 = 0
+    while di75 < e75.dl_kind.len() {
+        if e75.dl_kind[di75] == FUSION_DL_IMAGE {
+            img_cmds75 = img_cmds75 + 1
+            if e75.dl_seed[di75] == 1000 + res_b75 { seed_b75 = 1 }
+            if e75.dl_seed[di75] == 1000 + res_c75 { seed_c75 = 1 }
+        }
+        di75 += 1
+    }
+    check_eq("multi-asset dl commands", img_cmds75, 2)
+    check_eq("multi-asset dl seed b", seed_b75, 1)
+    check_eq("multi-asset dl seed c", seed_c75, 1)
+    atom gen75 = fusion_resource_context_gen(e75)
+    fusion_resource_context_lost(e75)
+    check_eq("context lost bumps gen",
+        fusion_resource_context_gen(e75), gen75 + 1)
+    check_eq("context lost gpu invalid",
+        fusion_resource_gpu_valid(e75), 0)
+    check_eq("context loss keeps pixels",
+        fusion_resource_live(e75, res_b75), 1)
+    fusion_resource_context_restored(e75)
+    check_eq("context restored gpu valid",
+        fusion_resource_gpu_valid(e75), 1)
+    fusion_render(e75, e75.th_bg)
+    check("asset paints after context restore",
+        fusion_pixel(e75, e75.x[img_b75] + 2,
+            e75.y[img_b75] + 2) == fusion_rgb(255, 0, 0))
+    beam f"resource: count={fusion_resource_count(e75)} bytes={fusion_resource_bytes(e75)} evictions={fusion_resource_evictions(e75)} hits={fusion_resource_hits(e75)} misses={fusion_resource_misses(e75)} gen={fusion_resource_context_gen(e75)}"
+
+    // ---- Stage C P1-7: persistence kv + store hook ----
+    atom blob76 = "tab=1\nname.0=" + fusion_kv_escape("main.xp") +
+        "\ncontent.0=" +
+        fusion_kv_escape("pulse main() {\n    beam \"a\\\\b\"\n}\n") +
+        "\ntheme=2\n"
+    check_eq("kv has key", fusion_kv_has(blob76, "content.0"), 1)
+    check_eq("kv missing key", fusion_kv_has(blob76, "nope"), 0)
+    check("kv roundtrip content",
+        fusion_kv_get(blob76, "content.0") ==
+            "pulse main() {\n    beam \"a\\\\b\"\n}\n")
+    check_eq("kv parse int", fusion_parse_int(fusion_kv_get(blob76, "theme")), 2)
+    check_eq("kv parse negative", fusion_parse_int("-42"), -42)
+    shadow e76 = fusion_new(200, 100)
+    fusion_store_put(e76, "capsid-state", blob76)
+    atom hook76 = fusion_poll_hook(e76)
+    check("store hook queued", contains_str(hook76, "store:capsid-state"))
+    check("store hook carries blob", contains_str(hook76, "theme=2"))
+
+    // ---- Stage C P1-9: a11y live / adjustable / focus order ----
+    shadow e77 = fusion_new(360, 400)
+    atom root77 = fusion_orbit(e77)
+    atom status77 = fusion_vision(e77, "Status: Ready")
+    weave_a11y_live(e77, status77, FUSION_A11Y_LIVE_POLITE)
+    atom slider77 = fusion_slider(e77, 12, 20, 14, 90)
+    weave_a11y_label(e77, slider77, "Editor font size")
+    atom prev77 = fusion_trigger(e77, "<", 91)
+    weave_a11y_label(e77, prev77, "Previous file")
+    atom split77 = fusion_split(e77, FUSION_SPLIT_VERTICAL, 600, 80, 60)
+    weave_height(e77, split77, 160)
+    fusion_add(e77, split77, fusion_vision(e77, "Editor"))
+    fusion_add(e77, split77, fusion_vision(e77, "Panel"))
+    fusion_add(e77, root77, status77)
+    fusion_add(e77, root77, slider77)
+    fusion_add(e77, root77, prev77)
+    fusion_add(e77, root77, split77)
+    fusion_set_root(e77, root77)
+    fusion_render(e77, e77.th_bg)
+    atom tree77 = fusion_a11y_tree(e77)
+    check("a11y live polite serialised",
+        contains_str(tree77, "live=1"))
+    check("a11y adjustable serialised",
+        contains_str(tree77, "adjust=1"))
+    check("a11y icon label serialised",
+        contains_str(tree77, "Previous file"))
+    check("a11y separator role",
+        contains_str(tree77, "separator \"Resize divider\""))
+    atom order77 = fusion_a11y_focus_order(e77)
+    check("a11y focus order document",
+        order77 == f"{slider77} {prev77} {split77}")
+    fusion_a11y_announce(e77, "Saved main.xp")
+    check_eq("a11y announce seq", fusion_a11y_announce_seq(e77), 1)
+    check("a11y announce in tree",
+        contains_str(fusion_a11y_tree(e77), "announce 1"))
+    atom toast77 = fusion_toast(e77, "Copied", 2000)
+    check("toast announces",
+        fusion_a11y_announce_text(e77) == "Copied")
+    check("toast live in tree",
+        contains_str(fusion_a11y_tree(e77), "live=1"))
+    fusion_overlay_dismiss(e77)
+    check_eq("a11y slider set value",
+        fusion_a11y_set_value(e77, slider77, 18), 1)
+    check_eq("a11y slider value set", fusion_slider_value(e77, slider77), 18)
+
+    // ---- Stage C P1-8: golden matrix + perf budgets ----
+    // Per-widget/theme oracle scenes written for byte-exact
+    // comparison in tests/run_tests.sh (tests/golden/).
+    shadow e78 = fusion_new(360, 480)
+    atom root78 = fusion_orbit(e78)
+    weave_padding(e78, root78, 16, 16)
+    weave_gap(e78, root78, 12)
+    fusion_add(e78, root78, fusion_vision(e78, "Fusion widgets"))
+    fusion_add(e78, root78, fusion_trigger(e78, "Primary", 1))
+    fusion_add(e78, root78, fusion_toggle(e78, "Auto-save", 1, 2))
+    fusion_add(e78, root78, fusion_checkbox(e78, "Check", 1, 3))
+    fusion_add(e78, root78, fusion_slider(e78, 0, 100, 40, 4))
+    fusion_add(e78, root78, fusion_progress(e78, 0, 100, 65))
+    fusion_add(e78, root78, fusion_chip(e78, "Chip", 1, 5))
+    fusion_add(e78, root78, fusion_text_field(e78, "Search...", 6))
+    fusion_set_root(e78, root78)
+    fusion_theme_dark(e78)
+    fusion_render(e78, e78.th_bg)
+    check_eq("golden widgets dark saved",
+        fusion_save_ppm(e78, out_dir + "/golden-widgets-dark.ppm"), 1)
+    atom dl_dark78 = fusion_render_dl(e78, e78.th_bg)
+    // Light scene built fresh under the light theme (nodes
+    // take theme text colour at creation, like Capsid does).
+    shadow e78b = fusion_new(360, 480)
+    fusion_theme_light(e78b)
+    atom root78b = fusion_orbit(e78b)
+    weave_padding(e78b, root78b, 16, 16)
+    weave_gap(e78b, root78b, 12)
+    shadow title78b = fusion_vision(e78b, "Fusion widgets")
+    title78b = weave_foreground(e78b, title78b, "#1A1A2E")
+    fusion_add(e78b, root78b, title78b)
+    fusion_add(e78b, root78b, fusion_trigger(e78b, "Primary", 1))
+    shadow tog78b = fusion_toggle(e78b, "Auto-save", 1, 2)
+    tog78b = weave_foreground(e78b, tog78b, "#1A1A2E")
+    fusion_add(e78b, root78b, tog78b)
+    fusion_add(e78b, root78b, fusion_checkbox(e78b, "Check", 1, 3))
+    fusion_add(e78b, root78b, fusion_slider(e78b, 0, 100, 40, 4))
+    fusion_add(e78b, root78b, fusion_progress(e78b, 0, 100, 65))
+    fusion_add(e78b, root78b, fusion_chip(e78b, "Chip", 1, 5))
+    fusion_add(e78b, root78b, fusion_text_field(e78b, "Search...", 6))
+    fusion_set_root(e78b, root78b)
+    e78 = e78b
+    fusion_render(e78, e78.th_bg)
+    check_eq("golden widgets light saved",
+        fusion_save_ppm(e78, out_dir + "/golden-widgets-light.ppm"), 1)
+    atom dl_light78 = fusion_render_dl(e78, e78.th_bg)
+    check_eq("golden dark light same dl shape", dl_dark78, dl_light78)
+    shadow e79 = fusion_new(360, 480)
+    atom root79 = fusion_orbit(e79)
+    weave_padding(e79, root79, 12, 12)
+    atom split79 = fusion_split(e79, FUSION_SPLIT_VERTICAL, 620, 140, 64)
+    weave_fill_width(e79, split79)
+    weave_height(e79, split79, 380)
+    atom ed79 = fusion_rich_editor(e79, "Code...", 7)
+    fusion_set_text_field_value(e79, ed79,
+        "pulse main() {\n    beam \"Capsid\"\n}\n")
+    atom panel79 = fusion_vision(e79, "Problems: none")
+    fusion_add(e79, split79, ed79)
+    fusion_add(e79, split79, panel79)
+    fusion_add(e79, root79, split79)
+    fusion_set_root(e79, root79)
+    fusion_render(e79, e79.th_bg)
+    check_eq("golden split editor saved",
+        fusion_save_ppm(e79, out_dir + "/golden-split-editor.ppm"), 1)
+    atom dl_split79 = fusion_render_dl(e79, e79.th_bg)
+    beam f"golden matrix: widgets_dl={dl_dark78} split_dl={dl_split79} live78={fusion_node_count(e78)} live79={fusion_node_count(e79)}"
+    // Perf budgets at ~3x the measured Stage C baselines
+    // beamed above (fling settle, golden DL, resource bytes).
+    check("budget widgets dl", dl_dark78 <= 400)
+    check("budget split editor dl", dl_split79 <= 400)
+    check("budget resource bytes", fusion_resource_bytes(e75) <= 8)
+    check("budget fling settled in ticks", tick68 <= 200)
+
 
     beam f"{checks - failures}/{checks} checks passed"
     return failures

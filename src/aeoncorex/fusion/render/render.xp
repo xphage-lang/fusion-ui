@@ -157,9 +157,9 @@ pulse fusion_dl_emit(e: mut_ref Fusion, kind: int, x: int, y: int, w: int, h: in
 // Shaped-cluster command: same rect/colour contract as dl_emit,
 // plus the cluster UTF-8 in dl_text for the shell's dynamic
 // shaped-glyph atlas (FUSION_DL_TEXT).
-pulse fusion_dl_emit_text(e: mut_ref Fusion, x: int, y: int, w: int, h: int, color: int, alpha: int, cluster: str) {
+pulse fusion_dl_emit_text(e: mut_ref Fusion, x: int, y: int, w: int, h: int, color: int, alpha: int, cluster: str, seed: int) {
     atom before = e.dl_kind.len()
-    fusion_dl_emit(e, FUSION_DL_TEXT, x, y, w, h, 0, color, color, alpha, 0)
+    fusion_dl_emit(e, FUSION_DL_TEXT, x, y, w, h, 0, color, color, alpha, seed)
     if e.dl_kind.len() > before {
         e.dl_text[e.dl_text.len() - 1] = cluster
     }
@@ -365,6 +365,72 @@ pulse fusion_clip_to(e: mut_ref Fusion, nx: int, ny: int, w: int, h: int) {
 // dimmed placeholder clipped to the inner width and scrolled so
 // the caret is visible, blinking caret on the injected clock
 // (500ms phase, visible at t=0 -- deterministic for goldens).
+// Draw one editor line as span segments: stored spans win,
+// else the XPhage highlighter (editor_highlight), else plain.
+// Pen advances by each segment's real styled width, so segment
+// boundaries never drift from caret geometry.
+pulse fusion_editor_draw_line(e: mut_ref Fusion, id: int, x: int, y: int, line: str, line_start: int, base: int, alpha: int) {
+    if fusion_span_count(e, id) > 0 {
+        shadow pos = 0
+        shadow pen = x
+        while pos < line.len() {
+            atom abs_pos = line_start + pos
+            atom color = fusion_span_color_at(e, id, abs_pos, base)
+            atom weight = fusion_span_weight_at(e, id, abs_pos)
+            shadow end = pos + 1
+            while end < line.len() {
+                if fusion_span_color_at(e, id, line_start + end, base) != color { break }
+                if fusion_span_weight_at(e, id, line_start + end) != weight { break }
+                end += 1
+            }
+            shadow seg = ""
+            shadow j = pos
+            while j < end {
+                seg += fusion_byte_str(cast(line.byte_at(j), int))
+                j += 1
+            }
+            fusion_draw_text_node_styled(e, id, pen, y, seg, color, alpha, weight)
+            shadow w = e.font_weight[id]
+            if weight > 0 { w = weight }
+            pen = pen + fusion_text_width_styled(e,
+                fusion_font_face(e.font_family[id], w), w,
+                e.font_family[id], e.font_id[id], seg,
+                fusion_effective_font_milli(e, id))
+            pos = end
+        }
+        return
+    }
+    if e.editor_highlight[id] == 1 {
+        shadow starts: Vec<int> = spawn Vec<int> { }
+        shadow ends: Vec<int> = spawn Vec<int> { }
+        shadow kinds: Vec<int> = spawn Vec<int> { }
+        fusion_highlight_line(line, starts, ends, kinds)
+        shadow pen2 = x
+        shadow si = 0
+        while si < starts.len() {
+            shadow seg2 = ""
+            shadow j2 = starts[si]
+            while j2 < ends[si] {
+                seg2 += fusion_byte_str(cast(line.byte_at(j2), int))
+                j2 += 1
+            }
+            shadow weight2 = 0
+            if kinds[si] == FUSION_SPAN_KEYWORD { weight2 = FUSION_WEIGHT_SEMIBOLD }
+            fusion_draw_text_node_styled(e, id, pen2, y, seg2,
+                fusion_syntax_color(e, kinds[si], base), alpha, weight2)
+            shadow w2 = e.font_weight[id]
+            if weight2 > 0 { w2 = weight2 }
+            pen2 = pen2 + fusion_text_width_styled(e,
+                fusion_font_face(e.font_family[id], w2), w2,
+                e.font_family[id], e.font_id[id], seg2,
+                fusion_effective_font_milli(e, id))
+            si += 1
+        }
+        return
+    }
+    fusion_draw_text_node(e, id, x, y, line, base, alpha)
+}
+
 pulse fusion_paint_text_field(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha: int) {
     shadow border = e.th_border
     if e.focus == id { border = e.th_primary }
@@ -414,62 +480,170 @@ pulse fusion_paint_text_field(e: mut_ref Fusion, id: int, nx: int, ny: int, alph
     }
     if shown_text.len() == 0 {
         if e.multiline[id] == 1 {
-            fusion_draw_text_node(e, id, nx + e.pad_x[id], ny + 10, e.placeholder[id], e.th_muted, alpha)
+            if e.editor_mode[id] == FUSION_EDITOR_RICH {
+                e.editor_lines_total[id] = 1
+                e.editor_lines_painted[id] = 1
+                atom gw0 = fusion_editor_gutter_w(e, id)
+                if gw0 > 0 {
+                    atom num0 = "1"
+                    fusion_draw_text_node(e, id,
+                        nx + e.pad_x[id] + gw0 - 8 - fusion_text_width_node(e, id, num0),
+                        ny + 10, num0, e.th_muted, alpha)
+                }
+                fusion_draw_text_node(e, id, nx + e.pad_x[id] + gw0, ny + 10, e.placeholder[id], e.th_muted, alpha)
+            } else {
+                fusion_draw_text_node(e, id, nx + e.pad_x[id], ny + 10, e.placeholder[id], e.th_muted, alpha)
+            }
         } else {
             fusion_draw_text_node(e, id, nx + e.pad_x[id], ny + (e.h[id] - lh) / 2, e.placeholder[id], e.th_muted, alpha)
         }
     } elif e.multiline[id] == 1 {
-        // Multiline: one draw per line from the top, vertical
-        // window follows the caret line when focused.
+        // Multiline / rich editor: VIRTUALISED line rendering --
+        // only the visible window of lines is extracted, lexed
+        // and painted (a 1,000-line document costs the same DL
+        // as a 20-line one; editor_lines_painted proves it).
+        // Editor first line comes from scroll_y (drag/wheel/
+        // caret-follow via fusion_text_field_ensure_caret);
+        // plain multiline keeps the caret-follow window.
         atom line_h = lh + 4
-        shadow caret_line = 0
-        shadow ci = 0
-        while ci < e.caret[id] {
-            if ci < e.text[id].len() {
-                if cast(e.text[id].byte_at(ci), int) == 10 {
-                    caret_line += 1
-                }
-            }
-            ci += 1
-        }
+        atom caret_line = fusion_editor_caret_line(e.text[id], e.caret[id])
+        atom total_lines = fusion_editor_line_count(shown_text)
         shadow visible = (e.h[id] - 20) / fusion_max(line_h, 1)
         if visible < 1 { visible = 1 }
         shadow first_line = 0
-        if e.focus == id {
+        if e.editor_mode[id] == FUSION_EDITOR_RICH {
+            first_line = e.scroll_y[id] / fusion_max(line_h, 1)
+        } elif e.focus == id {
             if caret_line >= visible {
                 first_line = caret_line - visible + 1
             }
         }
-        shadow line_idx = 0
-        shadow cur = ""
-        shadow ti = 0
-        while ti <= shown_text.len() {
-            shadow at_end = 0
-            if ti == shown_text.len() { at_end = 1 }
-            shadow is_nl = 0
-            if at_end == 0 {
-                if cast(shown_text.byte_at(ti), int) == 10 {
-                    is_nl = 1
+        shadow max_first = total_lines - visible
+        if max_first < 0 { max_first = 0 }
+        if first_line > max_first { first_line = max_first }
+        if first_line < 0 { first_line = 0 }
+        e.editor_first_line[id] = first_line
+        e.editor_lines_total[id] = total_lines
+        atom gutter_w = fusion_editor_gutter_w(e, id)
+        atom text_x = nx + e.pad_x[id] + gutter_w - e.text_scroll[id]
+        // Selection range (line-aware paint + handles below).
+        shadow sel_lo = -1
+        shadow sel_hi = -1
+        if e.sel_anchor[id] >= 0 {
+            if e.sel_anchor[id] != e.caret[id] {
+                sel_lo = e.sel_anchor[id]
+                sel_hi = e.caret[id]
+                if sel_lo > sel_hi {
+                    sel_lo = e.caret[id]
+                    sel_hi = e.sel_anchor[id]
                 }
             }
-            if at_end == 1 {
-                if line_idx >= first_line {
-                    if line_idx < first_line + visible {
-                        fusion_draw_text_node(e, id, nx + e.pad_x[id] - e.text_scroll[id], ny + 10 + (line_idx - first_line) * line_h, cur, e.fg[id], alpha)
-                    }
-                }
-            } elif is_nl == 1 {
-                if line_idx >= first_line {
-                    if line_idx < first_line + visible {
-                        fusion_draw_text_node(e, id, nx + e.pad_x[id] - e.text_scroll[id], ny + 10 + (line_idx - first_line) * line_h, cur, e.fg[id], alpha)
-                    }
-                }
-                cur = ""
-                line_idx += 1
-            } else {
+        }
+        shadow painted = 0
+        shadow line_idx = first_line
+        while line_idx < first_line + visible {
+            if line_idx >= total_lines { break }
+            atom ls = fusion_editor_line_start(shown_text, line_idx)
+            shadow le = ls
+            while le < shown_text.len() {
+                if cast(shown_text.byte_at(le), int) == 10 { break }
+                le += 1
+            }
+            shadow cur = ""
+            shadow ti = ls
+            while ti < le {
                 cur += fusion_byte_str(cast(shown_text.byte_at(ti), int))
+                ti += 1
             }
-            ti += 1
+            atom ly = ny + 10 + (line_idx - first_line) * line_h
+            if e.editor_mode[id] == FUSION_EDITOR_RICH {
+                if e.focus == id {
+                    if line_idx == caret_line {
+                        fusion_fill_rounded(e, nx + 3, ly - 2,
+                            e.w[id] - 6, line_h, 4,
+                            e.th_primary, alpha * 14 / 100)
+                    }
+                }
+            }
+            if sel_lo >= 0 {
+                shadow a = sel_lo
+                if a < ls { a = ls }
+                shadow b = sel_hi
+                if b > le { b = le }
+                if b > a {
+                    shadow col_a = ""
+                    shadow qa = ls
+                    while qa < a {
+                        col_a += fusion_byte_str(cast(shown_text.byte_at(qa), int))
+                        qa += 1
+                    }
+                    shadow col_b = ""
+                    shadow qb = ls
+                    while qb < b {
+                        col_b += fusion_byte_str(cast(shown_text.byte_at(qb), int))
+                        qb += 1
+                    }
+                    atom sx0 = text_x + fusion_text_width_node(e, id, col_a)
+                    atom sx1 = text_x + fusion_text_width_node(e, id, col_b)
+                    fusion_fill_rounded(e, sx0, ly - 1,
+                        fusion_max(sx1 - sx0, 2), lh + 2, 3,
+                        e.th_primary, alpha * 45 / 100)
+                }
+            }
+            if e.editor_mode[id] == FUSION_EDITOR_RICH {
+                fusion_editor_draw_line(e, id, text_x, ly, cur, ls, e.fg[id], alpha)
+            } else {
+                fusion_draw_text_node(e, id, text_x, ly, cur, e.fg[id], alpha)
+            }
+            if gutter_w > 0 {
+                atom num = f"{line_idx + 1}"
+                atom num_w = fusion_text_width_node(e, id, num)
+                shadow num_color = e.th_muted
+                shadow num_weight = 0
+                if line_idx == caret_line {
+                    num_color = e.fg[id]
+                    num_weight = FUSION_WEIGHT_SEMIBOLD
+                }
+                fusion_draw_text_node_styled(e, id,
+                    nx + e.pad_x[id] + gutter_w - 8 - num_w, ly,
+                    num, num_color, alpha, num_weight)
+            }
+            painted += 1
+            line_idx += 1
+        }
+        e.editor_lines_painted[id] = painted
+        if gutter_w > 0 {
+            fusion_fill_rounded(e, nx + e.pad_x[id] + gutter_w - 4,
+                ny + 6, 1, e.h[id] - 12, 0, e.th_border, alpha)
+        }
+        // Selection handles at both ends (drag targets).
+        if sel_lo >= 0 {
+            if e.editor_mode[id] == FUSION_EDITOR_RICH {
+                shadow ends2: Vec<int> = spawn Vec<int> { }
+                ends2.push(sel_lo)
+                ends2.push(sel_hi)
+                shadow ei = 0
+                while ei < 2 {
+                    atom ep = ends2[ei]
+                    atom eline = fusion_editor_caret_line(shown_text, ep)
+                    if eline >= first_line {
+                        if eline < first_line + visible {
+                            atom els = fusion_editor_line_start(shown_text, eline)
+                            shadow ecol = ""
+                            shadow eq = els
+                            while eq < ep {
+                                ecol += fusion_byte_str(cast(shown_text.byte_at(eq), int))
+                                eq += 1
+                            }
+                            atom ex = text_x + fusion_text_width_node(e, id, ecol)
+                            atom ey = ny + 10 + (eline - first_line) * line_h + lh - 2
+                            fusion_fill_rounded(e, ex - 6, ey, 12, 12, 6,
+                                e.th_primary, alpha)
+                        }
+                    }
+                    ei += 1
+                }
+            }
         }
     } else {
         fusion_draw_text_node(e, id, nx + e.pad_x[id] - e.text_scroll[id], ny + (e.h[id] - lh) / 2, shown_text, e.fg[id], alpha)
@@ -501,7 +675,9 @@ pulse fusion_paint_text_field(e: mut_ref Fusion, id: int, nx: int, ny: int, alph
                 shadow visible = (e.h[id] - 20) / fusion_max(line_h, 1)
                 if visible < 1 { visible = 1 }
                 shadow first_line = 0
-                if caret_line >= visible {
+                if e.editor_mode[id] == FUSION_EDITOR_RICH {
+                    first_line = e.scroll_y[id] / fusion_max(line_h, 1)
+                } elif caret_line >= visible {
                     first_line = caret_line - visible + 1
                 }
                 shadow col_text = ""
@@ -512,9 +688,13 @@ pulse fusion_paint_text_field(e: mut_ref Fusion, id: int, nx: int, ny: int, alph
                     }
                     ki += 1
                 }
-                atom caret_x = nx + e.pad_x[id] + fusion_text_width_node(e, id, col_text) - e.text_scroll[id]
+                atom caret_x = nx + e.pad_x[id] + fusion_editor_gutter_w(e, id) + fusion_text_width_node(e, id, col_text) - e.text_scroll[id]
                 atom caret_y = ny + 10 + (caret_line - first_line) * line_h
-                fusion_fill_rounded(e, caret_x, caret_y, 2, lh, 0, e.fg[id], alpha)
+                if caret_line >= first_line {
+                    if caret_line < first_line + visible {
+                        fusion_fill_rounded(e, caret_x, caret_y, 2, lh, 0, e.fg[id], alpha)
+                    }
+                }
             } else {
                 atom caret_x = nx + e.pad_x[id] + fusion_text_width_prefix_node(e, id, e.text[id], e.caret[id]) - e.text_scroll[id]
                 fusion_fill_rounded(e, caret_x, ny + 6, 2, e.h[id] - 12, 0, e.fg[id], alpha)
@@ -655,7 +835,7 @@ pulse fusion_paint_image(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha: in
         // Cached asset (fusion_image_asset_add): DL seed carries
         // 1000+asset for the shell texture cache; oracle samples.
         atom asset = seed - 1000
-        if asset < e.asset_w.len() {
+        if fusion_resource_live(e, asset) == 1 {
             if e.dl_on == 1 {
                 fusion_dl_emit(e, FUSION_DL_IMAGE, nx, ny, e.w[id], e.h[id], e.radius[id], 0xFFFFFFFF, 0xFFFFFFFF, alpha, seed)
                 return
@@ -888,7 +1068,161 @@ pulse fusion_paint_fade(e: mut_ref Fusion, x: int, y: int, w: int, h: int, color
     }
 }
 
+// Damage-repaint subtree skip (P0-5): in oracle partial repaint,
+// a subtree whose whole layout bbox (expanded for focus ring /
+// small shadows) lies outside the damage rect, with no
+// transform/offset/clip-text that could paint outside its bbox,
+// is skipped whole. Dirty-paint flags inside stay set, so a
+// change the caller's damage rect failed to cover still forces
+// a later full frame via fusion_needs_frame -- never stale.
+pulse fusion_damage_skip_scan(e: ref Fusion, id: int, bounds: mut_ref Vec<int>) -> int {
+    if e.rotate_cdeg[id] != 0 { return 0 }
+    if e.scale_milli[id] != 1000 { return 0 }
+    if e.scale_y_milli[id] != 1000 { return 0 }
+    if e.translate_x[id] != 0 { return 0 }
+    if e.translate_y[id] != 0 { return 0 }
+    if e.offset_x[id] != 0 { return 0 }
+    if e.offset_y[id] != 0 { return 0 }
+    if e.text_overflow[id] == FUSION_TEXT_CLIP { return 0 }
+    if e.shadow_alpha[id] > 0 {
+        shadow reach_x = e.shadow_blur[id] + e.shadow_dx[id]
+        if e.shadow_dx[id] < 0 { reach_x = e.shadow_blur[id] - e.shadow_dx[id] }
+        shadow reach_y = e.shadow_blur[id] + e.shadow_dy[id]
+        if e.shadow_dy[id] < 0 { reach_y = e.shadow_blur[id] - e.shadow_dy[id] }
+        if reach_x > 16 { return 0 }
+        if reach_y > 16 { return 0 }
+    }
+    if e.x[id] < bounds[0] { bounds[0] = e.x[id] }
+    if e.y[id] < bounds[1] { bounds[1] = e.y[id] }
+    if e.x[id] + e.w[id] > bounds[2] { bounds[2] = e.x[id] + e.w[id] }
+    if e.y[id] + e.h[id] > bounds[3] { bounds[3] = e.y[id] + e.h[id] }
+    shadow child = e.first_child[id]
+    while child != -1 {
+        if fusion_damage_skip_scan(e, child, bounds) == 0 { return 0 }
+        child = e.next_sibling[child]
+    }
+    return 1
+}
+
+// Scrollbar thumb + overscroll edge glow for scrollable
+// nodes (P1-2). Thumb paints only when content overflows;
+// glow is a primary-tinted edge bar whose alpha/height grow
+// with |overscroll| -- the honest equivalent of Android's
+// edge glow in a DL of rects (oracle + GPU agree).
+pulse fusion_paint_scroll_chrome(e: mut_ref Fusion, id: int,
+        nx: int, ny: int, alpha: int) {
+    shadow thumb: Vec<int> = spawn Vec<int> { }
+    thumb.push(0)
+    thumb.push(0)
+    thumb.push(0)
+    thumb.push(0)
+    // Transient scrollbar (Android-style): visible while
+    // scrolling / flinging / dragging the thumb, hidden at
+    // rest -- idle scenes (and the golden) stay clean.
+    shadow chrome_on = 0
+    if e.gesture_target == id {
+        if e.gesture_state == FUSION_GESTURE_SCROLL {
+            chrome_on = 1
+        }
+        if e.gesture_state == FUSION_GESTURE_SCROLLBAR {
+            chrome_on = 1
+        }
+    }
+    if e.scroll_vel[id] != 0 { chrome_on = 1 }
+    if chrome_on == 1 {
+        if fusion_scrollbar_thumb(e, id, thumb) == 1 {
+            fusion_fill_rounded(e, nx + e.w[id] - 8, ny, 5,
+                e.h[id], 2, e.th_border, alpha * 90 / 255)
+            fusion_fill_rounded(e, nx + e.w[id] - 8,
+                ny + thumb[1] - fusion_abs_y(e, id), thumb[2],
+                thumb[3], 2, e.th_muted, alpha * 210 / 255)
+        }
+    }
+    shadow over = e.overscroll[id]
+    if over != 0 {
+        shadow mag = over
+        if mag < 0 { mag = 0 - mag }
+        shadow glow_h = 4 + mag / 3
+        if glow_h > 28 { glow_h = 28 }
+        shadow glow_a = alpha * (60 + mag * 2) / 255
+        if glow_a > alpha { glow_a = alpha }
+        if over > 0 {
+            fusion_fill_rounded(e, nx, ny, e.w[id], glow_h, 0,
+                e.th_primary, glow_a)
+        } else {
+            fusion_fill_rounded(e, nx, ny + e.h[id] - glow_h,
+                e.w[id], glow_h, 0, e.th_primary, glow_a)
+        }
+    }
+}
+
+// Split divider chrome (P1-1): track + centred grab pill;
+// highlighted while dragging / keyboard-focused.
+pulse fusion_paint_split_divider(e: mut_ref Fusion, id: int,
+        nx: int, ny: int, alpha: int) {
+    atom divider = fusion_max(e.gap[id], 4)
+    shadow color = e.th_border
+    if e.split_drag == id { color = e.th_primary }
+    if e.focus == id {
+        if e.focus_visible == 1 { color = e.th_primary }
+    }
+    if e.step_i[id] == FUSION_SPLIT_HORIZONTAL {
+        shadow usable = e.w[id] - divider
+        shadow first_size = usable * e.value_i[id] / 1000
+        if first_size < e.min_i[id] { first_size = e.min_i[id] }
+        if first_size > usable - e.max_i[id] {
+            first_size = usable - e.max_i[id]
+        }
+        fusion_fill_rounded(e, nx + first_size, ny, divider,
+            e.h[id], 0, color, alpha)
+        fusion_fill_rounded(e, nx + first_size + divider / 2 - 2,
+            ny + e.h[id] / 2 - 18, 4, 36, 2, e.th_muted, alpha)
+    } else {
+        shadow usable2 = e.h[id] - divider
+        shadow first2 = usable2 * e.value_i[id] / 1000
+        if first2 < e.min_i[id] { first2 = e.min_i[id] }
+        if first2 > usable2 - e.max_i[id] {
+            first2 = usable2 - e.max_i[id]
+        }
+        fusion_fill_rounded(e, nx, ny + first2, e.w[id],
+            divider, 0, color, alpha)
+        fusion_fill_rounded(e, nx + e.w[id] / 2 - 18,
+            ny + first2 + divider / 2 - 2, 36, 4, 2,
+            e.th_muted, alpha)
+    }
+}
+
 pulse fusion_paint(e: mut_ref Fusion, id: int, dx: int, dy: int, alpha: int) {
+    if fusion_node_valid(e, id) == 0 { return }
+    if e.damage_paint_active == 1 {
+        if e.dl_on == 0 {
+            shadow bounds: Vec<int> = spawn Vec<int> { }
+            bounds.push(e.x[id])
+            bounds.push(e.y[id])
+            bounds.push(e.x[id] + e.w[id])
+            bounds.push(e.y[id] + e.h[id])
+            if fusion_damage_skip_scan(e, id, bounds) == 1 {
+                if bounds[2] + dx + 16 <= e.damage_x {
+                    e.perf_paint_skip_last = e.perf_paint_skip_last + fusion_subtree_count(e, id)
+                    return
+                }
+                if bounds[0] + dx - 16 >= e.damage_x + e.damage_w {
+                    e.perf_paint_skip_last = e.perf_paint_skip_last + fusion_subtree_count(e, id)
+                    return
+                }
+                if bounds[3] + dy + 16 <= e.damage_y {
+                    e.perf_paint_skip_last = e.perf_paint_skip_last + fusion_subtree_count(e, id)
+                    return
+                }
+                if bounds[1] + dy - 16 >= e.damage_y + e.damage_h {
+                    e.perf_paint_skip_last = e.perf_paint_skip_last + fusion_subtree_count(e, id)
+                    return
+                }
+            }
+        }
+    }
+    e.perf_paint_last = e.perf_paint_last + 1
+    fusion_clear_dirty_paint(e, id)
     shadow own_alpha = alpha * e.alpha[id] / 255
     if e.disabled[id] == 1 { own_alpha = own_alpha * 45 / 100 }
     atom nx = e.x[id] + dx + e.offset_x[id]
@@ -1036,6 +1370,15 @@ pulse fusion_paint(e: mut_ref Fusion, id: int, dx: int, dy: int, alpha: int) {
             fusion_paint_fade(e, nx, ny + e.h[id] - fade_h, e.w[id], fade_h, fade_bg, own_alpha, 1)
         }
     }
+    if e.kind[id] == FUSION_SCROLL {
+        fusion_paint_scroll_chrome(e, id, nx, ny, own_alpha)
+    }
+    if e.kind[id] == FUSION_LAZY_LIST {
+        fusion_paint_scroll_chrome(e, id, nx, ny, own_alpha)
+    }
+    if e.kind[id] == FUSION_SPLIT {
+        fusion_paint_split_divider(e, id, nx, ny, own_alpha)
+    }
     e.clip_x = saved_x
     e.clip_y = saved_y
     e.clip_w = saved_w
@@ -1107,11 +1450,21 @@ pulse fusion_frame_signature(e: ref Fusion, background: int) -> int {
             ii += 1
         }
     }
+    h = fusion_sig_mix(h, e.tm_version)
+    h = fusion_sig_mix(h, e.span_version)
     h = fusion_sig_mix(h, e.asset_w.len())
+    h = fusion_sig_mix(h, fusion_resource_count(e))
+    h = fusion_sig_mix(h, e.res_context_gen)
+    h = fusion_sig_mix(h, e.gesture_state)
     h = fusion_sig_mix(h, e.img_w)
     h = fusion_sig_mix(h, e.img_h)
+    h = fusion_sig_mix(h, e.live_count)
     shadow i = 0
     while i < e.kind.len() {
+        if e.alive[i] == 0 {
+            i += 1
+        } else {
+        h = fusion_sig_mix(h, e.generation[i])
         h = fusion_sig_mix(h, e.kind[i])
         h = fusion_sig_mix(h, e.parent[i])
         h = fusion_sig_mix(h, e.first_child[i])
@@ -1148,6 +1501,9 @@ pulse fusion_frame_signature(e: ref Fusion, background: int) -> int {
         h = fusion_sig_mix(h, e.translate_y[i])
         h = fusion_sig_mix(h, e.text_overflow[i])
         h = fusion_sig_mix(h, e.scroll_y[i])
+        h = fusion_sig_mix(h, e.overscroll[i])
+        h = fusion_sig_mix(h, e.scroll_vel[i])
+        h = fusion_sig_mix(h, e.a11y_live[i])
         h = fusion_sig_mix(h, e.value_i[i])
         h = fusion_sig_mix(h, e.min_i[i])
         h = fusion_sig_mix(h, e.max_i[i])
@@ -1160,6 +1516,10 @@ pulse fusion_frame_signature(e: ref Fusion, background: int) -> int {
         h = fusion_sig_mix(h, e.sel_anchor[i])
         h = fusion_sig_mix(h, e.error_i[i])
         h = fusion_sig_mix(h, e.multiline[i])
+        h = fusion_sig_mix(h, e.editor_mode[i])
+        h = fusion_sig_mix(h, e.editor_highlight[i])
+        h = fusion_sig_mix(h, e.editor_gutter[i])
+        h = fusion_sig_mix(h, e.font_id[i])
         shadow ti = 0
         while ti < e.text[i].len() {
             h = fusion_sig_mix(h, cast(e.text[i].byte_at(ti), int))
@@ -1171,14 +1531,17 @@ pulse fusion_frame_signature(e: ref Fusion, background: int) -> int {
             pi += 1
         }
         i += 1
+        }
     }
     shadow li = 0
     while li < e.list_label.len() {
+        if fusion_node_valid(e, e.list_owner[li]) == 1 {
         h = fusion_sig_mix(h, e.list_owner[li])
         shadow si = 0
         while si < e.list_label[li].len() {
             h = fusion_sig_mix(h, cast(e.list_label[li].byte_at(si), int))
             si += 1
+        }
         }
         li += 1
     }
@@ -1216,15 +1579,35 @@ pulse fusion_invalidate(e: mut_ref Fusion, x: int, y: int, w: int, h: int) {
 }
 
 pulse fusion_invalidate_node(e: mut_ref Fusion, id: int) {
-    if id < 0 { return }
-    if id >= e.kind.len() { return }
+    if fusion_node_valid(e, id) == 0 { return }
+    fusion_touch(e, id, 0, 1)
     fusion_invalidate(e, e.x[id] - 8, e.y[id] - 8, e.w[id] + 16, e.h[id] + 16)
+}
+
+pulse fusion_subtree_dirty(e: ref Fusion, id: int) -> int {
+    if fusion_node_valid(e, id) == 0 { return 0 }
+    if e.dirty_layout[id] == 1 { return 1 }
+    if e.dirty_paint[id] == 1 { return 1 }
+    shadow child = e.first_child[id]
+    while child != -1 {
+        if fusion_subtree_dirty(e, child) == 1 { return 1 }
+        child = e.next_sibling[child]
+    }
+    return 0
 }
 
 // 1 when the next frame must repaint (never rendered, explicit
 // damage, or signature changed).
 pulse fusion_needs_frame(e: ref Fusion, background: int) -> int {
     if e.damage_valid == 1 { return 1 }
+    if e.root >= 0 {
+        if fusion_subtree_dirty(e, e.root) == 1 { return 1 }
+    }
+    shadow oi = 0
+    while oi < e.overlay_stack.len() {
+        if fusion_subtree_dirty(e, e.overlay_stack[oi]) == 1 { return 1 }
+        oi += 1
+    }
     atom sig = fusion_frame_signature(e, background)
     if e.frame_rendered == 1 {
         if sig == e.frame_sig { return 0 }
@@ -1241,11 +1624,17 @@ pulse fusion_render(e: mut_ref Fusion, background: int) {
     if e.oracle_rendered == 1 {
         if e.damage_valid == 0 {
             if sig == e.oracle_sig {
-                e.frames_skipped = e.frames_skipped + 1
-                return
+                if fusion_needs_frame(e, background) == 0 {
+                    e.frames_skipped = e.frames_skipped + 1
+                    e.perf_paint_last = 0
+                    e.perf_paint_skip_last = e.live_count
+                    return
+                }
             }
         }
     }
+    e.perf_paint_last = 0
+    e.perf_paint_skip_last = 0
     fusion_set_current_xf(e, fusion_xf_identity())
     fusion_layout(e)
     if e.oracle_rendered == 1 {
@@ -1266,16 +1655,19 @@ pulse fusion_render(e: mut_ref Fusion, background: int) {
             e.clip_y = e.damage_y
             e.clip_w = e.damage_w
             e.clip_h = e.damage_h
+            e.damage_paint_active = 1
             if e.root >= 0 {
                 fusion_paint(e, e.root, 0, 0, 255)
             }
             fusion_paint_overlays(e)
+            e.damage_paint_active = 0
             e.clip_x = 0
             e.clip_y = 0
             e.clip_w = e.fb_w
             e.clip_h = e.fb_h
             e.damage_valid = 0
             e.oracle_sig = sig
+            e.mutations_since_frame = 0
             e.frames_rendered = e.frames_rendered + 1
             return
         }
@@ -1296,6 +1688,7 @@ pulse fusion_render(e: mut_ref Fusion, background: int) {
     e.damage_valid = 0
     e.oracle_sig = sig
     e.oracle_rendered = 1
+    e.mutations_since_frame = 0
     e.frames_rendered = e.frames_rendered + 1
 }
 
@@ -1325,13 +1718,20 @@ pulse fusion_render_dl(e: mut_ref Fusion, background: int) -> int {
     if e.frame_rendered == 1 {
         if e.damage_valid == 0 {
             if sig == e.frame_sig {
-                if e.dl_kind.len() > 0 {
-                    e.frames_skipped = e.frames_skipped + 1
-                    return e.dl_kind.len()
+                if fusion_needs_frame(e, background) == 0 {
+                    if e.dl_kind.len() > 0 {
+                        e.frames_skipped = e.frames_skipped + 1
+                        e.perf_paint_last = 0
+                        e.perf_paint_skip_last = e.live_count
+                        e.perf_dl_changed_last = 0
+                        return e.dl_kind.len()
+                    }
                 }
             }
         }
     }
+    e.perf_paint_last = 0
+    e.perf_paint_skip_last = 0
     fusion_set_current_xf(e, fusion_xf_identity())
     e.clip_x = 0
     e.clip_y = 0
@@ -1369,8 +1769,66 @@ pulse fusion_render_dl(e: mut_ref Fusion, background: int) -> int {
     e.damage_valid = 0
     e.frame_sig = sig
     e.frame_rendered = 1
+    e.mutations_since_frame = 0
+    // DL diff vs previous frame (P0-5 counter proof): how many
+    // commands a small change actually altered. DL emission
+    // still walks the tree (the shell needs a complete list);
+    // this proves the change is local, and layout/damage skips
+    // above are where the work is actually saved.
+    shadow changed = 0
+    shadow common = e.dl_kind.len()
+    if e.prev_dl_kind.len() < common { common = e.prev_dl_kind.len() }
+    shadow di = 0
+    while di < common {
+        shadow same = 1
+        if e.dl_kind[di] != e.prev_dl_kind[di] { same = 0 }
+        if e.dl_x[di] != e.prev_dl_x[di] { same = 0 }
+        if e.dl_y[di] != e.prev_dl_y[di] { same = 0 }
+        if e.dl_w[di] != e.prev_dl_w[di] { same = 0 }
+        if e.dl_h[di] != e.prev_dl_h[di] { same = 0 }
+        if e.dl_color[di] != e.prev_dl_color[di] { same = 0 }
+        if e.dl_seed[di] != e.prev_dl_seed[di] { same = 0 }
+        if e.dl_text[di] != e.prev_dl_text[di] { same = 0 }
+        if same == 0 { changed += 1 }
+        di += 1
+    }
+    shadow len_delta = e.dl_kind.len() - e.prev_dl_kind.len()
+    if len_delta < 0 { len_delta = 0 - len_delta }
+    e.perf_dl_changed_last = changed + len_delta
+    e.prev_dl_kind = spawn Vec<int> { }
+    e.prev_dl_x = spawn Vec<int> { }
+    e.prev_dl_y = spawn Vec<int> { }
+    e.prev_dl_w = spawn Vec<int> { }
+    e.prev_dl_h = spawn Vec<int> { }
+    e.prev_dl_color = spawn Vec<int> { }
+    e.prev_dl_seed = spawn Vec<int> { }
+    e.prev_dl_text = spawn Vec<str> { }
+    shadow si = 0
+    while si < e.dl_kind.len() {
+        e.prev_dl_kind.push(e.dl_kind[si])
+        e.prev_dl_x.push(e.dl_x[si])
+        e.prev_dl_y.push(e.dl_y[si])
+        e.prev_dl_w.push(e.dl_w[si])
+        e.prev_dl_h.push(e.dl_h[si])
+        e.prev_dl_color.push(e.dl_color[si])
+        e.prev_dl_seed.push(e.dl_seed[si])
+        e.prev_dl_text.push(e.dl_text[si])
+        si += 1
+    }
     e.frames_rendered = e.frames_rendered + 1
     return e.dl_kind.len()
+}
+
+// Shaped-text commands in the current DL (packed-atlas bind
+// budget: the shell binds ONE atlas texture for all of these).
+pulse fusion_dl_text_count(e: ref Fusion) -> int {
+    shadow n = 0
+    shadow i = 0
+    while i < e.dl_kind.len() {
+        if e.dl_kind[i] == FUSION_DL_TEXT { n += 1 }
+        i += 1
+    }
+    return n
 }
 
 pulse fusion_pixel(e: ref Fusion, px: int, py: int) -> int {
@@ -3004,7 +3462,8 @@ pulse fusion_paint_lazy(e: mut_ref Fusion, id: int, nx: int, ny: int, alpha: int
     shadow r = 0
     while r < count {
         atom index = first + r
-        atom ry = ny + index * row_h - e.scroll_y[id]
+        atom ry = ny + index * row_h - e.scroll_y[id] +
+            e.overscroll[id]
         if index == e.value_i[id] {
             fusion_fill_rounded(e, nx + 8, ry + 4, e.w[id] - 16, row_h - 8, 12, e.th_surface, alpha)
         }

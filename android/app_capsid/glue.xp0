@@ -9,8 +9,11 @@
 //   - Command palette: filter + tap to run any command
 //   - Probe search live-filters files by name AND content
 //   - tapping a file row opens it in the Editor; Open/New work
-//   - editor: multiline field, Format (brace-indent), Check
-//     (local diagnostics), Outline (symbols), Undo snapshot,
+//   - editor: rich editor core (XPhage syntax spans, line
+//     gutter, virtualised lines, long-press word select +
+//     handles, engine undo stack), Format (brace-indent),
+//     Check (local diagnostics), Outline (symbols), Copy/Cut/
+//     Paste via the system clipboard, Ctrl+S/P/F chords,
 //     symbol row inserts at the caret, dirty/Save/Auto-save
 //   - Run executes the current file's beam output (string and
 //     integer expressions) into the Run screen output card.
@@ -19,9 +22,13 @@
 //     and shown, execution backend lands with the compiler.
 //   - Settings: Auto-save, Capsid Dark/Light/GitHub Dark themes
 //     (real engine theme tokens), backend, font slider
-// Rebuilds append to the node arena (old roots are retained but
-// unreachable); state lives in these shadows + the .xui flux
-// vars, so rotation (shell rebuilds the engine) keeps the app.
+// Rebuilds dispose the old root before building the new screen
+// (P0-2 node lifecycle): slots recycle through the engine free
+// list, so screen switches / palette opens plateau instead of
+// appending unreachable trees. State lives in these shadows +
+// the .xui flux vars, so rotation (shell rebuilds the engine)
+// keeps the app; no node id is held across a rebuild (the scan
+// below re-discovers every control in the new tree).
 
 shadow tab: int = 0
 shadow file_idx: int = 0
@@ -33,7 +40,13 @@ shadow palette_on: int = 0
 shadow palette_query: str = ""
 shadow undo_text: str = ""
 shadow undo_file: int = -1
+shadow editor_caret: int = 0
+shadow editor_first: int = 0
 shadow font_px: int = 14
+shadow split_ratio: int = 650
+shadow split_node: int = -1
+shadow persist_needed: int = 0
+shadow store_restored: int = 0
 shadow dirty: int = 0
 shadow untitled: int = 0
 shadow initialized: int = 0
@@ -214,6 +227,10 @@ shadow act_format: int = -1
 shadow act_check: int = -1
 shadow act_outline: int = -1
 shadow act_undo: int = -1
+shadow act_copy: int = -1
+shadow act_cut: int = -1
+shadow act_paste: int = -1
+shadow act_select_all: int = -1
 shadow act_prev: int = -1
 shadow act_next: int = -1
 shadow act_find: int = -1
@@ -237,6 +254,147 @@ pulse capsid_init() {
     capsid_add_file("xpm.toml", "[package]\nname = \"capsid\"\nversion = \"0.1.2\"\n")
     capsid_add_file("README.md", "# Capsid\nThe XPhage IDE.\nbeam \"docs\"\n")
     capsid_add_file("tests/golden.xp", "pulse main() {\n    beam \"golden ok\"\n}\n")
+}
+
+// ------------------------------------------------------------ persistence
+// P1-7: files + state survive process death. The blob is
+// key=value lines (engine fusion_kv_escape) written by the
+// Android shell to app-private storage via the store hook;
+// app_store_restore parses it back before the first frame.
+// Host/no-shell: hooks queue undrained, in-memory fallback.
+pulse capsid_serialize() -> str {
+    shadow out = "v=1\n"
+    out += f"tab={tab}\n"
+    out += f"file_idx={file_idx}\n"
+    out += f"theme={theme_mode}\n"
+    out += f"backend={backend_idx}\n"
+    out += f"autosave={autosave}\n"
+    out += f"font={font_px}\n"
+    out += f"untitled={untitled}\n"
+    out += f"dirty={dirty}\n"
+    out += f"split={split_ratio}\n"
+    out += f"caret={editor_caret}\n"
+    out += f"first={editor_first}\n"
+    out += f"file_count={file_count}\n"
+    shadow i = 0
+    while i < file_count {
+        out += f"name.{i}=" + fusion_kv_escape(capsid_name(i)) + "\n"
+        out += f"content.{i}=" +
+            fusion_kv_escape(capsid_content(i)) + "\n"
+        i += 1
+    }
+    return out
+}
+
+pulse capsid_restore(blob: str) -> int {
+    if fusion_kv_has(blob, "file_count") == 0 { return 0 }
+    shadow count = fusion_parse_int(fusion_kv_get(blob, "file_count"))
+    if count <= 0 { return 0 }
+    if count > 12 { count = 12 }
+    file_count = 0
+    shadow i = 0
+    while i < count {
+        shadow name = fusion_kv_get(blob, f"name.{i}")
+        atom content = fusion_kv_get(blob, f"content.{i}")
+        if name.len() == 0 { name = f"restored{i}.xp" }
+        capsid_add_file(name, content)
+        i += 1
+    }
+    tab = fusion_clamp(fusion_parse_int(
+        fusion_kv_get(blob, "tab")), 0, 3)
+    file_idx = fusion_clamp(fusion_parse_int(
+        fusion_kv_get(blob, "file_idx")), 0, file_count - 1)
+    theme_mode = fusion_clamp(fusion_parse_int(
+        fusion_kv_get(blob, "theme")), 0, 2)
+    backend_idx = fusion_clamp(fusion_parse_int(
+        fusion_kv_get(blob, "backend")), 0, 2)
+    autosave = fusion_clamp(fusion_parse_int(
+        fusion_kv_get(blob, "autosave")), 0, 1)
+    font_px = fusion_clamp(fusion_parse_int(
+        fusion_kv_get(blob, "font")), 10, 24)
+    untitled = fusion_parse_int(fusion_kv_get(blob, "untitled"))
+    dirty = fusion_clamp(fusion_parse_int(
+        fusion_kv_get(blob, "dirty")), 0, 1)
+    split_ratio = fusion_clamp(fusion_parse_int(
+        fusion_kv_get(blob, "split")), 50, 950)
+    editor_caret = fusion_parse_int(fusion_kv_get(blob, "caret"))
+    editor_first = fusion_parse_int(fusion_kv_get(blob, "first"))
+    initialized = 1
+    store_restored = 1
+    status = "Restored session"
+    return 1
+}
+
+pulse app_store_restore(e: mut_ref Fusion, blob: str) {
+    if capsid_restore(blob) == 1 {
+        capsid_rebuild(e)
+    }
+}
+
+// Insert node into parent's child chain before `before`
+// (fusion_add appends; the split must take the editor's slot).
+pulse capsid_insert_before(e: mut_ref Fusion, parent: int,
+        node: int, before: int) {
+    e.parent[node] = parent
+    e.next_sibling[node] = before
+    if e.first_child[parent] == before {
+        e.first_child[parent] = node
+        return
+    }
+    shadow cur = e.first_child[parent]
+    while cur != -1 {
+        if e.next_sibling[cur] == before {
+            e.next_sibling[cur] = node
+            return
+        }
+        cur = e.next_sibling[cur]
+    }
+    fusion_add(e, parent, node)
+}
+
+// Editor/problems resizable split (P1-1): when the panel is
+// open, editor + panel card become the two panes of a split
+// with a draggable divider (min floors 140/64, ratio shadow
+// persisted + keyed). Panel closed: plain editor as before.
+pulse capsid_wrap_split(e: mut_ref Fusion) {
+    split_node = -1
+    if tab != 1 { return }
+    if show_panel == false { return }
+    if editor_node < 0 { return }
+    shadow panel_card = -1
+    shadow i = 0
+    while i < e.kind.len() {
+        if e.alive[i] == 1 {
+            if e.kind[i] == FUSION_VISION {
+                if e.text[i] == panel_text {
+                    atom orbit = e.parent[i]
+                    if orbit >= 0 { panel_card = e.parent[orbit] }
+                }
+            }
+        }
+        i += 1
+    }
+    if panel_card < 0 { return }
+    atom parent = e.parent[editor_node]
+    if parent < 0 { return }
+    atom after_editor = e.next_sibling[editor_node]
+    fusion_detach(e, editor_node)
+    fusion_detach(e, panel_card)
+    atom split = fusion_split(e, FUSION_SPLIT_VERTICAL,
+        split_ratio, 140, 64)
+    weave_key(e, split, "capsid-editor-split")
+    weave_fill_width(e, split)
+    weave_height(e, split, 350)
+    weave_a11y_label(e, split, "Editor and panel divider")
+    if after_editor >= 0 {
+        capsid_insert_before(e, parent, split, after_editor)
+    } else {
+        fusion_add(e, parent, split)
+    }
+    fusion_add(e, split, editor_node)
+    fusion_add(e, split, panel_card)
+    split_node = split
+    fusion_touch(e, parent, 1, 1)
 }
 
 // ------------------------------------------------------------ text utils
@@ -721,10 +879,13 @@ pulse capsid_refilter(e: mut_ref Fusion) {
         e.value_i[list_node] = 0
     }
     e.scroll_y[list_node] = 0
+    fusion_touch(e, list_node, 1, 1)
 }
 
 pulse capsid_set_status(e: mut_ref Fusion, text: str) {
     status = text
+    fusion_a11y_announce(e, text)
+    persist_needed = 1
     if status_node >= 0 {
         fusion_set_text(e, status_node, f"Status: {text}")
     }
@@ -778,9 +939,10 @@ pulse capsid_btn_tonal(e: mut_ref Fusion, i: int) {
 
 pulse capsid_btn_chip(e: mut_ref Fusion, i: int) {
     capsid_btn_tonal(e, i)
-    e.pad_x[i] = 13
+    e.pad_x[i] = 10
     e.pad_y[i] = 9
     e.radius[i] = 11
+    weave_font_size(e, i, 14)
 }
 
 pulse capsid_btn_key(e: mut_ref Fusion, i: int) {
@@ -830,9 +992,16 @@ pulse capsid_rebuild(e: mut_ref Fusion) {
         dirty_label = "Saved"
     }
     font_label = f"Editor font: {font_px}"
-    atom start = e.kind.len()
+    // Dispose the previous screen first: its slots (and its
+    // lazy-list rows) recycle into the new tree, so repeated
+    // navigation plateaus at one screen of nodes.
+    if e.root >= 0 { fusion_dispose(e, e.root) }
     atom root = build_CapsidMobile(e)
     fusion_set_root(e, root)
+    // Probe lowering builds every screen branch and attaches
+    // only the selected one; sweep the detached branches so
+    // live nodes stay at one attached screen.
+    fusion_dispose_detached(e)
     if theme_mode == 1 {
         fusion_theme_light(e)
     } elif theme_mode == 2 {
@@ -874,6 +1043,10 @@ pulse capsid_rebuild(e: mut_ref Fusion) {
     act_check = -1
     act_outline = -1
     act_undo = -1
+    act_copy = -1
+    act_cut = -1
+    act_paste = -1
+    act_select_all = -1
     act_prev = -1
     act_next = -1
     act_find = -1
@@ -895,8 +1068,11 @@ pulse capsid_rebuild(e: mut_ref Fusion) {
     shadow backend_1 = -1
     shadow backend_2 = -1
     shadow sym_seen = 0
-    shadow i = start
+    // Recycled slots mean new nodes are not above a watermark:
+    // scan the whole (plateaued) arena, live in-tree nodes only.
+    shadow i = 0
     while i < e.kind.len() {
+        if e.alive[i] == 1 {
         if capsid_in_tree(e, i) == 1 {
             atom kind = e.kind[i]
             if kind == FUSION_TEXT_FIELD {
@@ -913,10 +1089,26 @@ pulse capsid_rebuild(e: mut_ref Fusion) {
                 }
                 if e.placeholder[i] == "Code..." {
                     editor_node = i
+                    weave_a11y_label(e, i,
+                        f"Code editor {capsid_name(file_idx)}")
                     fusion_set_text_field_value(e, i, capsid_content(file_idx))
                     weave_theme_role(e, i, FUSION_THEME_SURFACE)
                     weave_font_size(e, i, font_px)
                     weave_font_family(e, i, FUSION_FONT_MONO)
+                    // Rich editor core (P0-4): XPhage syntax
+                    // spans, line-number gutter, virtualised
+                    // lines, selection handles, undo stack.
+                    weave_editor(e, i, 1)
+                    if editor_caret > 0 {
+                        if editor_caret <= e.text[i].len() {
+                            e.caret[i] = editor_caret
+                        }
+                    }
+                    if editor_first > 0 {
+                        e.scroll_y[i] = editor_first *
+                            fusion_editor_line_h(e, i)
+                        e.editor_first_line[i] = editor_first
+                    }
                 }
                 e.fg[i] = e.th_text
             }
@@ -964,6 +1156,7 @@ pulse capsid_rebuild(e: mut_ref Fusion) {
                 slider_node = i
                 act_font = e.action[i]
                 e.value_i[i] = font_px
+                weave_a11y_label(e, i, "Editor font size")
             }
             if kind == FUSION_TRIGGER {
                 // Bottom tab "Run" is action 3; named emits start at 5.
@@ -981,9 +1174,31 @@ pulse capsid_rebuild(e: mut_ref Fusion) {
                 if e.text[i] == "Check" { act_check = e.action[i] }
                 if e.text[i] == "Outline" { act_outline = e.action[i] }
                 if e.text[i] == "Undo" { act_undo = e.action[i] }
-                if e.text[i] == "<" { act_prev = e.action[i] }
-                if e.text[i] == ">" { act_next = e.action[i] }
+                if e.text[i] == "<" { act_prev = e.action[i]
+                    weave_a11y_label(e, i, "Previous file") }
+                if e.text[i] == ">" { act_next = e.action[i]
+                    weave_a11y_label(e, i, "Next file") }
+                if e.text[i] == "{" {
+                    weave_a11y_label(e, i, "Insert open brace") }
+                if e.text[i] == "}" {
+                    weave_a11y_label(e, i, "Insert close brace") }
+                if e.text[i] == "(" {
+                    weave_a11y_label(e, i, "Insert open paren") }
+                if e.text[i] == ")" {
+                    weave_a11y_label(e, i, "Insert close paren") }
+                if e.text[i] == "=" {
+                    weave_a11y_label(e, i, "Insert equals") }
+                if e.text[i] == ";" {
+                    weave_a11y_label(e, i, "Insert semicolon") }
+                if e.text[i] == "->" {
+                    weave_a11y_label(e, i, "Insert arrow") }
+                if e.text[i] == "::" {
+                    weave_a11y_label(e, i, "Insert scope") }
                 if e.text[i] == "Find" { act_find = e.action[i] }
+                if e.text[i] == "Copy" { act_copy = e.action[i] }
+                if e.text[i] == "Cut" { act_cut = e.action[i] }
+                if e.text[i] == "Paste" { act_paste = e.action[i] }
+                if e.text[i] == "Select all" { act_select_all = e.action[i] }
                 if e.text[i] == "{" { sym_0 = e.action[i] }
                 if e.text[i] == "}" { sym_1 = e.action[i] }
                 if e.text[i] == "(" { sym_2 = e.action[i] }
@@ -1012,6 +1227,10 @@ pulse capsid_rebuild(e: mut_ref Fusion) {
                 if e.text[i] == "Outline" { capsid_btn_chip(e, i) }
                 if e.text[i] == "Undo" { capsid_btn_chip(e, i) }
                 if e.text[i] == "Find" { capsid_btn_chip(e, i) }
+                if e.text[i] == "Copy" { capsid_btn_chip(e, i) }
+                if e.text[i] == "Cut" { capsid_btn_chip(e, i) }
+                if e.text[i] == "Paste" { capsid_btn_chip(e, i) }
+                if e.text[i] == "Select all" { capsid_btn_chip(e, i) }
                 if e.text[i] == "<" { capsid_btn_key(e, i) }
                 if e.text[i] == ">" { capsid_btn_key(e, i) }
                 if e.text[i] == "{" { capsid_btn_key(e, i) }
@@ -1026,9 +1245,11 @@ pulse capsid_rebuild(e: mut_ref Fusion) {
             if kind == FUSION_VISION {
                 if capsid_starts(e.text[i], "Status: ") == 1 {
                     status_node = i
+                    weave_a11y_live(e, i, FUSION_A11Y_LIVE_POLITE)
                 }
                 if e.text[i] == dirty_label {
                     dirty_node = i
+                    weave_a11y_live(e, i, FUSION_A11Y_LIVE_POLITE)
                 }
                 if capsid_starts(e.text[i], "Editor font:") == 1 {
                     font_node = i
@@ -1059,6 +1280,7 @@ pulse capsid_rebuild(e: mut_ref Fusion) {
                 }
             }
         }
+        }
         i += 1
     }
     if radio_dark >= 0 {
@@ -1082,6 +1304,14 @@ pulse capsid_rebuild(e: mut_ref Fusion) {
     if list_node >= 0 {
         capsid_refilter(e)
     }
+    // Hardware-keyboard chords (P1-4): Ctrl+S save, Ctrl+P /
+    // Ctrl+F command palette. Engine queues these action ids
+    // from fusion_key even while the editor has focus.
+    fusion_shortcut_bind(e, FUSION_KEY_CTRL_S, 9001)
+    fusion_shortcut_bind(e, FUSION_KEY_CTRL_P, 9002)
+    fusion_shortcut_bind(e, FUSION_KEY_CTRL_F, 9002)
+    capsid_wrap_split(e)
+    persist_needed = 1
     field_node = -1
     if palette_on == 1 { field_node = palette_node }
     elif tab == 0 { field_node = search_node }
@@ -1186,11 +1416,13 @@ pulse capsid_insert_sym(e: mut_ref Fusion, idx: int) {
     if editor_node < 0 { return }
     capsid_snapshot()
     atom text = capsid_sym_text(idx)
+    fusion_undo_group_begin(e, editor_node)
     shadow i = 0
     while i < text.len() {
         fusion_text_field_insert(e, editor_node, cast(text.byte_at(i), int))
         i += 1
     }
+    fusion_undo_group_end(e)
     capsid_set_content(file_idx, fusion_text_field_value(e, editor_node))
     if autosave == 1 {
         capsid_set_dirty(e, 0)
@@ -1264,12 +1496,14 @@ pulse app_drain(e: mut_ref Fusion) {
                 shadow picked = backend_idx
                 shadow bi = 0
                 while bi < e.kind.len() {
+                    if e.alive[bi] == 1 {
                     if e.kind[bi] == FUSION_RADIO {
                         if e.value_i[bi] == 1 {
                             if e.text[bi] == "transpiler" { picked = 0 }
                             if e.text[bi] == "xil" { picked = 1 }
                             if e.text[bi] == "lysogen" { picked = 2 }
                         }
+                    }
                     }
                     bi += 1
                 }
@@ -1303,12 +1537,81 @@ pulse app_drain(e: mut_ref Fusion) {
                 palette_query = ""
                 status = "Command palette"
                 capsid_rebuild(e)
+            } elif ev == 9001 {
+                capsid_set_dirty(e, 0)
+                capsid_set_status(e, f"Saved {capsid_name(file_idx)}")
+            } elif ev == 9002 {
+                palette_on = 1
+                palette_query = ""
+                status = "Command palette"
+                capsid_rebuild(e)
+            } elif ev == act_copy {
+                if editor_node >= 0 {
+                    atom sel = fusion_selected_text(e, editor_node)
+                    if sel.len() > 0 {
+                        fusion_clipboard_set(e, sel)
+                        capsid_set_status(e, "Copied")
+                    } else {
+                        capsid_set_status(e, "Long-press to select, then Copy")
+                    }
+                    e.focus = editor_node
+                }
+            } elif ev == act_cut {
+                if editor_node >= 0 {
+                    atom sel2 = fusion_selected_text(e, editor_node)
+                    if sel2.len() > 0 {
+                        capsid_snapshot()
+                        fusion_clipboard_set(e, sel2)
+                        fusion_delete_selection(e, editor_node)
+                        capsid_set_content(file_idx,
+                            fusion_text_field_value(e, editor_node))
+                        if autosave == 1 {
+                            capsid_set_dirty(e, 0)
+                        } else {
+                            capsid_set_dirty(e, 1)
+                        }
+                        capsid_set_status(e, "Cut")
+                    } else {
+                        capsid_set_status(e, "Long-press to select, then Cut")
+                    }
+                    e.focus = editor_node
+                }
+            } elif ev == act_paste {
+                if editor_node >= 0 {
+                    e.focus = editor_node
+                    fusion_clipboard_request_paste(e)
+                }
+            } elif ev == act_select_all {
+                if editor_node >= 0 {
+                    e.sel_anchor[editor_node] = 0
+                    e.caret[editor_node] = e.text[editor_node].len()
+                    e.focus = editor_node
+                    fusion_touch(e, editor_node, 0, 1)
+                }
             } elif ev == act_undo {
-                if undo_file == file_idx {
-                    if undo_text.len() > 0 {
-                        capsid_set_content(file_idx, undo_text)
-                        status = "Undone"
-                        capsid_rebuild(e)
+                shadow undone = 0
+                if editor_node >= 0 {
+                    if fusion_undo(e, editor_node) == 1 {
+                        undone = 1
+                        capsid_set_content(file_idx,
+                            fusion_text_field_value(e, editor_node))
+                        editor_caret = e.caret[editor_node]
+                        if autosave == 1 {
+                            capsid_set_dirty(e, 0)
+                        } else {
+                            capsid_set_dirty(e, 1)
+                        }
+                        capsid_set_status(e, "Undone")
+                        e.focus = editor_node
+                    }
+                }
+                if undone == 0 {
+                    if undo_file == file_idx {
+                        if undo_text.len() > 0 {
+                            capsid_set_content(file_idx, undo_text)
+                            status = "Undone"
+                            capsid_rebuild(e)
+                        }
                     }
                 }
             } elif ev == sym_0 {
@@ -1359,6 +1662,32 @@ pulse app_drain(e: mut_ref Fusion) {
 
 pulse app_frame(e: mut_ref Fusion, now_ms: int) -> int {
     fusion_tick(e, now_ms)
+    // Pinch-zoom on the editor changed font_milli (P1-3
+    // consumer): fold it back into the persisted font size.
+    if editor_node >= 0 {
+        if fusion_node_valid(e, editor_node) == 1 {
+            atom pinch_px = e.font_milli[editor_node] * 16 / 1000
+            if pinch_px >= 10 {
+                if pinch_px <= 24 {
+                    if pinch_px != font_px {
+                        if e.gesture_state ==
+                                FUSION_GESTURE_PINCH {
+                            font_px = pinch_px
+                            persist_needed = 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if split_node >= 0 {
+        if fusion_node_valid(e, split_node) == 1 {
+            if e.value_i[split_node] != split_ratio {
+                split_ratio = e.value_i[split_node]
+                persist_needed = 1
+            }
+        }
+    }
     app_drain(e)
     // Live sync: search filters as you type, editor edits mark
     // dirty (or auto-save) without waiting for Enter.
@@ -1383,6 +1712,8 @@ pulse app_frame(e: mut_ref Fusion, now_ms: int) -> int {
     }
     if tab == 1 {
         if editor_node >= 0 {
+            editor_caret = e.caret[editor_node]
+            editor_first = e.editor_first_line[editor_node]
             atom value = fusion_text_field_value(e, editor_node)
             if value != capsid_content(file_idx) {
                 capsid_set_content(file_idx, value)
@@ -1391,9 +1722,14 @@ pulse app_frame(e: mut_ref Fusion, now_ms: int) -> int {
                     capsid_set_status(e, "Auto-saved")
                 } else {
                     capsid_set_dirty(e, 1)
+                    persist_needed = 1
                 }
             }
         }
+    }
+    if persist_needed == 1 {
+        persist_needed = 0
+        fusion_store_put(e, "capsid-state", capsid_serialize())
     }
     if theme_mode == 1 {
         return fusion_render_dl(e, fusion_color("#F6F6FB"))
@@ -1445,6 +1781,15 @@ pulse app_pointer(e: mut_ref Fusion, kind: int, px: int, py: int) {
     if kind == 1 { fusion_pointer_move(e, px, py) }
     if kind == 2 { fusion_pointer_up(e, px, py) }
     if kind == 3 { fusion_pointer_cancel(e) }
+    app_drain(e)
+}
+
+pulse app_pointer_id(e: mut_ref Fusion, kind: int, pid: int,
+        px: int, py: int) {
+    if kind == 0 { fusion_pointer_down_id(e, pid, px, py) }
+    if kind == 1 { fusion_pointer_move_id(e, pid, px, py) }
+    if kind == 2 { fusion_pointer_up_id(e, pid, px, py) }
+    if kind == 3 { fusion_pointer_cancel_id(e, pid) }
     app_drain(e)
 }
 

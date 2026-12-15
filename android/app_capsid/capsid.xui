@@ -109,6 +109,15 @@ fusion CapsidMobile {
                     Input("Code...") { absorb "editor_changed" }
                         .fill_width().multiline(true).height(230)
                     OrbitH {
+                        Trigger("Copy") { emit "copy" }
+                        Spacer(8)
+                        Trigger("Cut") { emit "cut" }
+                        Spacer(8)
+                        Trigger("Paste") { emit "paste" }
+                        Spacer(8)
+                        Trigger("Select all") { emit "select_all" }
+                    }.align(center)
+                    OrbitH {
                         Trigger("{") { emit "sym0" }
                         Spacer(6)
                         Trigger("}") { emit "sym1" }

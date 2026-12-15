@@ -1,0 +1,190 @@
+// resource.xp -- Fusion UI decoded-asset resource cache (P1-5).
+//
+// Responsibility: the multi-asset image/texture cache policy
+// shared by the software oracle and every GPU shell: decoded
+// assets live in the core arena (asset_w/h/off + asset_pixels),
+// this module owns the LRU byte budget, eviction (with pixel
+// compaction so memory is actually returned), hit/miss stats,
+// and the GPU context-generation contract for surface loss.
+// Depends on: src/aeoncorex/fusion/core/core.xp (arena + budget
+// fields) and fusion_image_decode in render.xp (asset add).
+// Public API: fusion_resource_add_current, fusion_resource_touch,
+// fusion_resource_evict, fusion_resource_set_budget,
+// fusion_resource_bytes/count, fusion_resource_context_lost /
+// _restored, stats accessors. Module map: src/MODULES.md.
+//
+// Asset ids are stable for the life of the engine: eviction
+// marks the slot dead (w=h=0) and compacts the pixel arena;
+// an image node referencing an evicted asset paints the
+// procedural fallback instead of sampling freed pixels, and
+// the app may re-decode into a NEW asset id. Shells mirror
+// this with a per-asset texture cache under the same budget
+// shape (Android shell.cpp.inc) and must drop every texture
+// when the context generation changes (surface loss).
+
+// Live decoded bytes (RGBA) across all non-evicted assets.
+pulse fusion_resource_bytes(e: ref Fusion) -> int {
+    shadow total = 0
+    shadow i = 0
+    while i < e.asset_w.len() {
+        if e.asset_w[i] > 0 {
+            total = total + e.asset_w[i] * e.asset_h[i] * 4
+        }
+        i += 1
+    }
+    return total
+}
+
+pulse fusion_resource_count(e: ref Fusion) -> int {
+    shadow n = 0
+    shadow i = 0
+    while i < e.asset_w.len() {
+        if e.asset_w[i] > 0 { n = n + 1 }
+        i += 1
+    }
+    return n
+}
+
+pulse fusion_resource_live(e: ref Fusion, asset: int) -> int {
+    if asset < 0 { return 0 }
+    if asset >= e.asset_w.len() { return 0 }
+    if e.asset_w[asset] <= 0 { return 0 }
+    return 1
+}
+
+// Record a use: bumps the LRU clock. Returns 1 on a hit
+// (live asset), 0 on a miss (evicted/unknown) -- stats make
+// cache behaviour measurable in tests, not guessed.
+pulse fusion_resource_touch(e: mut_ref Fusion, asset: int) -> int {
+    if fusion_resource_live(e, asset) == 0 {
+        e.res_misses = e.res_misses + 1
+        return 0
+    }
+    e.res_clock = e.res_clock + 1
+    e.asset_used[asset] = e.res_clock
+    e.res_hits = e.res_hits + 1
+    return 1
+}
+
+// Evict one asset: compact the pixel arena so its bytes are
+// really freed, fix up later offsets, mark the slot dead.
+pulse fusion_resource_evict(e: mut_ref Fusion, asset: int) -> int {
+    if fusion_resource_live(e, asset) == 0 { return 0 }
+    atom off = e.asset_off[asset]
+    atom count = e.asset_w[asset] * e.asset_h[asset]
+    shadow kept: Vec<int> = spawn Vec<int> { }
+    shadow i = 0
+    while i < e.asset_pixels.len() {
+        if i < off { kept.push(e.asset_pixels[i]) }
+        if i >= off + count { kept.push(e.asset_pixels[i]) }
+        i += 1
+    }
+    e.asset_pixels = kept
+    shadow j = 0
+    while j < e.asset_off.len() {
+        if e.asset_off[j] > off {
+            e.asset_off[j] = e.asset_off[j] - count
+        }
+        j += 1
+    }
+    e.asset_w[asset] = 0
+    e.asset_h[asset] = 0
+    e.asset_off[asset] = 0
+    e.asset_used[asset] = 0
+    e.res_evictions = e.res_evictions + 1
+    return 1
+}
+
+// Enforce the byte budget LRU-first, never evicting `keep`
+// (the asset just added/used). One asset larger than the
+// whole budget is kept: the budget bounds the cache, it does
+// not make a single legitimate image unusable.
+pulse fusion_resource_enforce(e: mut_ref Fusion, keep: int) -> int {
+    shadow evicted = 0
+    while fusion_resource_bytes(e) > e.res_budget {
+        shadow lru = -1
+        shadow lru_used = 0
+        shadow i = 0
+        while i < e.asset_w.len() {
+            if e.asset_w[i] > 0 {
+                if i != keep {
+                    if lru < 0 { lru = i
+                        lru_used = e.asset_used[i]
+                    } elif e.asset_used[i] < lru_used {
+                        lru = i
+                        lru_used = e.asset_used[i]
+                    }
+                }
+            }
+            i += 1
+        }
+        if lru < 0 { return evicted }
+        fusion_resource_evict(e, lru)
+        evicted = evicted + 1
+    }
+    return evicted
+}
+
+pulse fusion_resource_set_budget(e: mut_ref Fusion, bytes: int) -> int {
+    e.res_budget = fusion_max(bytes, 0)
+    return fusion_resource_enforce(e, -1)
+}
+
+pulse fusion_resource_budget(e: ref Fusion) -> int {
+    return e.res_budget
+}
+
+// Append the just-decoded image (img_w/h/pixels, set by
+// fusion_image_decode) as a new cached asset under the
+// budget. Returns the asset id, or -1 when nothing decoded.
+pulse fusion_resource_add_current(e: mut_ref Fusion) -> int {
+    if e.img_w <= 0 { return -1 }
+    if e.img_h <= 0 { return -1 }
+    atom asset = e.asset_w.len()
+    e.asset_w.push(e.img_w)
+    e.asset_h.push(e.img_h)
+    e.asset_off.push(e.asset_pixels.len())
+    e.asset_used.push(0)
+    shadow i = 0
+    while i < e.img_pixels.len() {
+        e.asset_pixels.push(e.img_pixels[i])
+        i += 1
+    }
+    fusion_resource_touch(e, asset)
+    fusion_resource_enforce(e, asset)
+    return asset
+}
+
+// Surface/context loss (rotation, GL context recreate): the
+// decoded pixels survive in the engine, every GPU texture is
+// invalid. Shells drop their texture caches and re-upload
+// from the arena on the next frame; the generation counter
+// is how a shell (and tests) tell stale from current.
+pulse fusion_resource_context_lost(e: mut_ref Fusion) -> int {
+    e.res_context_gen = e.res_context_gen + 1
+    e.res_gpu_valid = 0
+    return e.res_context_gen
+}
+
+pulse fusion_resource_context_restored(e: mut_ref Fusion) -> int {
+    e.res_gpu_valid = 1
+    return e.res_context_gen
+}
+
+pulse fusion_resource_context_gen(e: ref Fusion) -> int {
+    return e.res_context_gen
+}
+
+pulse fusion_resource_gpu_valid(e: ref Fusion) -> int {
+    return e.res_gpu_valid
+}
+
+pulse fusion_resource_evictions(e: ref Fusion) -> int {
+    return e.res_evictions
+}
+
+pulse fusion_resource_hits(e: ref Fusion) -> int { return e.res_hits }
+
+pulse fusion_resource_misses(e: ref Fusion) -> int {
+    return e.res_misses
+}

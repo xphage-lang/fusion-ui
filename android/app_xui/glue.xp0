@@ -131,3 +131,18 @@ pulse app_key(e: mut_ref Fusion, code: int) -> int {
 pulse main() -> int {
     return 0
 }
+
+// Stage C shell contract: multi-touch + store restore.
+// These proof apps use the engine recognisers directly and
+// keep no persisted state (Capsid does).
+pulse app_pointer_id(e: mut_ref Fusion, kind: int, pid: int,
+        px: int, py: int) {
+    if kind == 0 { fusion_pointer_down_id(e, pid, px, py) }
+    if kind == 1 { fusion_pointer_move_id(e, pid, px, py) }
+    if kind == 2 { fusion_pointer_up_id(e, pid, px, py) }
+    if kind == 3 { fusion_pointer_cancel_id(e, pid) }
+    app_drain(e)
+}
+
+pulse app_store_restore(e: mut_ref Fusion, blob: str) {
+}

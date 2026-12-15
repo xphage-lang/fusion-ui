@@ -44,6 +44,7 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <algorithm>
 #include <jni.h>
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "FusionUI", __VA_ARGS__)
@@ -66,6 +67,9 @@ struct GpuVert {
     float radius, kind, seed, pad;
     float cx, cy, cw, ch;
     float ma, mb, mc, md, mtx, mty;
+    /* Packed shaped-atlas UV rect (u0, v0, u1, v1); zero for
+     * non-text commands. */
+    float u0, v0, u1, v1;
 };
 
 static const char *VERT_SRC =
@@ -79,6 +83,7 @@ static const char *VERT_SRC =
     "layout(location=6) in vec2 a_mat0;\n"
     "layout(location=7) in vec2 a_mat1;\n"
     "layout(location=8) in vec2 a_trans;\n"
+    "layout(location=9) in vec4 a_uv;\n"
     "uniform vec2 u_res;\n"
     "uniform float u_scale;\n"
     "uniform float u_offset_y;\n"
@@ -88,6 +93,7 @@ static const char *VERT_SRC =
     "out vec4 v_misc;\n"
     "out vec4 v_clip;\n"
     "out vec2 v_local;\n"
+    "out vec4 v_uv;\n"
     "void main() {\n"
     "  vec2 screen = vec2(a_mat0.x * a_pos.x + a_mat1.x * a_pos.y + a_trans.x,\n"
     "                     a_mat0.y * a_pos.x + a_mat1.y * a_pos.y + a_trans.y);\n"
@@ -100,6 +106,7 @@ static const char *VERT_SRC =
     "  v_misc = a_misc;\n"
     "  v_clip = a_clip + vec4(0.0, u_offset_y, 0.0, 0.0);\n"
     "  v_local = a_pos;\n"
+    "  v_uv = a_uv;\n"
     "}\n";
 
 static const char *FRAG_SRC =
@@ -115,6 +122,7 @@ static const char *FRAG_SRC =
     "in vec4 v_misc;\n"
     "in vec4 v_clip;\n"
     "in vec2 v_local;\n"
+    "in vec4 v_uv;\n"
     "uniform float u_scale;\n"
     "uniform float u_logical_h;\n"
     "uniform sampler2D u_atlas;\n"
@@ -165,8 +173,9 @@ static const char *FRAG_SRC =
     "    float t = clamp(1.0 - d / max(v_misc.z, 1.0), 0.0, 1.0);\n"
     "    aa = t * t * (3.0 - 2.0 * t);\n"
     "    if (aa < 0.004) discard;\n"
-    "  } else if (v_misc.y > 5.5) {\n" /* shaped cluster: dynamic atlas alpha */
-    "    vec2 uv = clamp((p - v_rect.xy) / v_rect.zw, 0.0, 1.0);\n"
+    "  } else if (v_misc.y > 5.5) {\n" /* shaped cluster: packed atlas alpha */
+    "    vec2 frac = clamp((p - v_rect.xy) / v_rect.zw, 0.0, 1.0);\n"
+    "    vec2 uv = mix(v_uv.xy, v_uv.zw, frac);\n"
     "    col.a *= texture(u_text, uv).r;\n"
     "    if (col.a < 0.004) discard;\n"
     "  } else if (v_misc.y > 4.5) {\n" /* decoded image texture, v_color = hue tint */
@@ -187,13 +196,42 @@ static const char *FRAG_SRC =
 struct Shell {
     int32_t width = 0, height = 0;
     bool has_window = false;
-    GLuint program = 0, vbo = 0, atlas = 0, image_tex = 0;
-    long long image_tex_w = 0, image_tex_h = 0, image_tex_hash = 0;
+    GLuint program = 0, vbo = 0, atlas = 0;
+    /* Multi-asset texture cache (P1-5): one GPU texture per
+     * DL image seed (-2 decoded, 1000+asset cached), LRU
+     * eviction under a byte budget mirroring the engine
+     * resource cache. Cleared wholesale on context loss --
+     * texture ids from a dead context are invalid. */
+    struct ImageTex {
+        GLuint tex = 0;
+        long long w = 0, h = 0, hash = 0;
+        long last_used = 0;
+    };
+    std::map<long long, ImageTex> image_texes;
+    long long image_tex_bytes = 0;
+    static const long long IMAGE_TEX_BUDGET = 67108864LL;
     GLint u_res = -1, u_scale = -1, u_offset_y = -1, u_logical_h = -1, u_atlas = -1, u_image = -1, u_text = -1;
-    /* Dynamic shaped-glyph atlas cache: cluster UTF-8 + pixel
-     * size -> GL texture (alpha), rasterised by Java Paint
-     * (HarfBuzz shaping + FreeType). Cleared on new GL context. */
-    std::map<std::string, GLuint> text_cache;
+    /* Packed dynamic shaped-glyph atlas (P0-3): ONE texture,
+     * shelf-packed cluster bitmaps rasterised by Java Paint
+     * (HarfBuzz shaping + FreeType) at natural size, LRU
+     * eviction with a free-rect list under an entry budget.
+     * All shaped text in a frame binds this texture once.
+     * Cleared on new GL context. */
+    GLuint text_atlas = 0;
+    static const int TEXT_ATLAS_W = 2048;
+    static const int TEXT_ATLAS_H = 1024;
+    static const size_t TEXT_ATLAS_MAX_ENTRIES = 1024;
+    struct TextEntry {
+        int x, y, w, h, pad;
+        float adv_px, ascent_px;
+        long last_used;
+    };
+    std::map<std::string, TextEntry> text_entries;
+    struct FreeRect { int x, y, w, h; };
+    std::vector<FreeRect> text_free;
+    int shelf_x = 0, shelf_y = 0, shelf_h = 0;
+    long text_binds_last = 0;
+    long text_cmds_last = 0;
     /* Logical canvas: 360 wide, height follows aspect. */
     int logical_w = 360;
     int logical_h = 800;
@@ -237,18 +275,25 @@ enum {
     BRIDGE_IME_DELETE, BRIDGE_A11Y_ACTION, BRIDGE_UNFOCUS,
     BRIDGE_IME_VISIBLE, BRIDGE_FOCUS_FIELD, BRIDGE_INSETS,
     BRIDGE_IME_PAN,
-    BRIDGE_POINTER, BRIDGE_KEY
+    BRIDGE_POINTER, BRIDGE_KEY, BRIDGE_CLIPBOARD_SYNC,
+    BRIDGE_LONG_PRESS, BRIDGE_POINTER_ID, BRIDGE_STORE_PROVIDE,
+    BRIDGE_LIFECYCLE
 };
 static std::mutex g_bridge_mu;
 static std::vector<BridgeCmd> g_bridge_queue;
 static std::string g_a11y_snapshot;
 static std::string g_field_text;
 static bool g_field_focused = false;
+static std::vector<std::string> g_hooks_out;
 static bool g_ime_bridge_active = false;
 /* True only when the SYSTEM keyboard is actually on screen
  * (window-insets report from Java). Until then the engine
  * keyboard exists any more; visibility only gates retries. */
 static bool g_system_ime_visible = false;
+/* Persisted app blob from Java (app-private storage, P1-7),
+ * handed to app_store_restore once after the first build. */
+static std::string g_store_blob;
+static bool g_store_restored = false;
 
 static void bridge_push(int type, const std::string &text,
                         long long a, long long b) {
@@ -276,8 +321,9 @@ static bool shell_init_gl(Shell *s) {
     /* GLSurfaceView owns EGL/context/surface; we only build
      * our program. Called on every onSurfaceCreated: GL
      * object ids from a dead context are invalid. */
-    s->program = 0; s->vbo = 0; s->atlas = 0; s->image_tex = 0;
-    s->image_tex_w = 0; s->image_tex_h = 0; s->image_tex_hash = 0;
+    s->program = 0; s->vbo = 0; s->atlas = 0;
+    s->image_texes.clear();
+    s->image_tex_bytes = 0;
     GLuint vs = compile_shader(GL_VERTEX_SHADER, VERT_SRC);
     GLuint fs = compile_shader(GL_FRAGMENT_SHADER, FRAG_SRC);
     if (!vs || !fs) return false;
@@ -297,7 +343,10 @@ static bool shell_init_gl(Shell *s) {
     s->u_atlas = glGetUniformLocation(s->program, "u_atlas");
     s->u_image = glGetUniformLocation(s->program, "u_image");
     s->u_text = glGetUniformLocation(s->program, "u_text");
-    s->text_cache.clear();
+    s->text_atlas = 0;
+    s->text_entries.clear();
+    s->text_free.clear();
+    s->shelf_x = 0; s->shelf_y = 0; s->shelf_h = 0;
     glGenBuffers(1, &s->vbo);
     glDisable(GL_DEPTH_TEST);
     glEnable(GL_BLEND);
@@ -313,8 +362,10 @@ static bool shell_init_gl(Shell *s) {
 }
 
 static void shell_term_gl(Shell *s) {
-    s->program = 0; s->vbo = 0; s->atlas = 0; s->image_tex = 0;
-    s->image_tex_w = 0; s->image_tex_h = 0;
+    s->program = 0; s->vbo = 0; s->atlas = 0;
+    s->image_texes.clear();
+    s->image_tex_bytes = 0;
+    s->text_atlas = 0; s->text_entries.clear(); s->text_free.clear();
     s->has_window = false;
 }
 
@@ -339,6 +390,11 @@ static void shell_build_scenes(Shell *s) {
     app_build(*s->engine);
     if (!saved_field.empty() || saved_focus)
         app_restore_field(*s->engine, saved_field, saved_focus ? 1 : 0);
+    if (!g_store_restored && !g_store_blob.empty()) {
+        g_store_restored = true;
+        app_store_restore(*s->engine, g_store_blob);
+        LOGI("store restored: %zu bytes", g_store_blob.size());
+    }
     /* SDF glyph atlas texture from the engine font table:
      * 16 cols x 6 rows per face, 4 faces stacked (Inter
      * Regular/Medium/SemiBold + mono), 40x48 distance texels
@@ -387,58 +443,306 @@ static jstring jni_from_utf8(JNIEnv *env, const std::string &utf8);
 static JNIEnv *g_gl_env = nullptr;
 static jclass g_activity_class = nullptr;
 static jmethodID g_render_cluster = nullptr;
+static jmethodID g_measure_run = nullptr;
 
-/* Rasterise (or fetch from cache) one shaped cluster texture. */
-static GLuint shell_text_texture(Shell *s, const std::string &cluster,
-                                 int w_px, int h_px) {
-    if (w_px < 4) w_px = 4;
-    if (h_px < 4) h_px = 4;
-    std::string key = cluster + "|" + std::to_string(w_px) + "x" +
-                      std::to_string(h_px);
-    auto it = s->text_cache.find(key);
-    if (it != s->text_cache.end()) return it->second;
-    if (!g_gl_env || !g_activity_class || !g_render_cluster) return 0;
-    jstring jtext = jni_from_utf8(g_gl_env, cluster);
-    jbyteArray alpha = (jbyteArray)g_gl_env->CallStaticObjectMethod(
-        g_activity_class, g_render_cluster, jtext, w_px, h_px);
-    g_gl_env->DeleteLocalRef(jtext);
-    if (!alpha || g_gl_env->ExceptionCheck()) {
-        if (g_gl_env->ExceptionCheck()) g_gl_env->ExceptionClear();
-        LOGE("shaped cluster rasterise failed");
-        return 0;
-    }
-    std::vector<unsigned char> tex((size_t)w_px * h_px, 0);
-    g_gl_env->GetByteArrayRegion(alpha, 0, (jsize)tex.size(),
-                                 (jbyte *)tex.data());
-    g_gl_env->DeleteLocalRef(alpha);
-    GLuint id = 0;
-    glGenTextures(1, &id);
-    glBindTexture(GL_TEXTURE_2D, id);
+/* Decode DL_TEXT seed (docs/dl-spec.md v2). */
+static void shell_text_style(long long seed, int *milli, int *weight,
+                             int *family, int *font_id) {
+    *milli = (int)(seed % 10000);
+    if (*milli <= 0) *milli = 1000;
+    long long style = seed / 10000;
+    int wc = (int)(style % 4);
+    *weight = 400 + wc * 100;
+    *family = (int)((style / 4) % 2);
+    *font_id = (int)(style / 8);
+}
+
+static bool shell_ensure_text_atlas(Shell *s) {
+    if (s->text_atlas) return true;
+    glGenTextures(1, &s->text_atlas);
+    glBindTexture(GL_TEXTURE_2D, s->text_atlas);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, w_px, h_px, 0, GL_RED,
-                 GL_UNSIGNED_BYTE, tex.data());
-    if (s->text_cache.size() > 512) s->text_cache.clear();
-    s->text_cache[key] = id;
-    LOGI("shaped cluster atlas +%zu %dx%d", s->text_cache.size(), w_px, h_px);
-    return id;
+    std::vector<unsigned char> zeros(
+        (size_t)Shell::TEXT_ATLAS_W * Shell::TEXT_ATLAS_H, 0);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, Shell::TEXT_ATLAS_W,
+                 Shell::TEXT_ATLAS_H, 0, GL_RED, GL_UNSIGNED_BYTE,
+                 zeros.data());
+    LOGI("packed shaped atlas created: %dx%d",
+         Shell::TEXT_ATLAS_W, Shell::TEXT_ATLAS_H);
+    return true;
 }
 
-/* Display list -> GPU draw calls (one, plus one per shaped
- * text cluster so its atlas texture can bind in paint order). */
+/* Allocate a w*h cell: free-rect first-fit, else shelf pack,
+ * else evict the LRU entry (never one used this frame) and
+ * retry. Returns false only if the bitmap exceeds the atlas. */
+static bool shell_atlas_alloc(Shell *s, int w, int h, int *ox, int *oy) {
+    if (w > Shell::TEXT_ATLAS_W || h > Shell::TEXT_ATLAS_H) return false;
+    for (int attempt = 0; attempt < 4096; attempt++) {
+        for (size_t i = 0; i < s->text_free.size(); i++) {
+            Shell::FreeRect r = s->text_free[i];
+            if (w <= r.w && h <= r.h) {
+                *ox = r.x; *oy = r.y;
+                s->text_free.erase(s->text_free.begin() + (long)i);
+                if (r.w - w > 8)
+                    s->text_free.push_back({r.x + w, r.y, r.w - w, h});
+                if (r.h - h > 8)
+                    s->text_free.push_back({r.x, r.y + h, r.w, r.h - h});
+                return true;
+            }
+        }
+        if (s->shelf_x + w > Shell::TEXT_ATLAS_W) {
+            s->shelf_y += s->shelf_h;
+            s->shelf_x = 0;
+            s->shelf_h = 0;
+        }
+        if (s->shelf_y + h <= Shell::TEXT_ATLAS_H) {
+            *ox = s->shelf_x; *oy = s->shelf_y;
+            s->shelf_x += w;
+            if (h > s->shelf_h) s->shelf_h = h;
+            return true;
+        }
+        /* Atlas full: evict LRU entry not used this frame. */
+        auto lru = s->text_entries.end();
+        for (auto it = s->text_entries.begin();
+             it != s->text_entries.end(); ++it) {
+            if (it->second.last_used >= s->frames) continue;
+            if (lru == s->text_entries.end() ||
+                it->second.last_used < lru->second.last_used)
+                lru = it;
+        }
+        if (lru == s->text_entries.end()) return false;
+        s->text_free.push_back({lru->second.x, lru->second.y,
+                                lru->second.w, lru->second.h});
+        s->text_entries.erase(lru);
+    }
+    return false;
+}
+
+/* Ensure a packed-atlas entry for one shaped cluster at its
+ * natural size. Key includes style so weights/fonts never
+ * share a bitmap. Returns nullptr on rasterise failure. */
+static const Shell::TextEntry *shell_text_entry(
+        Shell *s, const std::string &cluster, long long seed) {
+    int milli, weight, family, font_id;
+    shell_text_style(seed, &milli, &weight, &family, &font_id);
+    std::string key = cluster + "|" + std::to_string(seed) + "|" +
+                      std::to_string((int)(s->scale * 100));
+    auto it = s->text_entries.find(key);
+    if (it != s->text_entries.end()) {
+        it->second.last_used = s->frames;
+        return &it->second;
+    }
+    if (!g_gl_env || !g_activity_class || !g_render_cluster ||
+        !g_measure_run)
+        return nullptr;
+    float text_size_px = 16.0f * (milli / 1000.0f) * s->scale;
+    jstring jtext = jni_from_utf8(g_gl_env, cluster);
+    jintArray metrics = (jintArray)g_gl_env->CallStaticObjectMethod(
+        g_activity_class, g_measure_run, jtext, text_size_px,
+        weight, family, font_id);
+    if (!metrics || g_gl_env->ExceptionCheck()) {
+        if (g_gl_env->ExceptionCheck()) g_gl_env->ExceptionClear();
+        g_gl_env->DeleteLocalRef(jtext);
+        LOGE("shaped cluster measure failed");
+        return nullptr;
+    }
+    jint m[3] = {0, 0, 0};
+    g_gl_env->GetIntArrayRegion(metrics, 0, 3, m);
+    g_gl_env->DeleteLocalRef(metrics);
+    float adv_px = m[0] / 1000.0f;
+    float ascent_px = m[1] / 1000.0f;
+    float descent_px = m[2] / 1000.0f;
+    int pad = (int)(4.0f * s->scale) + 2;
+    int w = (int)(adv_px + 0.999f) + pad * 2;
+    int h = (int)(ascent_px + descent_px + 0.999f) + pad * 2;
+    if (w < 4) w = 4;
+    if (h < 4) h = 4;
+    jbyteArray alpha = (jbyteArray)g_gl_env->CallStaticObjectMethod(
+        g_activity_class, g_render_cluster, jtext, text_size_px,
+        weight, family, font_id, w, h, pad);
+    g_gl_env->DeleteLocalRef(jtext);
+    if (!alpha || g_gl_env->ExceptionCheck()) {
+        if (g_gl_env->ExceptionCheck()) g_gl_env->ExceptionClear();
+        LOGE("shaped cluster rasterise failed");
+        return nullptr;
+    }
+    std::vector<unsigned char> tex((size_t)w * h, 0);
+    g_gl_env->GetByteArrayRegion(alpha, 0, (jsize)tex.size(),
+                                 (jbyte *)tex.data());
+    g_gl_env->DeleteLocalRef(alpha);
+    if (!shell_ensure_text_atlas(s)) return nullptr;
+    int ox = 0, oy = 0;
+    if (!shell_atlas_alloc(s, w, h, &ox, &oy)) {
+        LOGE("packed atlas alloc failed %dx%d entries=%zu", w, h,
+             s->text_entries.size());
+        return nullptr;
+    }
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_2D, s->text_atlas);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, ox, oy, w, h, GL_RED,
+                    GL_UNSIGNED_BYTE, tex.data());
+    /* Entry budget: evict LRU beyond the cap. */
+    while (s->text_entries.size() >= Shell::TEXT_ATLAS_MAX_ENTRIES) {
+        auto lru = s->text_entries.begin();
+        for (auto itr = s->text_entries.begin();
+             itr != s->text_entries.end(); ++itr)
+            if (itr->second.last_used < lru->second.last_used)
+                lru = itr;
+        s->text_free.push_back({lru->second.x, lru->second.y,
+                                lru->second.w, lru->second.h});
+        s->text_entries.erase(lru);
+    }
+    Shell::TextEntry entry{ox, oy, w, h, pad, adv_px, ascent_px,
+                           s->frames};
+    auto inserted = s->text_entries.emplace(key, entry);
+    return &inserted.first->second;
+}
+
+/* Batched text-run measure (P0-3): drain the engine request
+ * queue once per frame, measure each cluster with Paint, and
+ * provide logical milli-px advances back. The next frame then
+ * lays out with measured geometry. */
+static void shell_drain_measure_requests(Shell *s, Fusion &e) {
+    if (e.tm_req_text.empty()) return;
+    if (!g_gl_env || !g_activity_class || !g_measure_run) return;
+    struct Req { std::string text; long long milli, weight, family, font; };
+    std::vector<Req> reqs;
+    for (size_t i = 0; i < e.tm_req_text.size(); i++)
+        reqs.push_back({e.tm_req_text[i], e.tm_req_milli[i],
+                        e.tm_req_weight[i], e.tm_req_family[i],
+                        e.tm_req_font[i]});
+    for (const Req &r : reqs) {
+        float text_size_px =
+            16.0f * ((float)r.milli / 1000.0f) * s->scale;
+        jstring jtext = jni_from_utf8(g_gl_env, r.text);
+        jintArray metrics = (jintArray)g_gl_env->CallStaticObjectMethod(
+            g_activity_class, g_measure_run, jtext, text_size_px,
+            (jint)r.weight, (jint)r.family, (jint)r.font);
+        g_gl_env->DeleteLocalRef(jtext);
+        if (!metrics || g_gl_env->ExceptionCheck()) {
+            if (g_gl_env->ExceptionCheck()) g_gl_env->ExceptionClear();
+            continue;
+        }
+        jint m[3] = {0, 0, 0};
+        g_gl_env->GetIntArrayRegion(metrics, 0, 3, m);
+        g_gl_env->DeleteLocalRef(metrics);
+        float inv = s->scale > 0 ? 1.0f / s->scale : 1.0f;
+        fusion_text_metrics_provide(
+            e, r.text, r.milli, r.weight, r.family, r.font,
+            (long long)(m[0] * inv + 0.5f),
+            (long long)(m[1] * inv + 0.5f),
+            (long long)(m[2] * inv + 0.5f));
+    }
+    LOGI("text metrics: provided=%zu cache=%zu pending=%zu",
+         reqs.size(), e.tm_text.size(), e.tm_req_text.size());
+}
+
+/* Multi-asset texture cache (P1-5): texture for one DL image
+ * seed, uploaded from the engine arena on first use / content
+ * change, LRU-evicted under the byte budget. Seed -2 = the
+ * single decoded image, 1000+id = resource-cache asset.
+ * Returns 0 when the asset is evicted/unknown (shader then
+ * samples nothing; engine paint falls back procedurally for
+ * evicted assets, so this is only a race guard). */
+static GLuint shell_image_texture(Shell *s, Fusion &e,
+                                  long long seed) {
+    long long w = 0, h = 0, off = 0;
+    const _xp_vec<long long> *pixels = nullptr;
+    if (seed == -2) {
+        w = e.img_w; h = e.img_h; pixels = &e.img_pixels;
+    } else if (seed >= 1000) {
+        long long asset = seed - 1000;
+        if (asset < (long long)e.asset_w.size() &&
+            e.asset_w[(size_t)asset] > 0) {
+            w = e.asset_w[(size_t)asset];
+            h = e.asset_h[(size_t)asset];
+            off = e.asset_off[(size_t)asset];
+            pixels = &e.asset_pixels;
+        }
+    }
+    if (!pixels || w <= 0 || h <= 0 ||
+        (long long)pixels->size() < off + w * h)
+        return 0;
+    long long hash = w * 1315423911LL + h + seed;
+    for (long long pi = 0; pi < w * h; pi += 97)
+        hash = hash * 31 + (*pixels)[(size_t)(off + pi)];
+    auto it = s->image_texes.find(seed);
+    if (it != s->image_texes.end() && it->second.tex &&
+        it->second.w == w && it->second.h == h &&
+        it->second.hash == hash) {
+        it->second.last_used = s->frames;
+        return it->second.tex;
+    }
+    std::vector<unsigned char> rgba((size_t)w * (size_t)h * 4);
+    for (long long pi = 0; pi < w * h; pi++) {
+        long long packed = (*pixels)[(size_t)(off + pi)];
+        rgba[pi * 4 + 0] = (unsigned char)((packed >> 24) & 255);
+        rgba[pi * 4 + 1] = (unsigned char)((packed >> 16) & 255);
+        rgba[pi * 4 + 2] = (unsigned char)((packed >> 8) & 255);
+        rgba[pi * 4 + 3] = (unsigned char)(packed & 255);
+    }
+    Shell::ImageTex entry;
+    if (it != s->image_texes.end()) {
+        entry = it->second;
+        s->image_tex_bytes -= entry.w * entry.h * 4;
+    }
+    if (!entry.tex) glGenTextures(1, &entry.tex);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, entry.tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)w,
+                 (GLsizei)h, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                 rgba.data());
+    entry.w = w; entry.h = h; entry.hash = hash;
+    entry.last_used = s->frames;
+    s->image_texes[seed] = entry;
+    s->image_tex_bytes += w * h * 4;
+    LOGI("image texture uploaded seed=%lld %lldx%lld cache=%zu bytes=%lld",
+         seed, w, h, s->image_texes.size(), s->image_tex_bytes);
+    /* LRU eviction under budget, never the just-used entry. */
+    while (s->image_tex_bytes > Shell::IMAGE_TEX_BUDGET &&
+           s->image_texes.size() > 1) {
+        auto lru = s->image_texes.end();
+        for (auto itr = s->image_texes.begin();
+             itr != s->image_texes.end(); ++itr) {
+            if (itr->first == seed) continue;
+            if (lru == s->image_texes.end() ||
+                itr->second.last_used < lru->second.last_used)
+                lru = itr;
+        }
+        if (lru == s->image_texes.end()) break;
+        glDeleteTextures(1, &lru->second.tex);
+        s->image_tex_bytes -= lru->second.w * lru->second.h * 4;
+        LOGI("image texture evicted seed=%lld", lru->first);
+        s->image_texes.erase(lru);
+    }
+    return entry.tex;
+}
+
+/* Display list -> GPU draw calls: segmented draws split only
+ * where the image texture changes (painter order preserved);
+ * shaped text samples the packed atlas (bound once). */
 static void shell_draw_dl(Shell *s, Fusion &e, float offset_y) {
-    // DL contract v1 (docs/dl-spec.md): refuse unknown versions
+    // DL contract v2 (docs/dl-spec.md): refuse unknown versions
     // loudly instead of guessing at kind numbers.
-    if (FUSION_DL_VERSION != 1) {
-        LOGE("unsupported DL version %lld (shell implements 1)", (long long)FUSION_DL_VERSION);
+    if (FUSION_DL_VERSION != 2) {
+        LOGE("unsupported DL version %lld (shell implements 2)", (long long)FUSION_DL_VERSION);
         return;
     }
     std::vector<GpuVert> verts;
+    std::vector<long long> cmd_image_seed;
     size_t n = e.dl_kind.size();
     verts.reserve(n * 6);
+    cmd_image_seed.reserve(n);
     for (size_t i = 0; i < n; i++) {
         if (e.dl_kind[i] < 0 || e.dl_kind[i] > 6) {
             LOGE("unknown DL kind %lld skipped", (long long)e.dl_kind[i]);
@@ -463,6 +767,30 @@ static void shell_draw_dl(Shell *s, Fusion &e, float offset_y) {
         base.md = (float)e.dl_md[i];
         base.mtx = (float)e.dl_mtx[i];
         base.mty = (float)e.dl_mty[i];
+        base.u0 = base.v0 = base.u1 = base.v1 = 0.0f;
+        if (e.dl_kind[i] == 6 && i < e.dl_text.size()) {
+            const Shell::TextEntry *entry =
+                shell_text_entry(s, e.dl_text[i], e.dl_seed[i]);
+            if (entry) {
+                int milli, weight, family, font_id;
+                shell_text_style(e.dl_seed[i], &milli, &weight,
+                                 &family, &font_id);
+                /* Quad = advance box (w x line_h logical). Map
+                 * it into the bitmap: pen at pad, baseline at
+                 * pad+ascent, engine baseline 13/16 em below
+                 * the line top. */
+                float bx0 = entry->pad;
+                float bx1 = entry->pad + w * s->scale;
+                float baseline = entry->pad + entry->ascent_px;
+                float by0 = baseline -
+                    13.0f * (milli / 1000.0f) * s->scale;
+                float by1 = by0 + h * s->scale;
+                base.u0 = (entry->x + bx0) / Shell::TEXT_ATLAS_W;
+                base.u1 = (entry->x + bx1) / Shell::TEXT_ATLAS_W;
+                base.v0 = (entry->y + by0) / Shell::TEXT_ATLAS_H;
+                base.v1 = (entry->y + by1) / Shell::TEXT_ATLAS_H;
+            }
+        }
         /* Shadow quads grow by the blur so the SDF falloff has
          * room to fade; every other kind is exactly its rect. */
         float pad = (e.dl_kind[i] == 4) ? (float)e.dl_seed[i] + 1.0f : 0.0f;
@@ -475,6 +803,8 @@ static void shell_draw_dl(Shell *s, Fusion &e, float offset_y) {
             v.y = py[k];
             verts.push_back(v);
         }
+        cmd_image_seed.push_back(
+            e.dl_kind[i] == 5 ? e.dl_seed[i] : (-4LL));
     }
     glUseProgram(s->program);
     glUniform2f(s->u_res, (float)s->width, (float)s->height);
@@ -484,48 +814,15 @@ static void shell_draw_dl(Shell *s, Fusion &e, float offset_y) {
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, s->atlas);
     glUniform1i(s->u_atlas, 0);
-    /* Decoded image asset texture: upload when the engine asset
-     * changes (size + a cheap content hash), sample as unit 1. */
-    if (e.img_w > 0 && e.img_h > 0 &&
-        (long long)e.img_pixels.size() >= e.img_w * e.img_h) {
-        long long hash = e.img_w * 1315423911LL + e.img_h;
-        for (size_t pi = 0; pi < e.img_pixels.size(); pi += 97)
-            hash = hash * 31 + e.img_pixels[pi];
-        if (!s->image_tex || s->image_tex_w != e.img_w ||
-            s->image_tex_h != e.img_h || s->image_tex_hash != hash) {
-            std::vector<unsigned char> rgba(
-                (size_t)e.img_w * (size_t)e.img_h * 4);
-            for (long long pi = 0; pi < e.img_w * e.img_h; pi++) {
-                long long packed = e.img_pixels[(size_t)pi];
-                rgba[pi * 4 + 0] = (unsigned char)((packed >> 24) & 255);
-                rgba[pi * 4 + 1] = (unsigned char)((packed >> 16) & 255);
-                rgba[pi * 4 + 2] = (unsigned char)((packed >> 8) & 255);
-                rgba[pi * 4 + 3] = (unsigned char)(packed & 255);
-            }
-            if (!s->image_tex) glGenTextures(1, &s->image_tex);
-            glActiveTexture(GL_TEXTURE1);
-            glBindTexture(GL_TEXTURE_2D, s->image_tex);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)e.img_w,
-                         (GLsizei)e.img_h, 0, GL_RGBA, GL_UNSIGNED_BYTE,
-                         rgba.data());
-            s->image_tex_w = e.img_w;
-            s->image_tex_h = e.img_h;
-            s->image_tex_hash = hash;
-            LOGI("decoded image texture uploaded: %lldx%lld",
-                 e.img_w, e.img_h);
-        }
-    }
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, s->image_tex);
     glUniform1i(s->u_image, 1);
+    shell_ensure_text_atlas(s);
     glActiveTexture(GL_TEXTURE2);
-    glBindTexture(GL_TEXTURE_2D, 0);
+    glBindTexture(GL_TEXTURE_2D, s->text_atlas);
     glUniform1i(s->u_text, 2);
+    s->text_binds_last = 1;
+    s->text_cmds_last = 0;
+    for (size_t i = 0; i < n; i++)
+        if (e.dl_kind[i] == 6) s->text_cmds_last++;
     glActiveTexture(GL_TEXTURE0);
     glBindBuffer(GL_ARRAY_BUFFER, s->vbo);
     glBufferData(GL_ARRAY_BUFFER,
@@ -550,26 +847,40 @@ static void shell_draw_dl(Shell *s, Fusion &e, float offset_y) {
     glVertexAttribPointer(7, 2, GL_FLOAT, GL_FALSE, stride, (void *)offsetof(GpuVert, mc));
     glEnableVertexAttribArray(8);
     glVertexAttribPointer(8, 2, GL_FLOAT, GL_FALSE, stride, (void *)offsetof(GpuVert, mtx));
-    /* Paint order: flush plain segments, bind each shaped
-     * cluster's atlas texture for its own quad. */
-    size_t seg = 0;
-    for (size_t i = 0; i < n; i++) {
-        if (e.dl_kind[i] != 6) continue;
-        if (i > seg)
-            glDrawArrays(GL_TRIANGLES, (GLint)(seg * 6),
-                         (GLsizei)((i - seg) * 6));
-        int w_px = (int)(e.dl_w[i] * s->scale + 0.5f);
-        int h_px = (int)(e.dl_h[i] * s->scale + 0.5f);
-        GLuint tex = (i < e.dl_text.size())
-            ? shell_text_texture(s, e.dl_text[i], w_px, h_px) : 0;
-        glActiveTexture(GL_TEXTURE2);
-        glBindTexture(GL_TEXTURE_2D, tex);
-        glDrawArrays(GL_TRIANGLES, (GLint)(i * 6), 6);
-        seg = i + 1;
+    glEnableVertexAttribArray(9);
+    glVertexAttribPointer(9, 4, GL_FLOAT, GL_FALSE, stride, (void *)offsetof(GpuVert, u0));
+    /* Segmented draws: split only where the image texture
+     * seed changes, binding that asset's texture (unit 1).
+     * Non-image segments keep the previous binding (shader
+     * samples u_image only for kind 5). Painter order exact. */
+    {
+        size_t cmd = 0;
+        long long bound_seed = -4;
+        bool bound = false;
+        while (cmd < cmd_image_seed.size()) {
+            long long seed = cmd_image_seed[cmd];
+            size_t seg_end = cmd + 1;
+            if (seed == -4) {
+                while (seg_end < cmd_image_seed.size() &&
+                       cmd_image_seed[seg_end] == -4)
+                    seg_end++;
+            } else {
+                while (seg_end < cmd_image_seed.size() &&
+                       cmd_image_seed[seg_end] == seed)
+                    seg_end++;
+                if (!bound || bound_seed != seed) {
+                    GLuint tex = shell_image_texture(s, e, seed);
+                    glActiveTexture(GL_TEXTURE1);
+                    glBindTexture(GL_TEXTURE_2D, tex);
+                    bound_seed = seed;
+                    bound = true;
+                }
+            }
+            glDrawArrays(GL_TRIANGLES, (GLsizei)(cmd * 6),
+                         (GLsizei)((seg_end - cmd) * 6));
+            cmd = seg_end;
+        }
     }
-    if (n > seg)
-        glDrawArrays(GL_TRIANGLES, (GLint)(seg * 6),
-                     (GLsizei)((n - seg) * 6));
 }
 
 static void shell_draw(Shell *s) {
@@ -589,8 +900,14 @@ static void shell_draw(Shell *s) {
         s->last_fps_push = s->frames;
         app_set_fps(*s->engine, (long long)(1000.0 / s->ema_ms + 0.5),
                     (long long)(s->ema_ms * 10.0 + 0.5), s->last_cmds);
-        LOGI("frame timing: ema=%.2fms fps=%.1f dl_cmds=%lld frames=%ld",
-             s->ema_ms, 1000.0 / s->ema_ms, s->last_cmds, s->frames);
+        LOGI("frame timing: ema=%.2fms fps=%.1f dl_cmds=%lld frames=%ld shaped_cmds=%ld atlas_binds=%ld atlas_entries=%zu tm_cache=%zu tm_pending=%zu",
+             s->ema_ms, 1000.0 / s->ema_ms, s->last_cmds, s->frames,
+             s->text_cmds_last, s->text_binds_last,
+             s->text_entries.size(), s->engine->tm_text.size(),
+             s->engine->tm_req_text.size());
+        LOGI("image cache: textures=%zu bytes=%lld ctx_gen=%lld",
+             s->image_texes.size(), s->image_tex_bytes,
+             (long long)s->engine->res_context_gen);
     }
 
     /* Apply queued Java-bridge commands on the frame thread. */
@@ -641,6 +958,35 @@ static void shell_draw(Shell *s) {
                 s->pan_px.store((int)cmd.a);
                 LOGI("scene pan px=%d", (int)cmd.a);
                 break;
+            case BRIDGE_CLIPBOARD_SYNC:
+                fusion_clipboard_sync(*s->engine, cmd.text);
+                break;
+            case BRIDGE_POINTER_ID:
+                app_pointer_id(*s->engine,
+                    (long long)(cmd.a >> 32),
+                    (long long)(cmd.a & 0xffffffffLL),
+                    (long long)(cmd.b >> 32),
+                    (long long)(cmd.b & 0xffffffffLL));
+                break;
+            case BRIDGE_STORE_PROVIDE:
+                g_store_blob = cmd.text;
+                if (!g_store_restored && s->engine) {
+                    g_store_restored = true;
+                    app_store_restore(*s->engine, g_store_blob);
+                    LOGI("store restored (bridge): %zu bytes",
+                         g_store_blob.size());
+                }
+                break;
+            case BRIDGE_LIFECYCLE:
+                fusion_lifecycle(*s->engine, cmd.a);
+                LOGI("lifecycle event=%lld", cmd.a);
+                break;
+            case BRIDGE_LONG_PRESS:
+                fusion_long_press(*s->engine,
+                    (long long)(cmd.b >> 32),
+                    (long long)(cmd.b & 0xffffffffLL));
+                app_drain(*s->engine);
+                break;
             case BRIDGE_INSETS:
                 if ((int)cmd.a != s->inset_top_px ||
                     (int)cmd.b != s->inset_bottom_px) {
@@ -661,6 +1007,22 @@ static void shell_draw(Shell *s) {
     }
     long long now_ms = (long long)((now - s->start_time) * 1000.0);
     s->last_cmds = app_frame(*s->engine, now_ms);
+    /* Answer batched shaped-text measure requests; measured
+     * geometry lands next frame via tm_version. */
+    shell_drain_measure_requests(s, *s->engine);
+    /* Publish platform hooks for the Java bridge poll. */
+    {
+        std::vector<std::string> hooks;
+        std::string hook = fusion_poll_hook(*s->engine);
+        while (!hook.empty()) {
+            hooks.push_back(hook);
+            hook = fusion_poll_hook(*s->engine);
+        }
+        if (!hooks.empty()) {
+            std::lock_guard<std::mutex> lock(g_bridge_mu);
+            for (const std::string &h : hooks) g_hooks_out.push_back(h);
+        }
+    }
 
     /* Publish bridge snapshots (accessibility tree + field). */
     {
@@ -766,7 +1128,11 @@ Java_org_aeoncorex_fusionui_FusionActivity_nativeSurfaceCreated(
         g_shell.start_time = now_seconds();
         g_shell_started = true;
     }
+    if (g_shell.engine)
+        fusion_resource_context_lost(*g_shell.engine);
     g_shell.has_window = shell_init_gl(&g_shell);
+    if (g_shell.engine)
+        fusion_resource_context_restored(*g_shell.engine);
     g_shell.engine_built = false; /* atlas texture is new-context */
     g_shell.last_frame = 0;
     LOGI("GLSurfaceView created, program ok=%d",
@@ -792,11 +1158,14 @@ Java_org_aeoncorex_fusionui_FusionActivity_nativeDrawFrame(
         jclass cls = env->GetObjectClass(thiz);
         g_activity_class = (jclass)env->NewGlobalRef(cls);
         g_render_cluster = env->GetStaticMethodID(
-            g_activity_class, "renderClusterAlpha",
-            "(Ljava/lang/String;II)[B");
-        if (!g_render_cluster) {
+            g_activity_class, "renderRunAlpha",
+            "(Ljava/lang/String;FIIIII)[B");
+        g_measure_run = env->GetStaticMethodID(
+            g_activity_class, "measureRun",
+            "(Ljava/lang/String;FIII)[I");
+        if (!g_render_cluster || !g_measure_run) {
             env->ExceptionClear();
-            LOGE("renderClusterAlpha not found");
+            LOGE("text-run bridge methods not found");
         }
     }
     shell_draw(&g_shell);
@@ -913,10 +1282,60 @@ Java_org_aeoncorex_fusionui_FusionActivity_nativeImePan(
     bridge_push(BRIDGE_IME_PAN, "", pan_px, 0);
 }
 
+JNIEXPORT jstring JNICALL
+Java_org_aeoncorex_fusionui_FusionActivity_nativePollHook(
+    JNIEnv *env, jobject) {
+    std::lock_guard<std::mutex> lock(g_bridge_mu);
+    if (g_hooks_out.empty()) return jni_from_utf8(env, "");
+    std::string hook = g_hooks_out.front();
+    g_hooks_out.erase(g_hooks_out.begin());
+    return jni_from_utf8(env, hook);
+}
+
+JNIEXPORT void JNICALL
+Java_org_aeoncorex_fusionui_FusionActivity_nativeClipboardSync(
+    JNIEnv *env, jobject, jstring text) {
+    bridge_push(BRIDGE_CLIPBOARD_SYNC, jni_to_utf8(env, text), 0, 0);
+}
+
+JNIEXPORT void JNICALL
+Java_org_aeoncorex_fusionui_FusionActivity_nativeLongPress(
+    JNIEnv *, jobject, jfloat px, jfloat py) {
+    float scale = g_shell.scale > 0 ? g_shell.scale : 1.0f;
+    long long lx = (long long)(px / scale);
+    long long ly = (long long)((py + g_shell.pan_px.load()) / scale);
+    bridge_push(BRIDGE_LONG_PRESS, "", 0,
+                (lx << 32) | (ly & 0xffffffffLL));
+}
+
 JNIEXPORT void JNICALL
 Java_org_aeoncorex_fusionui_FusionActivity_nativeUnfocus(
     JNIEnv *, jobject) {
     bridge_push(BRIDGE_UNFOCUS, "", 0, 0);
+}
+
+JNIEXPORT void JNICALL
+Java_org_aeoncorex_fusionui_FusionActivity_nativePointerId(
+    JNIEnv *, jobject, jint kind, jint pid, jfloat px, jfloat py) {
+    float scale = g_shell.scale > 0 ? g_shell.scale : 1.0f;
+    long long lx = (long long)(px / scale);
+    long long ly = (long long)((py + g_shell.pan_px.load())
+                               / scale);
+    bridge_push(BRIDGE_POINTER_ID, "",
+                ((long long)kind << 32) | (pid & 0xffffffffLL),
+                (lx << 32) | (ly & 0xffffffffLL));
+}
+
+JNIEXPORT void JNICALL
+Java_org_aeoncorex_fusionui_FusionActivity_nativeStoreProvide(
+    JNIEnv *env, jobject, jstring blob) {
+    bridge_push(BRIDGE_STORE_PROVIDE, jni_to_utf8(env, blob), 0, 0);
+}
+
+JNIEXPORT void JNICALL
+Java_org_aeoncorex_fusionui_FusionActivity_nativeLifecycle(
+    JNIEnv *, jobject, jint event) {
+    bridge_push(BRIDGE_LIFECYCLE, "", event, 0);
 }
 
 } /* extern "C" */

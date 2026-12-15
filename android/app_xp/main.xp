@@ -17,7 +17,7 @@
 // Entry file first, then the canonical engine list (src/MODULES.md):
 //   $XPHAGE --emit=cpp android/app_xp/main.xp src/aeoncorex/fusion/fusion.xp \
 //     src/aeoncorex/fusion/font/font.xp src/aeoncorex/fusion/core/core.xp src/aeoncorex/fusion/widgets/widgets.xp src/aeoncorex/fusion/text/text.xp \
-//     src/aeoncorex/fusion/layout/layout.xp src/aeoncorex/fusion/input/input.xp src/aeoncorex/fusion/animation/animation.xp src/aeoncorex/fusion/render/render.xp
+//     src/aeoncorex/fusion/layout/layout.xp src/aeoncorex/fusion/input/input.xp src/aeoncorex/fusion/animation/animation.xp src/aeoncorex/fusion/render/render.xp src/aeoncorex/fusion/resource/resource.xp
 
 atom ACTION_TAP: int = 1
 atom ACTION_FIELD: int = 2
@@ -1203,4 +1203,19 @@ pulse app_key(e: mut_ref Fusion, code: int) -> int {
 
 pulse main() -> int {
     return 0
+}
+
+// Stage C shell contract: multi-touch + store restore.
+// These proof apps use the engine recognisers directly and
+// keep no persisted state (Capsid does).
+pulse app_pointer_id(e: mut_ref Fusion, kind: int, pid: int,
+        px: int, py: int) {
+    if kind == 0 { fusion_pointer_down_id(e, pid, px, py) }
+    if kind == 1 { fusion_pointer_move_id(e, pid, px, py) }
+    if kind == 2 { fusion_pointer_up_id(e, pid, px, py) }
+    if kind == 3 { fusion_pointer_cancel_id(e, pid) }
+    app_drain(e)
+}
+
+pulse app_store_restore(e: mut_ref Fusion, blob: str) {
 }

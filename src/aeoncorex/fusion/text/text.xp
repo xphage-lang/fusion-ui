@@ -13,7 +13,9 @@
 // fusion_paint_text / fusion_draw_text: text and render are the one
 // mutually-referencing pair, joined at that pixel sink).
 // Public API: fusion_text_w, fusion_text_h, fusion_text_lines
-// (shared with layout). Internal: fusion_draw_text, fusion_paint_text.
+// (shared with layout), the P0-3 text-run metrics contract
+// (fusion_text_metrics_*), P0-4 spans + XPhage highlighter +
+// editor line geometry. Internal: fusion_draw_text, fusion_paint_text.
 // Module map + canonical build list: src/MODULES.md.
 
 // Shaped (non-ASCII) cluster advance in logical px at scale 1.
@@ -76,6 +78,567 @@ pulse fusion_shaped_advance(text: str, i: int) -> int {
     return fusion_shaped_advance_cp(cp, end - i)
 }
 
+
+// ============================================================ text-run contract (P0-3)
+// Shell-measured shaped advances. The engine measures ASCII from
+// its SDF table; a non-ASCII cluster's true advance only exists
+// in the platform shaper (Android Paint/HarfBuzz). Contract:
+//  1. Paint/measure uses the cached shell advance when present,
+//     else the script-aware fallback above (never blocks).
+//  2. A paint-time miss enqueues ONE batched request keyed
+//     (cluster, milli, weight, family, font_id); the shell drains
+//     the queue once per frame, measures with Paint at natural
+//     size (no squeeze), and answers fusion_text_metrics_provide.
+//  3. Provide bumps tm_version, which the frame/layout
+//     signatures mix in, so the next frame re-measures, re-wraps
+//     and re-paints with caret/wrap/ellipsis/click geometry that
+//     agrees with the painted glyphs.
+// Advances/ascent/descent are milli-px at the requested milli
+// size. Cache is LRU-bounded (1024 entries); the request queue
+// is deduped and capped (256) so a huge document cannot flood
+// the shell in one frame -- remaining clusters request next frame.
+atom FUSION_TM_CACHE_MAX: int = 1024
+atom FUSION_TM_REQ_MAX: int = 256
+
+pulse fusion_cluster_str(text: str, i: int) -> str {
+    atom end = fusion_cluster_end(text, i)
+    shadow out = ""
+    shadow j = i
+    while j < end {
+        out += fusion_byte_str(cast(text.byte_at(j), int))
+        j += 1
+    }
+    return out
+}
+
+pulse fusion_tm_index(e: ref Fusion, cluster: str, milli: int, weight: int, family: int, font_id: int) -> int {
+    shadow i = 0
+    while i < e.tm_text.len() {
+        if e.tm_text[i] == cluster {
+            if e.tm_milli[i] == milli {
+                if e.tm_weight[i] == weight {
+                    if e.tm_family[i] == family {
+                        if e.tm_font[i] == font_id { return i }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    return -1
+}
+
+// Cached shell advance in milli-px, or -1 (use fallback).
+pulse fusion_text_metrics_advance(e: ref Fusion, cluster: str, milli: int, weight: int, family: int, font_id: int) -> int {
+    atom idx = fusion_tm_index(e, cluster, milli, weight, family, font_id)
+    if idx < 0 { return -1 }
+    return e.tm_adv[idx]
+}
+
+pulse fusion_text_metrics_count(e: ref Fusion) -> int { return e.tm_text.len() }
+pulse fusion_text_metrics_pending(e: ref Fusion) -> int { return e.tm_req_text.len() }
+pulse fusion_text_metrics_hits(e: ref Fusion) -> int { return e.tm_hits }
+pulse fusion_text_metrics_misses(e: ref Fusion) -> int { return e.tm_misses }
+
+// Enqueue a measure request (deduped, capped). Returns 1 when
+// queued or already cached/pending, 0 when the frame cap is hit.
+pulse fusion_text_metrics_request(e: mut_ref Fusion, cluster: str, milli: int, weight: int, family: int, font_id: int) -> int {
+    if fusion_tm_index(e, cluster, milli, weight, family, font_id) >= 0 {
+        e.tm_hits = e.tm_hits + 1
+        return 1
+    }
+    shadow i = 0
+    while i < e.tm_req_text.len() {
+        if e.tm_req_text[i] == cluster {
+            if e.tm_req_milli[i] == milli {
+                if e.tm_req_weight[i] == weight {
+                    if e.tm_req_family[i] == family {
+                        if e.tm_req_font[i] == font_id { return 1 }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    if e.tm_req_text.len() >= FUSION_TM_REQ_MAX { return 0 }
+    e.tm_req_text.push(cluster)
+    e.tm_req_milli.push(milli)
+    e.tm_req_weight.push(weight)
+    e.tm_req_family.push(family)
+    e.tm_req_font.push(font_id)
+    e.tm_misses = e.tm_misses + 1
+    return 1
+}
+
+// Request metrics for every shaped cluster in a node's text
+// (apps/shells may pre-warm before first paint).
+pulse fusion_text_metrics_collect(e: mut_ref Fusion, id: int) -> int {
+    atom milli = fusion_effective_font_milli(e, id)
+    shadow queued = 0
+    shadow i = 0
+    while i < e.text[id].len() {
+        if fusion_utf8_cp(e.text[id], i) >= 128 {
+            queued = queued + fusion_text_metrics_request(e,
+                fusion_cluster_str(e.text[id], i), milli,
+                e.font_weight[id], e.font_family[id], e.font_id[id])
+        }
+        i = fusion_cluster_end(e.text[id], i)
+    }
+    return queued
+}
+
+// Shell answer: store the measured advance, drop the pending
+// request, evict LRU past the budget, bump tm_version so the
+// next frame's layout/paint uses real geometry.
+pulse fusion_text_metrics_provide(e: mut_ref Fusion, cluster: str, milli: int, weight: int, family: int, font_id: int, adv_milli_px: int, ascent_milli_px: int, descent_milli_px: int) {
+    e.tm_clock = e.tm_clock + 1
+    atom idx = fusion_tm_index(e, cluster, milli, weight, family, font_id)
+    if idx >= 0 {
+        e.tm_adv[idx] = adv_milli_px
+        e.tm_ascent[idx] = ascent_milli_px
+        e.tm_descent[idx] = descent_milli_px
+        e.tm_used[idx] = e.tm_clock
+    } else {
+        e.tm_text.push(cluster)
+        e.tm_milli.push(milli)
+        e.tm_weight.push(weight)
+        e.tm_family.push(family)
+        e.tm_font.push(font_id)
+        e.tm_adv.push(adv_milli_px)
+        e.tm_ascent.push(ascent_milli_px)
+        e.tm_descent.push(descent_milli_px)
+        e.tm_used.push(e.tm_clock)
+        while e.tm_text.len() > FUSION_TM_CACHE_MAX {
+            shadow oldest = 0
+            shadow i = 1
+            while i < e.tm_used.len() {
+                if e.tm_used[i] < e.tm_used[oldest] { oldest = i }
+                i += 1
+            }
+            shadow nt: Vec<str> = spawn Vec<str> { }
+            shadow nm: Vec<int> = spawn Vec<int> { }
+            shadow nw: Vec<int> = spawn Vec<int> { }
+            shadow nf: Vec<int> = spawn Vec<int> { }
+            shadow nd: Vec<int> = spawn Vec<int> { }
+            shadow na: Vec<int> = spawn Vec<int> { }
+            shadow ns: Vec<int> = spawn Vec<int> { }
+            shadow ne: Vec<int> = spawn Vec<int> { }
+            shadow nu: Vec<int> = spawn Vec<int> { }
+            shadow j = 0
+            while j < e.tm_text.len() {
+                if j != oldest {
+                    nt.push(e.tm_text[j])
+                    nm.push(e.tm_milli[j])
+                    nw.push(e.tm_weight[j])
+                    nf.push(e.tm_family[j])
+                    nd.push(e.tm_font[j])
+                    na.push(e.tm_adv[j])
+                    ns.push(e.tm_ascent[j])
+                    ne.push(e.tm_descent[j])
+                    nu.push(e.tm_used[j])
+                }
+                j += 1
+            }
+            e.tm_text = nt
+            e.tm_milli = nm
+            e.tm_weight = nw
+            e.tm_family = nf
+            e.tm_font = nd
+            e.tm_adv = na
+            e.tm_ascent = ns
+            e.tm_descent = ne
+            e.tm_used = nu
+        }
+    }
+    // Drop the matching pending request, if any.
+    shadow rt: Vec<str> = spawn Vec<str> { }
+    shadow rm: Vec<int> = spawn Vec<int> { }
+    shadow rw: Vec<int> = spawn Vec<int> { }
+    shadow rf: Vec<int> = spawn Vec<int> { }
+    shadow rd: Vec<int> = spawn Vec<int> { }
+    shadow ri = 0
+    while ri < e.tm_req_text.len() {
+        shadow keep = 1
+        if e.tm_req_text[ri] == cluster {
+            if e.tm_req_milli[ri] == milli {
+                if e.tm_req_weight[ri] == weight {
+                    if e.tm_req_family[ri] == family {
+                        if e.tm_req_font[ri] == font_id { keep = 0 }
+                    }
+                }
+            }
+        }
+        if keep == 1 {
+            rt.push(e.tm_req_text[ri])
+            rm.push(e.tm_req_milli[ri])
+            rw.push(e.tm_req_weight[ri])
+            rf.push(e.tm_req_family[ri])
+            rd.push(e.tm_req_font[ri])
+        }
+        ri += 1
+    }
+    e.tm_req_text = rt
+    e.tm_req_milli = rm
+    e.tm_req_weight = rw
+    e.tm_req_family = rf
+    e.tm_req_font = rd
+    e.tm_version = e.tm_version + 1
+}
+
+// Shaped-cluster advance numerator (px * 16000, the width
+// accounting unit): shell-measured when cached, else the
+// script-aware fallback. This one pulse is what measure, wrap,
+// ellipsis, caret prefix and click geometry all share, so they
+// can never disagree with each other -- and once metrics land
+// they agree with the shell's painted glyphs too.
+pulse fusion_shaped_step_num(e: ref Fusion, text: str, i: int, milli: int, weight: int, family: int, font_id: int) -> int {
+    atom adv = fusion_text_metrics_advance(e, fusion_cluster_str(text, i),
+        milli, weight, family, font_id)
+    if adv >= 0 { return adv * 16 }
+    return fusion_shaped_advance(text, i) * 16 * milli
+}
+
+// DL_TEXT seed packing (docs/dl-spec.md v2).
+pulse fusion_dl_text_seed(milli: int, weight: int, family: int, font_id: int) -> int {
+    shadow wc = 0
+    if weight >= 700 { wc = 3 }
+    elif weight >= 600 { wc = 2 }
+    elif weight >= 500 { wc = 1 }
+    shadow style = wc + family * 4 + font_id * 8
+    return milli + style * 10000
+}
+
+// ============================================================ spans + highlighter (P0-4)
+// Span model: byte range on a node -> colour + weight + kind.
+// Apps add spans directly; the editor highlighter lexes XPhage
+// source per visible line into the same segment shape.
+pulse fusion_span_clear(e: mut_ref Fusion, id: int) {
+    shadow o: Vec<int> = spawn Vec<int> { }
+    shadow a: Vec<int> = spawn Vec<int> { }
+    shadow b: Vec<int> = spawn Vec<int> { }
+    shadow c: Vec<int> = spawn Vec<int> { }
+    shadow w: Vec<int> = spawn Vec<int> { }
+    shadow k: Vec<int> = spawn Vec<int> { }
+    shadow i = 0
+    while i < e.span_owner.len() {
+        if e.span_owner[i] != id {
+            o.push(e.span_owner[i])
+            a.push(e.span_start[i])
+            b.push(e.span_end[i])
+            c.push(e.span_color[i])
+            w.push(e.span_weight[i])
+            k.push(e.span_kind[i])
+        }
+        i += 1
+    }
+    e.span_owner = o
+    e.span_start = a
+    e.span_end = b
+    e.span_color = c
+    e.span_weight = w
+    e.span_kind = k
+    e.span_version = e.span_version + 1
+    if fusion_node_valid(e, id) == 1 { fusion_touch(e, id, 0, 1) }
+}
+
+pulse fusion_span_add(e: mut_ref Fusion, id: int, start: int, end: int, color: int, weight: int, kind: int) -> int {
+    if end <= start { return 0 }
+    e.span_owner.push(id)
+    e.span_start.push(start)
+    e.span_end.push(end)
+    e.span_color.push(color)
+    e.span_weight.push(weight)
+    e.span_kind.push(kind)
+    e.span_version = e.span_version + 1
+    if fusion_node_valid(e, id) == 1 { fusion_touch(e, id, 0, 1) }
+    return 1
+}
+
+pulse fusion_span_count(e: ref Fusion, id: int) -> int {
+    shadow n = 0
+    shadow i = 0
+    while i < e.span_owner.len() {
+        if e.span_owner[i] == id { n += 1 }
+        i += 1
+    }
+    return n
+}
+
+// Colour/weight of the span covering byte pos, else base/0.
+pulse fusion_span_color_at(e: ref Fusion, id: int, pos: int, base: int) -> int {
+    shadow i = 0
+    while i < e.span_owner.len() {
+        if e.span_owner[i] == id {
+            if pos >= e.span_start[i] {
+                if pos < e.span_end[i] { return e.span_color[i] }
+            }
+        }
+        i += 1
+    }
+    return base
+}
+
+pulse fusion_span_weight_at(e: ref Fusion, id: int, pos: int) -> int {
+    shadow i = 0
+    while i < e.span_owner.len() {
+        if e.span_owner[i] == id {
+            if pos >= e.span_start[i] {
+                if pos < e.span_end[i] { return e.span_weight[i] }
+            }
+        }
+        i += 1
+    }
+    return 0
+}
+
+// Syntax colours follow the theme (dark palettes for Capsid
+// Dark/GitHub Dark, darker inks on light).
+pulse fusion_syntax_color(e: ref Fusion, kind: int, base: int) -> int {
+    if e.theme_mode == 1 {
+        if kind == FUSION_SPAN_KEYWORD { return fusion_color("#7C3AED") }
+        if kind == FUSION_SPAN_STRING { return fusion_color("#15803D") }
+        if kind == FUSION_SPAN_NUMBER { return fusion_color("#B45309") }
+        if kind == FUSION_SPAN_COMMENT { return e.th_muted }
+        if kind == FUSION_SPAN_TYPE { return fusion_color("#0369A1") }
+        if kind == FUSION_SPAN_PULSE { return fusion_color("#1D4ED8") }
+        return base
+    }
+    if kind == FUSION_SPAN_KEYWORD { return fusion_color("#C792EA") }
+    if kind == FUSION_SPAN_STRING { return fusion_color("#9ECE6A") }
+    if kind == FUSION_SPAN_NUMBER { return fusion_color("#FF9E64") }
+    if kind == FUSION_SPAN_COMMENT { return e.th_muted }
+    if kind == FUSION_SPAN_TYPE { return fusion_color("#7DD3FC") }
+    if kind == FUSION_SPAN_PULSE { return fusion_color("#82AAFF") }
+    return base
+}
+
+pulse fusion_is_ident_byte(c: int) -> int {
+    if c >= 97 { if c <= 122 { return 1 } }
+    if c >= 65 { if c <= 90 { return 1 } }
+    if c >= 48 { if c <= 57 { return 1 } }
+    if c == 95 { return 1 }
+    if c >= 128 { return 1 }
+    return 0
+}
+
+pulse fusion_word_is(word: str, list: str) -> int {
+    // list is space-separated; exact word match.
+    shadow i = 0
+    while i < list.len() {
+        shadow start = i
+        while i < list.len() {
+            if cast(list.byte_at(i), int) == 32 { break }
+            i += 1
+        }
+        if i - start == word.len() {
+            shadow same = 1
+            shadow j = 0
+            while j < word.len() {
+                if cast(list.byte_at(start + j), int) != cast(word.byte_at(j), int) { same = 0 }
+                j += 1
+            }
+            if same == 1 { return 1 }
+        }
+        i += 1
+    }
+    return 0
+}
+
+// Lex one line of XPhage source into segments (starts/ends/kinds
+// are byte offsets in the line, covering it exactly). Keywords,
+// types, strings (incl. f-strings), numbers, // comments and
+// pulse-call identifiers get kinds; the rest is plain text.
+// Capsid supports ONLY XPhage, so this lexer is XPhage-only by
+// design. Block comments / multiline strings are not tracked
+// across lines (stated limit; per-line lexing is what makes
+// virtualised rendering O(visible lines)).
+pulse fusion_highlight_line(line: str, starts: mut_ref Vec<int>, ends: mut_ref Vec<int>, kinds: mut_ref Vec<int>) {
+    shadow i = 0
+    while i < line.len() {
+        atom c = cast(line.byte_at(i), int)
+        shadow start = i
+        shadow kind = FUSION_SPAN_TEXT
+        if c == 47 {
+            if i + 1 < line.len() {
+                if cast(line.byte_at(i + 1), int) == 47 {
+                    kind = FUSION_SPAN_COMMENT
+                    i = line.len()
+                }
+            }
+        }
+        if kind == FUSION_SPAN_TEXT {
+            if c == 34 {
+                kind = FUSION_SPAN_STRING
+                i += 1
+                while i < line.len() {
+                    atom d = cast(line.byte_at(i), int)
+                    i += 1
+                    if d == 92 {
+                        if i < line.len() { i += 1 }
+                    } elif d == 34 {
+                        break
+                    }
+                }
+            } elif c >= 48 {
+                if c <= 57 {
+                    kind = FUSION_SPAN_NUMBER
+                    while i < line.len() {
+                        atom d2 = cast(line.byte_at(i), int)
+                        shadow num_byte = 0
+                        if d2 >= 48 { if d2 <= 57 { num_byte = 1 } }
+                        if d2 == 46 { num_byte = 1 }
+                        if d2 == 95 { num_byte = 1 }
+                        if d2 == 120 { num_byte = 1 }
+                        if d2 >= 97 { if d2 <= 102 { num_byte = 1 } }
+                        if d2 >= 65 { if d2 <= 70 { num_byte = 1 } }
+                        if num_byte == 0 { break }
+                        i += 1
+                    }
+                }
+            }
+        }
+        if kind == FUSION_SPAN_TEXT {
+            if fusion_is_ident_byte(c) == 1 {
+                shadow ident_start = 1
+                if c >= 48 {
+                    if c <= 57 { ident_start = 0 }
+                }
+                if ident_start == 1 {
+                    while i < line.len() {
+                        if fusion_is_ident_byte(cast(line.byte_at(i), int)) == 0 { break }
+                        i += 1
+                    }
+                    shadow word = ""
+                    shadow j = start
+                    while j < i {
+                        word += fusion_byte_str(cast(line.byte_at(j), int))
+                        j += 1
+                    }
+                    if fusion_word_is(word, "pulse atom shadow forge realm use if elif else while for return break continue probe diverge flux weave emit absorb spawn cast ref mut_ref true false beam extern") == 1 {
+                        kind = FUSION_SPAN_KEYWORD
+                    } elif fusion_word_is(word, "int str bool float char Vec Fusion") == 1 {
+                        kind = FUSION_SPAN_TYPE
+                    } elif i < line.len() {
+                        if cast(line.byte_at(i), int) == 40 {
+                            kind = FUSION_SPAN_PULSE
+                        }
+                    }
+                }
+            }
+        }
+        if i == start { i = fusion_cluster_end(line, i) }
+        // Merge with the previous segment when kinds match.
+        shadow merged = 0
+        if kinds.len() > 0 {
+            if kinds[kinds.len() - 1] == kind {
+                ends[ends.len() - 1] = i
+                merged = 1
+            }
+        }
+        if merged == 0 {
+            starts.push(start)
+            ends.push(i)
+            kinds.push(kind)
+        }
+    }
+}
+
+// ============================================================ editor line geometry (P0-4)
+pulse fusion_editor_line_count(text: str) -> int {
+    shadow n = 1
+    shadow i = 0
+    while i < text.len() {
+        if cast(text.byte_at(i), int) == 10 { n += 1 }
+        i += 1
+    }
+    return n
+}
+
+pulse fusion_editor_line_start(text: str, line: int) -> int {
+    if line <= 0 { return 0 }
+    shadow seen = 0
+    shadow i = 0
+    while i < text.len() {
+        if cast(text.byte_at(i), int) == 10 {
+            seen += 1
+            if seen == line { return i + 1 }
+        }
+        i += 1
+    }
+    return text.len()
+}
+
+pulse fusion_editor_caret_line(text: str, caret: int) -> int {
+    shadow n = 0
+    shadow i = 0
+    while i < caret {
+        if i < text.len() {
+            if cast(text.byte_at(i), int) == 10 { n += 1 }
+        }
+        i += 1
+    }
+    return n
+}
+
+// Gutter width: digits of the last line number in mono cells
+// plus padding; 0 when the editor has no gutter.
+pulse fusion_editor_gutter_w(e: ref Fusion, id: int) -> int {
+    if e.editor_mode[id] == 0 { return 0 }
+    if e.editor_gutter[id] < 0 { return 0 }
+    if e.editor_gutter[id] > 0 { return e.editor_gutter[id] }
+    shadow lines = fusion_editor_line_count(e.text[id])
+    shadow digits = 1
+    while lines >= 10 {
+        lines = lines / 10
+        digits += 1
+    }
+    if digits < 2 { digits = 2 }
+    atom cw = fusion_max(FUSION_FONT_W * fusion_effective_font_milli(e, id) / 1000, 1)
+    return digits * cw + 14
+}
+
+pulse fusion_editor_line_h(e: ref Fusion, id: int) -> int {
+    return fusion_text_h(e, id) + 4
+}
+
+pulse fusion_editor_visible_lines(e: ref Fusion, id: int) -> int {
+    shadow visible = (e.h[id] - 20) / fusion_max(fusion_editor_line_h(e, id), 1)
+    if visible < 1 { visible = 1 }
+    return visible
+}
+
+// Word range around byte pos (long-press selection): identifier
+// run, else the single cluster. out = [lo, hi).
+pulse fusion_word_range(text: str, pos: int, out: mut_ref Vec<int>) {
+    shadow p = fusion_clamp(pos, 0, text.len())
+    if p >= text.len() {
+        if p > 0 { p = p - 1 }
+    }
+    if text.len() == 0 {
+        out[0] = 0
+        out[1] = 0
+        return
+    }
+    atom c = cast(text.byte_at(p), int)
+    if fusion_is_ident_byte(c) == 0 {
+        out[0] = p
+        out[1] = fusion_cluster_end(text, p)
+        return
+    }
+    shadow lo = p
+    while lo > 0 {
+        if fusion_is_ident_byte(cast(text.byte_at(lo - 1), int)) == 0 { break }
+        lo = lo - 1
+    }
+    shadow hi = p
+    while hi < text.len() {
+        if fusion_is_ident_byte(cast(text.byte_at(hi), int)) == 0 { break }
+        hi += 1
+    }
+    out[0] = lo
+    out[1] = hi
+}
+
 pulse fusion_text_face_node(e: ref Fusion, id: int) -> int {
     return fusion_font_face(e.font_family[id], e.font_weight[id])
 }
@@ -92,7 +655,8 @@ pulse fusion_text_h(e: ref Fusion, id: int) -> int {
 // the node's face, fractional font size, letter spacing.
 pulse fusion_text_width_node(e: ref Fusion, id: int, text: str) -> int {
     atom milli = fusion_effective_font_milli(e, id)
-    shadow w = fusion_text_width_face(e, fusion_text_face_node(e, id), text, milli)
+    shadow w = fusion_text_width_styled(e, fusion_text_face_node(e, id),
+        e.font_weight[id], e.font_family[id], e.font_id[id], text, milli)
     if e.letter_spacing[id] > 0 {
         atom clusters = fusion_cluster_count(text)
         if clusters > 1 {
@@ -107,6 +671,15 @@ pulse fusion_text_width_node(e: ref Fusion, id: int, text: str) -> int {
 // A shaped (non-ASCII) cluster advances FUSION_SHAPED_W px at
 // base size = 208/256 em in the same numerator units.
 pulse fusion_text_width_face(e: ref Fusion, face: int, text: str, milli: int) -> int {
+    shadow weight = 400
+    if face == FUSION_FACE_MEDIUM { weight = 500 }
+    if face == FUSION_FACE_SEMIBOLD { weight = 600 }
+    shadow family = FUSION_FONT_UI
+    if face == FUSION_FACE_MONO { family = FUSION_FONT_MONO }
+    return fusion_text_width_styled(e, face, weight, family, 0, text, milli)
+}
+
+pulse fusion_text_width_styled(e: ref Fusion, face: int, weight: int, family: int, font_id: int, text: str, milli: int) -> int {
     shadow num = 0
     shadow i = 0
     shadow prev = -1
@@ -119,7 +692,7 @@ pulse fusion_text_width_face(e: ref Fusion, face: int, text: str, milli: int) ->
             }
             prev = cp
         } else {
-            num = num + fusion_shaped_advance(text, i) * 16 * milli
+            num = num + fusion_shaped_step_num(e, text, i, milli, weight, family, font_id)
             prev = -1
         }
         i = fusion_cluster_end(text, i)
@@ -146,6 +719,15 @@ pulse fusion_text_width_milli(text: str, milli: int) -> int {
 }
 
 pulse fusion_text_width_prefix_face(e: ref Fusion, face: int, text: str, caret: int, milli: int, spacing: int) -> int {
+    shadow weight = 400
+    if face == FUSION_FACE_MEDIUM { weight = 500 }
+    if face == FUSION_FACE_SEMIBOLD { weight = 600 }
+    shadow family = FUSION_FONT_UI
+    if face == FUSION_FACE_MONO { family = FUSION_FONT_MONO }
+    return fusion_text_width_prefix_styled(e, face, weight, family, 0, text, caret, milli, spacing)
+}
+
+pulse fusion_text_width_prefix_styled(e: ref Fusion, face: int, weight: int, family: int, font_id: int, text: str, caret: int, milli: int, spacing: int) -> int {
     shadow num = 0
     shadow clusters = 0
     shadow i = 0
@@ -160,7 +742,7 @@ pulse fusion_text_width_prefix_face(e: ref Fusion, face: int, text: str, caret: 
             }
             prev = cp
         } else {
-            num = num + fusion_shaped_advance(text, i) * 16 * milli
+            num = num + fusion_shaped_step_num(e, text, i, milli, weight, family, font_id)
             prev = -1
         }
         clusters += 1
@@ -197,7 +779,8 @@ pulse fusion_text_width_prefix_milli(text: str, caret: int, milli: int, spacing:
 // Node-aware prefix width (caret/selection geometry on the
 // node's real face).
 pulse fusion_text_width_prefix_node(e: ref Fusion, id: int, text: str, caret: int) -> int {
-    return fusion_text_width_prefix_face(e, fusion_text_face_node(e, id),
+    return fusion_text_width_prefix_styled(e, fusion_text_face_node(e, id),
+        e.font_weight[id], e.font_family[id], e.font_id[id],
         text, caret, fusion_effective_font_milli(e, id), e.letter_spacing[id])
 }
 
@@ -232,8 +815,17 @@ pulse fusion_sdf_alpha(e: ref Fusion, face: int, code: int, fx: float, fy: float
 // family and real weight face (Inter Regular/Medium/SemiBold or
 // mono -- no double-strike fake bold).
 pulse fusion_draw_text_node(e: mut_ref Fusion, id: int, x: int, y: int, text: str, color: int, alpha: int) {
+    fusion_draw_text_node_styled(e, id, x, y, text, color, alpha, 0)
+}
+
+// weight 0 = the node's weight; a span weight picks its real
+// face (editor syntax spans paint semibold keywords etc).
+pulse fusion_draw_text_node_styled(e: mut_ref Fusion, id: int, x: int, y: int, text: str, color: int, alpha: int, weight: int) {
     atom milli = fusion_effective_font_milli(e, id)
-    fusion_draw_text_face(e, fusion_text_face_node(e, id), x, y, text,
+    shadow w = e.font_weight[id]
+    if weight > 0 { w = weight }
+    fusion_draw_text_styled(e, fusion_font_face(e.font_family[id], w), w,
+        e.font_family[id], e.font_id[id], x, y, text,
         milli, e.letter_spacing[id], color, alpha)
 }
 
@@ -247,6 +839,15 @@ pulse fusion_draw_text_milli(e: mut_ref Fusion, x: int, y: int, text: str, milli
 // The oracle samples the same SDF per pixel. Non-ASCII clusters
 // go to the shaped shell path (DL_TEXT) or oracle tofu.
 pulse fusion_draw_text_face(e: mut_ref Fusion, face: int, x: int, y: int, text: str, milli: int, spacing: int, color: int, alpha: int) {
+    shadow weight = 400
+    if face == FUSION_FACE_MEDIUM { weight = 500 }
+    if face == FUSION_FACE_SEMIBOLD { weight = 600 }
+    shadow family = FUSION_FONT_UI
+    if face == FUSION_FACE_MONO { family = FUSION_FONT_MONO }
+    fusion_draw_text_styled(e, face, weight, family, 0, x, y, text, milli, spacing, color, alpha)
+}
+
+pulse fusion_draw_text_styled(e: mut_ref Fusion, face: int, weight: int, family: int, font_id: int, x: int, y: int, text: str, milli: int, spacing: int, color: int, alpha: int) {
     atom shown = fusion_visual_order(text)
     atom line_h = fusion_max(FUSION_FONT_H * milli / 1000, 1)
     atom quad_w = fusion_max(FUSION_FONT_CELL_W * milli / 1000, 1)
@@ -289,16 +890,20 @@ pulse fusion_draw_text_face(e: mut_ref Fusion, face: int, x: int, y: int, text: 
             pen_num = pen_num + spacing * 16000
             prev = cp
         } else {
-            atom shaped_w = fusion_max(fusion_shaped_advance(shown, gi) * milli / 1000, 1)
+            atom cluster = fusion_cluster_str(shown, gi)
+            atom adv = fusion_text_metrics_advance(e, cluster, milli, weight, family, font_id)
+            shadow shaped_w = fusion_max(fusion_shaped_advance(shown, gi) * milli / 1000, 1)
+            if adv >= 0 {
+                shaped_w = fusion_max((adv + 500) / 1000, 1)
+            } else {
+                // Batched measure request; fallback geometry
+                // paints this frame, measured geometry next.
+                fusion_text_metrics_request(e, cluster, milli, weight, family, font_id)
+            }
             atom pen_x2 = x + (pen_num + 8000) / 16000
             if e.dl_on == 1 {
-                shadow cluster = ""
-                shadow bi = gi
-                while bi < gend {
-                    cluster += fusion_byte_str(cast(shown.byte_at(bi), int))
-                    bi += 1
-                }
-                fusion_dl_emit_text(e, pen_x2, y, shaped_w, line_h, color, alpha, cluster)
+                fusion_dl_emit_text(e, pen_x2, y, shaped_w, line_h, color, alpha, cluster,
+                    fusion_dl_text_seed(milli, weight, family, font_id))
             } else {
                 shadow t = 0
                 while t < shaped_w {
@@ -313,7 +918,7 @@ pulse fusion_draw_text_face(e: mut_ref Fusion, face: int, x: int, y: int, text: 
                     t2 += 1
                 }
             }
-            pen_num = pen_num + fusion_shaped_advance(shown, gi) * 16 * milli
+            pen_num = pen_num + fusion_shaped_step_num(e, shown, gi, milli, weight, family, font_id)
             pen_num = pen_num + spacing * 16000
             prev = -1
         }
@@ -329,7 +934,8 @@ pulse fusion_cluster_step_node(e: ref Fusion, id: int, text: str, i: int) -> int
     if cp < 128 {
         step = (fusion_font_advance(e.font, fusion_text_face_node(e, id), cp) * milli + 8000) / 16000
     } else {
-        step = fusion_shaped_advance(text, i) * milli / 1000
+        step = (fusion_shaped_step_num(e, text, i, milli,
+            e.font_weight[id], e.font_family[id], e.font_id[id]) + 8000) / 16000
     }
     if step < 1 { step = 1 }
     return step + e.letter_spacing[id]
@@ -351,7 +957,8 @@ pulse fusion_cluster_step_num_node(e: ref Fusion, id: int, text: str, i: int, pr
             step = step + fusion_font_kern(e.font, fusion_text_face_node(e, id), prev, cp) * milli
         }
     } else {
-        step = fusion_shaped_advance(text, i) * 16 * milli
+        step = fusion_shaped_step_num(e, text, i, milli,
+            e.font_weight[id], e.font_family[id], e.font_id[id])
     }
     return step + e.letter_spacing[id] * 16000
 }

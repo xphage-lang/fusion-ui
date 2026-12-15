@@ -16,7 +16,7 @@ cd "$DIR"
     "$DIR/web_main.xp0" \
     "$ROOT/src/aeoncorex/fusion/fusion.xp" "$ROOT/src/aeoncorex/fusion/font/font.xp" "$ROOT/src/aeoncorex/fusion/core/core.xp" \
     "$ROOT/src/aeoncorex/fusion/widgets/widgets.xp" "$ROOT/src/aeoncorex/fusion/text/text.xp" "$ROOT/src/aeoncorex/fusion/layout/layout.xp" \
-    "$ROOT/src/aeoncorex/fusion/input/input.xp" "$ROOT/src/aeoncorex/fusion/animation/animation.xp" "$ROOT/src/aeoncorex/fusion/render/render.xp" \
+    "$ROOT/src/aeoncorex/fusion/input/input.xp" "$ROOT/src/aeoncorex/fusion/animation/animation.xp" "$ROOT/src/aeoncorex/fusion/render/render.xp" "$ROOT/src/aeoncorex/fusion/resource/resource.xp" \
     -o fusion_web
 echo "built $DIR/fusion_web.wasm"
 echo "serve this directory over HTTP (file:// cannot fetch .wasm), e.g.:"

@@ -20,8 +20,7 @@
 pulse fusion_strand(e: mut_ref Fusion, node: int, prop: int, from: float, to: float, dur_ms: int, easing: int) {
     // Invalid node (e.g. a scene without the animated widget):
     // ignore instead of crashing in fusion_tick on apply.
-    if node < 0 { return }
-    if node >= e.kind.len() { return }
+    if fusion_node_valid(e, node) == 0 { return }
     e.anim_node.push(node)
     e.anim_prop.push(prop)
     e.anim_from.push(from)
@@ -44,8 +43,7 @@ pulse fusion_strand(e: mut_ref Fusion, node: int, prop: int, from: float, to: fl
 // Settles (snaps to `to`, stops counting as active) when both
 // displacement and velocity are tiny.
 pulse fusion_spring(e: mut_ref Fusion, node: int, prop: int, from: float, to: float, stiffness: float, damping: float) {
-    if node < 0 { return }
-    if node >= e.kind.len() { return }
+    if fusion_node_valid(e, node) == 0 { return }
     e.anim_node.push(node)
     e.anim_prop.push(prop)
     e.anim_from.push(from)
@@ -62,8 +60,7 @@ pulse fusion_spring(e: mut_ref Fusion, node: int, prop: int, from: float, to: fl
 
 pulse fusion_apply_anim(e: mut_ref Fusion, i: int, value: float) {
     atom node = e.anim_node[i]
-    if node < 0 { return }
-    if node >= e.kind.len() { return }
+    if fusion_node_valid(e, node) == 0 { return }
     if e.anim_prop[i] == FUSION_PROP_ALPHA {
         e.alpha[node] = fusion_clamp(cast(value * 255.0 + 0.5, int), 0, 255)
     }
@@ -119,7 +116,11 @@ pulse fusion_ease(easing: int, t: float) -> float {
 
 // Advance the clock; returns how many strands are still running.
 pulse fusion_tick(e: mut_ref Fusion, now_ms: int) -> int {
+    atom prev_ms = e.now_ms
     e.now_ms = now_ms
+    // Scroll fling momentum + overscroll spring ride the same
+    // injected clock (P1-2); dt clamped inside scroll_tick.
+    shadow scroll_active = fusion_scroll_tick(e, now_ms - prev_ms)
     // Toast expiry rides the same frame tick.
     if e.toast_until_ms > 0 {
         if now_ms >= e.toast_until_ms {
@@ -136,6 +137,7 @@ pulse fusion_tick(e: mut_ref Fusion, now_ms: int) -> int {
                             tj += 1
                         }
                         e.overlay_stack = rest
+                        fusion_dispose(e, oid)
                         ti = e.overlay_stack.len()
                     }
                 }
@@ -185,5 +187,5 @@ pulse fusion_tick(e: mut_ref Fusion, now_ms: int) -> int {
         }
         }
     }
-    return active
+    return active + scroll_active
 }

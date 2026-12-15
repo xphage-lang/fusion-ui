@@ -28,6 +28,7 @@
 // Focusable = interactive: Trigger, text field, toggle, slider.
 // Vision/image/spacer/containers never take focus or hits.
 pulse fusion_is_focusable(e: ref Fusion, id: int) -> int {
+    if fusion_node_valid(e, id) == 0 { return 0 }
     if e.disabled[id] == 1 { return 0 }
     if e.kind[id] == FUSION_TRIGGER { return 1 }
     if e.kind[id] == FUSION_TEXT_FIELD { return 1 }
@@ -37,6 +38,7 @@ pulse fusion_is_focusable(e: ref Fusion, id: int) -> int {
     if e.kind[id] == FUSION_RADIO { return 1 }
     if e.kind[id] == FUSION_CHIP { return 1 }
     if e.kind[id] == FUSION_LAZY_LIST { return 1 }
+    if e.kind[id] == FUSION_SPLIT { return 1 }
     return 0
 }
 
@@ -44,7 +46,9 @@ pulse fusion_is_focusable(e: ref Fusion, id: int) -> int {
 // checkbox/chip flip, radio selects within its group, lazy list
 // emits the selected row. Returns 1 when handled.
 pulse fusion_activate(e: mut_ref Fusion, id: int) -> int {
+    if fusion_node_valid(e, id) == 0 { return 0 }
     if e.disabled[id] == 1 { return 0 }
+    fusion_touch(e, id, 0, 1)
     if e.kind[id] == FUSION_TRIGGER {
         fusion_emit(e, id)
         return 1
@@ -137,6 +141,7 @@ pulse fusion_local_point(e: ref Fusion, id: int, px: int, py: int, out: mut_ref 
 // through its accumulated transform before the box test, so a
 // rotated/scaled widget is hit exactly where it is painted.
 pulse fusion_hit(e: ref Fusion, id: int, px: int, py: int, dx: int, dy: int, xf: Vec<float>) -> int {
+    if fusion_node_valid(e, id) == 0 { return -1 }
     atom nx = e.x[id] + dx + e.offset_x[id]
     atom ny = e.y[id] + dy + e.offset_y[id]
     atom total = fusion_xf_compose(xf, fusion_node_xf(e, id, nx, ny))
@@ -210,6 +215,7 @@ pulse fusion_toggle_flip(e: mut_ref Fusion, id: int) -> int {
     } else {
         e.value_i[id] = 0
     }
+    fusion_touch(e, id, 0, 1)
     fusion_emit(e, id)
     return e.value_i[id]
 }
@@ -220,6 +226,7 @@ pulse fusion_slider_user_set(e: mut_ref Fusion, id: int, value: int) -> int {
     atom clamped = fusion_clamp(value, e.min_i[id], e.max_i[id])
     if clamped != e.value_i[id] {
         e.value_i[id] = clamped
+        fusion_touch(e, id, 0, 1)
         fusion_emit(e, id)
     }
     return e.value_i[id]
@@ -267,6 +274,266 @@ pulse fusion_slider_pointer(e: mut_ref Fusion, id: int, px: int, py: int) {
     fusion_slider_user_set(e, id, value)
 }
 
+// ============================================================ undo stack (P0-4)
+// Snapshot contract: before a mutation, record (text, caret) on
+// the node's undo stack and clear redo. Typing (tag 1) and
+// deleting (tag 2) coalesce within 800ms on the injected clock
+// so one Ctrl+Z undoes a word-ish run, not one byte; paste /
+// symbol inserts batch via fusion_undo_group_begin/end. Cap 50
+// entries per node+kind. Programmatic set (fusion_set_text_
+// field_value, IME whole-text sync from the shell editor) does
+// NOT record -- the shell editor owns its own history there;
+// Capsid records explicitly before format/symbol edits.
+atom FUSION_UNDO_MAX: int = 50
+
+pulse fusion_undo_depth(e: ref Fusion, id: int) -> int {
+    shadow n = 0
+    shadow i = 0
+    while i < e.undo_owner.len() {
+        if e.undo_owner[i] == id {
+            if e.undo_kind[i] == 0 { n += 1 }
+        }
+        i += 1
+    }
+    return n
+}
+
+pulse fusion_redo_depth(e: ref Fusion, id: int) -> int {
+    shadow n = 0
+    shadow i = 0
+    while i < e.undo_owner.len() {
+        if e.undo_owner[i] == id {
+            if e.undo_kind[i] == 1 { n += 1 }
+        }
+        i += 1
+    }
+    return n
+}
+
+pulse fusion_undo_trim(e: mut_ref Fusion, id: int, kind: int) {
+    shadow entry_count = 0
+    shadow i = 0
+    while i < e.undo_owner.len() {
+        if e.undo_owner[i] == id {
+            if e.undo_kind[i] == kind { entry_count += 1 }
+        }
+        i += 1
+    }
+    while entry_count > FUSION_UNDO_MAX {
+        shadow drop = -1
+        shadow j = 0
+        while j < e.undo_owner.len() {
+            if drop < 0 {
+                if e.undo_owner[j] == id {
+                    if e.undo_kind[j] == kind { drop = j }
+                }
+            }
+            j += 1
+        }
+        if drop < 0 { return }
+        shadow o: Vec<int> = spawn Vec<int> { }
+        shadow k: Vec<int> = spawn Vec<int> { }
+        shadow t: Vec<str> = spawn Vec<str> { }
+        shadow c: Vec<int> = spawn Vec<int> { }
+        shadow m: Vec<int> = spawn Vec<int> { }
+        shadow g: Vec<int> = spawn Vec<int> { }
+        shadow q = 0
+        while q < e.undo_owner.len() {
+            if q != drop {
+                o.push(e.undo_owner[q])
+                k.push(e.undo_kind[q])
+                t.push(e.undo_text[q])
+                c.push(e.undo_caret[q])
+                m.push(e.undo_time[q])
+                g.push(e.undo_tag[q])
+            }
+            q += 1
+        }
+        e.undo_owner = o
+        e.undo_kind = k
+        e.undo_text = t
+        e.undo_caret = c
+        e.undo_time = m
+        e.undo_tag = g
+        entry_count = entry_count - 1
+    }
+}
+
+pulse fusion_undo_clear_kind(e: mut_ref Fusion, id: int, kind: int) {
+    shadow o: Vec<int> = spawn Vec<int> { }
+    shadow k: Vec<int> = spawn Vec<int> { }
+    shadow t: Vec<str> = spawn Vec<str> { }
+    shadow c: Vec<int> = spawn Vec<int> { }
+    shadow m: Vec<int> = spawn Vec<int> { }
+    shadow g: Vec<int> = spawn Vec<int> { }
+    shadow i = 0
+    while i < e.undo_owner.len() {
+        shadow keep = 1
+        if e.undo_owner[i] == id {
+            if e.undo_kind[i] == kind { keep = 0 }
+        }
+        if keep == 1 {
+            o.push(e.undo_owner[i])
+            k.push(e.undo_kind[i])
+            t.push(e.undo_text[i])
+            c.push(e.undo_caret[i])
+            m.push(e.undo_time[i])
+            g.push(e.undo_tag[i])
+        }
+        i += 1
+    }
+    e.undo_owner = o
+    e.undo_kind = k
+    e.undo_text = t
+    e.undo_caret = c
+    e.undo_time = m
+    e.undo_tag = g
+}
+
+// Record the pre-edit state. tag: 1 typing, 2 deleting, 3 other.
+pulse fusion_undo_record(e: mut_ref Fusion, id: int, tag: int) {
+    if e.undo_suppress == 1 { return }
+    if e.undo_group > 0 {
+        // Inside a group only the first record counts; the group
+        // opener already recorded with tag 3.
+        return
+    }
+    if tag == 1 {
+        if e.undo_owner.len() > 0 {
+            atom last = e.undo_owner.len() - 1
+            if e.undo_owner[last] == id {
+                if e.undo_kind[last] == 0 {
+                    if e.undo_tag[last] == 1 {
+                        if e.now_ms - e.undo_time[last] < 800 {
+                            if e.now_ms >= e.undo_time[last] { return }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if tag == 2 {
+        if e.undo_owner.len() > 0 {
+            atom last2 = e.undo_owner.len() - 1
+            if e.undo_owner[last2] == id {
+                if e.undo_kind[last2] == 0 {
+                    if e.undo_tag[last2] == 2 {
+                        if e.now_ms - e.undo_time[last2] < 800 {
+                            if e.now_ms >= e.undo_time[last2] { return }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    e.undo_owner.push(id)
+    e.undo_kind.push(0)
+    e.undo_text.push(e.text[id])
+    e.undo_caret.push(e.caret[id])
+    e.undo_time.push(e.now_ms)
+    e.undo_tag.push(tag)
+    fusion_undo_clear_kind(e, id, 1)
+    fusion_undo_trim(e, id, 0)
+}
+
+pulse fusion_undo_group_begin(e: mut_ref Fusion, id: int) {
+    if e.undo_group == 0 {
+        if e.undo_suppress == 0 {
+            e.undo_owner.push(id)
+            e.undo_kind.push(0)
+            e.undo_text.push(e.text[id])
+            e.undo_caret.push(e.caret[id])
+            e.undo_time.push(e.now_ms)
+            e.undo_tag.push(3)
+            fusion_undo_clear_kind(e, id, 1)
+            fusion_undo_trim(e, id, 0)
+        }
+    }
+    e.undo_group = e.undo_group + 1
+}
+
+pulse fusion_undo_group_end(e: mut_ref Fusion) {
+    if e.undo_group > 0 { e.undo_group = e.undo_group - 1 }
+}
+
+pulse fusion_undo_apply(e: mut_ref Fusion, id: int, from_kind: int, to_kind: int) -> int {
+    shadow idx = -1
+    shadow i = 0
+    while i < e.undo_owner.len() {
+        if e.undo_owner[i] == id {
+            if e.undo_kind[i] == from_kind { idx = i }
+        }
+        i += 1
+    }
+    if idx < 0 { return 0 }
+    atom saved_text = e.undo_text[idx]
+    atom saved_caret = e.undo_caret[idx]
+    // Current state goes on the opposite stack, then drop idx.
+    e.undo_owner.push(id)
+    e.undo_kind.push(to_kind)
+    e.undo_text.push(e.text[id])
+    e.undo_caret.push(e.caret[id])
+    e.undo_time.push(e.now_ms)
+    e.undo_tag.push(3)
+    shadow o: Vec<int> = spawn Vec<int> { }
+    shadow k: Vec<int> = spawn Vec<int> { }
+    shadow t: Vec<str> = spawn Vec<str> { }
+    shadow c: Vec<int> = spawn Vec<int> { }
+    shadow m: Vec<int> = spawn Vec<int> { }
+    shadow g: Vec<int> = spawn Vec<int> { }
+    shadow q = 0
+    while q < e.undo_owner.len() {
+        if q != idx {
+            o.push(e.undo_owner[q])
+            k.push(e.undo_kind[q])
+            t.push(e.undo_text[q])
+            c.push(e.undo_caret[q])
+            m.push(e.undo_time[q])
+            g.push(e.undo_tag[q])
+        }
+        q += 1
+    }
+    e.undo_owner = o
+    e.undo_kind = k
+    e.undo_text = t
+    e.undo_caret = c
+    e.undo_time = m
+    e.undo_tag = g
+    e.undo_suppress = 1
+    e.text[id] = saved_text
+    e.caret[id] = fusion_clamp(saved_caret, 0, saved_text.len())
+    e.sel_anchor[id] = -1
+    fusion_text_field_ensure_caret(e, id)
+    e.undo_suppress = 0
+    fusion_touch(e, id, 1, 1)
+    return 1
+}
+
+pulse fusion_undo(e: mut_ref Fusion, id: int) -> int {
+    return fusion_undo_apply(e, id, 0, 1)
+}
+
+pulse fusion_redo(e: mut_ref Fusion, id: int) -> int {
+    return fusion_undo_apply(e, id, 1, 0)
+}
+
+// Cluster-aware caret steps (Bangla conjunct = one step).
+pulse fusion_caret_prev(text: str, caret: int) -> int {
+    if caret <= 0 { return 0 }
+    shadow i = 0
+    shadow prev = 0
+    while i < caret {
+        prev = i
+        i = fusion_cluster_end(text, i)
+    }
+    return prev
+}
+
+pulse fusion_caret_next(text: str, caret: int) -> int {
+    if caret >= text.len() { return text.len() }
+    return fusion_cluster_end(text, caret)
+}
+
 // Keep the caret inside the visible inner width by adjusting the
 // horizontal scroll (pixels). No-op before first layout (w == 0).
 pulse fusion_text_field_ensure_caret(e: mut_ref Fusion, id: int) {
@@ -274,7 +541,7 @@ pulse fusion_text_field_ensure_caret(e: mut_ref Fusion, id: int) {
     e.caret[id] = fusion_clamp(e.caret[id], 0, e.text[id].len())
     if e.w[id] <= 0 { return }
     atom cw = fusion_max(FUSION_FONT_W * fusion_effective_font_milli(e, id) / 1000, 1)
-    shadow inner = e.w[id] - e.pad_x[id] * 2
+    shadow inner = e.w[id] - e.pad_x[id] * 2 - fusion_editor_gutter_w(e, id)
     if inner < cw { inner = cw }
     shadow caret_px = fusion_text_width_prefix_node(e, id, e.text[id], e.caret[id])
     shadow max_scroll = fusion_text_width_node(e, id, e.text[id]) - inner + 2
@@ -311,6 +578,60 @@ pulse fusion_text_field_ensure_caret(e: mut_ref Fusion, id: int) {
     if max_scroll < 0 { max_scroll = 0 }
     if e.text_scroll[id] > max_scroll { e.text_scroll[id] = max_scroll }
     if e.text_scroll[id] < 0 { e.text_scroll[id] = 0 }
+    if e.editor_mode[id] == FUSION_EDITOR_RICH {
+        // Vertical follow: scroll_y is the editor's line scroll
+        // (px); keep the caret line inside the visible window.
+        atom line_h = fusion_editor_line_h(e, id)
+        atom caret_line = fusion_editor_caret_line(e.text[id], e.caret[id])
+        atom visible = fusion_editor_visible_lines(e, id)
+        shadow first = e.scroll_y[id] / fusion_max(line_h, 1)
+        // Follow the caret only when a caret-moving op asked
+        // (editor_follow): layout re-clamps call ensure_caret
+        // every frame and must not yank a user-scrolled editor
+        // back to the caret line.
+        if e.editor_follow[id] == 1 {
+            if caret_line < first { first = caret_line }
+            if caret_line >= first + visible {
+                first = caret_line - visible + 1
+            }
+            e.editor_follow[id] = 0
+        }
+        atom total = fusion_editor_line_count(e.text[id])
+        shadow max_first = total - visible
+        if max_first < 0 { max_first = 0 }
+        if first > max_first { first = max_first }
+        if first < 0 { first = 0 }
+        e.scroll_y[id] = first * line_h
+        e.editor_first_line[id] = first
+        e.editor_lines_total[id] = total
+        e.content_h[id] = total * line_h + 20
+    }
+}
+
+// Scroll an editor by dy px (drag / wheel / a11y), clamped to
+// the document; returns the new scroll_y.
+pulse fusion_editor_scroll_by(e: mut_ref Fusion, id: int, dy: int) -> int {
+    atom line_h = fusion_editor_line_h(e, id)
+    atom total = fusion_editor_line_count(e.text[id])
+    atom visible = fusion_editor_visible_lines(e, id)
+    shadow max_first = total - visible
+    if max_first < 0 { max_first = 0 }
+    shadow first = (e.scroll_y[id] + dy) / fusion_max(line_h, 1)
+    if e.scroll_y[id] + dy < 0 { first = 0 }
+    first = fusion_clamp(first, 0, max_first)
+    e.scroll_y[id] = first * line_h
+    e.editor_first_line[id] = first
+    e.editor_lines_total[id] = total
+    e.content_h[id] = total * line_h + 20
+    e.editor_follow[id] = 0
+    fusion_touch(e, id, 0, 1)
+    return e.scroll_y[id]
+}
+
+// Reveal the caret line (after a programmatic caret move).
+pulse fusion_editor_reveal_caret(e: mut_ref Fusion, id: int) {
+    e.editor_follow[id] = 1
+    fusion_text_field_ensure_caret(e, id)
 }
 
 // Selection range [lo, hi) or empty when no selection.
@@ -348,6 +669,7 @@ pulse fusion_delete_selection(e: mut_ref Fusion, id: int) -> int {
     range.push(0)
     fusion_selection_range(e, id, range)
     if range[0] == range[1] { return 0 }
+    fusion_undo_record(e, id, 3)
     shadow out = ""
     shadow i = 0
     while i < e.text[id].len() {
@@ -363,6 +685,7 @@ pulse fusion_delete_selection(e: mut_ref Fusion, id: int) -> int {
     e.caret[id] = range[0]
     e.sel_anchor[id] = -1
     fusion_text_field_ensure_caret(e, id)
+    fusion_touch(e, id, 1, 1)
     return 1
 }
 
@@ -393,6 +716,31 @@ pulse fusion_kb_accepts(e: ref Fusion, id: int, code: int) -> int {
 // Insert one printable ASCII byte at the caret.
 pulse fusion_text_field_insert(e: mut_ref Fusion, id: int, code: int) {
     if fusion_kb_accepts(e, id, code) == 0 { return }
+    e.editor_follow[id] = 1
+    if e.sel_anchor[id] >= 0 {
+        if e.sel_anchor[id] != e.caret[id] {
+            fusion_undo_group_begin(e, id)
+            fusion_delete_selection(e, id)
+            shadow out0 = ""
+            shadow i0 = 0
+            while i0 < e.caret[id] {
+                out0 += fusion_byte_str(cast(e.text[id].byte_at(i0), int))
+                i0 += 1
+            }
+            out0 += fusion_byte_str(code)
+            while i0 < e.text[id].len() {
+                out0 += fusion_byte_str(cast(e.text[id].byte_at(i0), int))
+                i0 += 1
+            }
+            e.text[id] = out0
+            e.caret[id] = e.caret[id] + 1
+            fusion_undo_group_end(e)
+            fusion_text_field_ensure_caret(e, id)
+            fusion_touch(e, id, 1, 1)
+            return
+        }
+    }
+    fusion_undo_record(e, id, 1)
     fusion_delete_selection(e, id)
     shadow out = ""
     shadow i = 0
@@ -408,10 +756,13 @@ pulse fusion_text_field_insert(e: mut_ref Fusion, id: int, code: int) {
     e.text[id] = out
     e.caret[id] = e.caret[id] + 1
     fusion_text_field_ensure_caret(e, id)
+    fusion_touch(e, id, 1, 1)
 }
 
 // Delete the byte at index (caller guarantees it exists).
 pulse fusion_text_field_delete(e: mut_ref Fusion, id: int, index: int) {
+    e.editor_follow[id] = 1
+    fusion_undo_record(e, id, 2)
     shadow out = ""
     shadow i = 0
     while i < e.text[id].len() {
@@ -422,15 +773,49 @@ pulse fusion_text_field_delete(e: mut_ref Fusion, id: int, index: int) {
     }
     e.text[id] = out
     fusion_text_field_ensure_caret(e, id)
+    fusion_touch(e, id, 1, 1)
 }
 
 // Click in a field places the caret at the nearest character edge.
 pulse fusion_text_field_pointer(e: mut_ref Fusion, id: int, px: int, py: int) {
+    e.editor_follow[id] = 1
     shadow pt: Vec<float> = spawn Vec<float> { }
     pt.push(cast(px, float))
     pt.push(cast(py, float))
     if fusion_local_point(e, id, px, py, pt) == 1 {
         px = fusion_floor_int(pt[0] + 0.5)
+    }
+    if e.editor_mode[id] == FUSION_EDITOR_RICH {
+        // Line-aware placement: py picks the visible line (first
+        // line from scroll_y), px walks that line's clusters by
+        // measured advance past the gutter.
+        atom line_h = fusion_editor_line_h(e, id)
+        shadow first = e.scroll_y[id] / fusion_max(line_h, 1)
+        shadow line = first + (py - (fusion_abs_y(e, id) + 10)) / fusion_max(line_h, 1)
+        if py < fusion_abs_y(e, id) + 10 { line = first }
+        atom total = fusion_editor_line_count(e.text[id])
+        line = fusion_clamp(line, 0, total - 1)
+        atom ls = fusion_editor_line_start(e.text[id], line)
+        shadow le = ls
+        while le < e.text[id].len() {
+            if cast(e.text[id].byte_at(le), int) == 10 { break }
+            le += 1
+        }
+        atom rel2 = px - (fusion_abs_x(e, id) + e.pad_x[id] +
+            fusion_editor_gutter_w(e, id)) + e.text_scroll[id]
+        shadow bi = ls
+        shadow acc2 = 0
+        while bi < le {
+            shadow step2 = fusion_cluster_step_node(e, id, e.text[id], bi)
+            if acc2 + step2 / 2 > rel2 { break }
+            acc2 = acc2 + step2
+            bi = fusion_cluster_end(e.text[id], bi)
+        }
+        e.caret[id] = fusion_clamp(bi, ls, le)
+        e.sel_anchor[id] = -1
+        fusion_text_field_ensure_caret(e, id)
+        fusion_touch(e, id, 0, 1)
+        return
     }
     atom rel = px - (fusion_abs_x(e, id) + e.pad_x[id]) + e.text_scroll[id]
     // rel is px from text start; caret is a byte index. Walk
@@ -446,6 +831,7 @@ pulse fusion_text_field_pointer(e: mut_ref Fusion, id: int, px: int, py: int) {
     }
     e.caret[id] = fusion_clamp(byte_i, 0, e.text[id].len())
     fusion_text_field_ensure_caret(e, id)
+    fusion_touch(e, id, 0, 1)
 }
 
 // 1 while id should paint its pressed state: tracked press that
@@ -501,6 +887,7 @@ pulse fusion_scroll_hit(e: ref Fusion, id: int, px: int, py: int, dx: int, dy: i
         if hit != -1 { return hit }
     }
     if e.kind[id] == FUSION_SCROLL { return id }
+    if e.kind[id] == FUSION_LAZY_LIST { return id }
     return -1
 }
 
@@ -515,15 +902,255 @@ pulse fusion_scroll_at(e: ref Fusion, px: int, py: int) -> int {
     return fusion_scroll_hit(e, e.root, px, py, 0, 0, fusion_xf_identity())
 }
 
-// Scroll the press's scrollable node by dy (content follows the
-// finger), clamped to its content. Lazy lists and Scroll
-// containers share scroll_y/content_h, so one path serves both.
-pulse fusion_press_scroll_by(e: mut_ref Fusion, dy: int) {
-    if e.press_scroll < 0 { return }
-    shadow max_scroll = e.content_h[e.press_scroll] - e.h[e.press_scroll]
+// ============================================================ scroll physics
+// P0-1 remainder + P1-2: fling velocity from touch history,
+// momentum/deceleration on the injected clock, rubber-band
+// overscroll (visual only; scroll_y stays clamped), nested
+// scroll handoff (inner consumes until its edge, remainder
+// goes to the parent), and scrollbar drag. The touch-slop
+// accidental-click fix is unchanged: entering scroll cancels
+// activation, release after scroll never activates.
+
+pulse fusion_gesture_state(e: ref Fusion) -> int {
+    return e.gesture_state
+}
+
+pulse fusion_pointer_count(e: ref Fusion) -> int {
+    shadow n = 0
+    while n < e.ptr_id.len() { n = n + 1 }
+    return n
+}
+
+pulse fusion_scroll_max(e: ref Fusion, id: int) -> int {
+    shadow max_scroll = e.content_h[id] - e.h[id]
     if max_scroll < 0 { max_scroll = 0 }
-    e.scroll_y[e.press_scroll] = fusion_clamp(
-        e.scroll_y[e.press_scroll] + dy, 0, max_scroll)
+    return max_scroll
+}
+
+// Apply dy to ONE scrollable node, clamped; returns the
+// consumed part (signed, same sign as dy). Editor nodes snap
+// to whole lines like the drag path always did.
+pulse fusion_scroll_apply(e: mut_ref Fusion, id: int, dy: int) -> int {
+    if fusion_node_valid(e, id) == 0 { return 0 }
+    atom before = e.scroll_y[id]
+    atom max_scroll = fusion_scroll_max(e, id)
+    e.scroll_y[id] = fusion_clamp(before + dy, 0, max_scroll)
+    if e.editor_mode[id] == FUSION_EDITOR_RICH {
+        atom elh = fusion_editor_line_h(e, id)
+        e.scroll_y[id] =
+            (e.scroll_y[id] / fusion_max(elh, 1)) * elh
+        e.editor_first_line[id] =
+            e.scroll_y[id] / fusion_max(elh, 1)
+    }
+    if e.scroll_y[id] != before { fusion_touch(e, id, 1, 1) }
+    return e.scroll_y[id] - before
+}
+
+pulse fusion_scroll_velocity(e: ref Fusion, id: int) -> int {
+    if fusion_node_valid(e, id) == 0 { return 0 }
+    return e.scroll_vel[id]
+}
+
+pulse fusion_overscroll(e: ref Fusion, id: int) -> int {
+    if fusion_node_valid(e, id) == 0 { return 0 }
+    return e.overscroll[id]
+}
+
+// Touch-history sample for fling velocity; pruned to 120ms.
+pulse fusion_hist_record(e: mut_ref Fusion, py: int) {
+    e.hist_t.push(e.now_ms)
+    e.hist_y.push(py)
+    shadow keep_t: Vec<int> = spawn Vec<int> { }
+    shadow keep_y: Vec<int> = spawn Vec<int> { }
+    shadow i = 0
+    while i < e.hist_t.len() {
+        if e.now_ms - e.hist_t[i] <= 120 {
+            keep_t.push(e.hist_t[i])
+            keep_y.push(e.hist_y[i])
+        }
+        i += 1
+    }
+    e.hist_t = keep_t
+    e.hist_y = keep_y
+}
+
+// Release velocity in scroll px/s (+ = content scrolling up,
+// finger moving up). 0 when the history is too short/stale --
+// a slow drag-and-hold must not fling.
+pulse fusion_fling_velocity(e: ref Fusion) -> int {
+    shadow n = 0
+    while n < e.hist_t.len() { n = n + 1 }
+    if n < 2 { return 0 }
+    atom dt = e.hist_t[n - 1] - e.hist_t[0]
+    if dt < 16 { return 0 }
+    if e.now_ms - e.hist_t[n - 1] > 80 { return 0 }
+    atom dy = e.hist_y[n - 1] - e.hist_y[0]
+    return (0 - dy) * 1000 / dt
+}
+
+// Scroll the press gesture by dy through the nested chain:
+// innermost scrollable consumes first, remainder hands off
+// outward, final remainder rubber-bands the innermost node
+// (damped 1/2, capped 72px). Reversing first unwinds any
+// overscroll 1:1 so content stays under the finger.
+pulse fusion_press_scroll_by(e: mut_ref Fusion, dy: int) -> int {
+    if e.press_scroll < 0 { return 0 }
+    shadow rest = dy
+    atom inner = e.press_scroll
+    if e.overscroll[inner] > 0 {
+        if rest > 0 {
+            shadow unwind = rest
+            if unwind > e.overscroll[inner] {
+                unwind = e.overscroll[inner]
+            }
+            e.overscroll[inner] = e.overscroll[inner] - unwind
+            rest = rest - unwind
+            fusion_touch(e, inner, 1, 1)
+        }
+    }
+    if e.overscroll[inner] < 0 {
+        if rest < 0 {
+            shadow unwind2 = 0 - rest
+            if unwind2 > 0 - e.overscroll[inner] {
+                unwind2 = 0 - e.overscroll[inner]
+            }
+            e.overscroll[inner] = e.overscroll[inner] + unwind2
+            rest = rest + unwind2
+            fusion_touch(e, inner, 1, 1)
+        }
+    }
+    shadow i = 0
+    while i < e.press_chain.len() {
+        if rest == 0 { i = e.press_chain.len() }
+        else {
+            atom used = fusion_scroll_apply(e, e.press_chain[i], rest)
+            rest = rest - used
+            i += 1
+        }
+    }
+    if rest != 0 {
+        shadow band = (0 - rest) / 2
+        if band == 0 {
+            if rest > 0 { band = -1 } else { band = 1 }
+        }
+        e.overscroll[inner] = fusion_clamp(
+            e.overscroll[inner] + band, -72, 72)
+        fusion_touch(e, inner, 1, 1)
+    }
+    return dy - rest
+}
+
+// Start a fling on the first chain node with room to move in
+// the velocity direction (nested handoff for momentum too),
+// else the innermost (it will bounce into overscroll).
+pulse fusion_fling_start(e: mut_ref Fusion, vel: int) -> int {
+    if e.press_scroll < 0 { return 0 }
+    shadow target = e.press_scroll
+    shadow i = 0
+    while i < e.press_chain.len() {
+        atom node = e.press_chain[i]
+        shadow room = 0
+        if vel > 0 {
+            if e.scroll_y[node] < fusion_scroll_max(e, node) {
+                room = 1
+            }
+        }
+        if vel < 0 {
+            if e.scroll_y[node] > 0 { room = 1 }
+        }
+        if room == 1 {
+            target = node
+            i = e.press_chain.len()
+        } else {
+            i += 1
+        }
+    }
+    e.scroll_vel[target] = fusion_clamp(vel, -6000, 6000)
+    return target
+}
+
+// Advance fling momentum + overscroll spring by dt_ms on the
+// injected clock (fusion_tick calls this every frame).
+// Deceleration is exponential (velocity *= 1 - 2.2*dt/1000,
+// the Android-ish fling curve shape); hitting an edge dumps
+// the remainder into overscroll and stops. Returns how many
+// nodes are still moving/overscrolled.
+pulse fusion_scroll_tick(e: mut_ref Fusion, dt_ms: int) -> int {
+    shadow dt = dt_ms
+    if dt < 0 { dt = 0 }
+    if dt > 50 { dt = 50 }
+    if dt == 0 { return 0 }
+    shadow active = 0
+    shadow i = 0
+    while i < e.kind.len() {
+        if e.alive[i] == 1 {
+            if e.scroll_vel[i] != 0 {
+                shadow delta = e.scroll_vel[i] * dt / 1000
+                if delta == 0 {
+                    if e.scroll_vel[i] > 0 { delta = 1 }
+                    else { delta = -1 }
+                }
+                atom used = fusion_scroll_apply(e, i, delta)
+                shadow decay = e.scroll_vel[i] -
+                    e.scroll_vel[i] * 22 * dt / 10000
+                if decay == e.scroll_vel[i] {
+                    // Integer decay must not stall above the
+                    // settle threshold.
+                    if decay > 0 { decay = decay - 1 }
+                    else { decay = decay + 1 }
+                }
+                e.scroll_vel[i] = decay
+                shadow speed = decay
+                if speed < 0 { speed = 0 - speed }
+                if used != delta {
+                    // Edge: remainder becomes overscroll glow.
+                    e.overscroll[i] = fusion_clamp(
+                        e.overscroll[i] - (delta - used) / 2,
+                        -72, 72)
+                    e.scroll_vel[i] = 0
+                    fusion_touch(e, i, 1, 1)
+                } elif speed < 40 {
+                    e.scroll_vel[i] = 0
+                }
+                if e.scroll_vel[i] != 0 { active = active + 1 }
+            }
+            if e.overscroll[i] != 0 {
+                if e.gesture_state != FUSION_GESTURE_SCROLL {
+                    shadow step = e.overscroll[i] * dt / 90
+                    if step == 0 {
+                        if e.overscroll[i] > 0 { step = 1 }
+                        else { step = -1 }
+                    }
+                    e.overscroll[i] = e.overscroll[i] - step
+                    fusion_touch(e, i, 1, 1)
+                }
+                if e.overscroll[i] != 0 { active = active + 1 }
+            }
+        }
+        i += 1
+    }
+    return active
+}
+
+// Scrollbar thumb geometry (out = x y w h, logical px).
+// Returns 0 when the node does not overflow (no scrollbar).
+pulse fusion_scrollbar_thumb(e: ref Fusion, id: int,
+        out: mut_ref Vec<int>) -> int {
+    if fusion_node_valid(e, id) == 0 { return 0 }
+    atom max_scroll = fusion_scroll_max(e, id)
+    if max_scroll <= 0 { return 0 }
+    if e.h[id] < 40 { return 0 }
+    shadow thumb_h = e.h[id] * e.h[id] / e.content_h[id]
+    if thumb_h < 28 { thumb_h = 28 }
+    if thumb_h > e.h[id] { thumb_h = e.h[id] }
+    atom travel = e.h[id] - thumb_h
+    atom thumb_y = fusion_abs_y(e, id) +
+        travel * e.scroll_y[id] / max_scroll
+    out[0] = fusion_abs_x(e, id) + e.w[id] - 8
+    out[1] = thumb_y
+    out[2] = 5
+    out[3] = thumb_h
+    return 1
 }
 
 pulse fusion_press_reset(e: mut_ref Fusion) {
@@ -531,10 +1158,177 @@ pulse fusion_press_reset(e: mut_ref Fusion) {
     e.press_cancelled = 0
     e.press_row = -1
     e.press_scroll = -1
+    e.press_chain = spawn Vec<int> { }
+    e.hist_t = spawn Vec<int> { }
+    e.hist_y = spawn Vec<int> { }
+    e.scrollbar_drag = -1
+    e.split_drag = -1
+    if e.gesture_state != FUSION_GESTURE_PINCH {
+        e.gesture_state = FUSION_GESTURE_NONE
+        e.gesture_target = -1
+    }
+}
+
+// Build the nested-scroll chain for a press: the scrollable
+// node itself (lazy/editor/scroll) then scrollable ancestors
+// innermost-first. press_scroll = innermost (overscroll/fling
+// home), press_chain = full handoff order.
+pulse fusion_press_chain_build(e: mut_ref Fusion, start: int) {
+    e.press_chain = spawn Vec<int> { }
+    shadow cur = start
+    while cur != -1 {
+        shadow scrollable = 0
+        if e.kind[cur] == FUSION_SCROLL { scrollable = 1 }
+        if e.kind[cur] == FUSION_LAZY_LIST { scrollable = 1 }
+        if e.editor_mode[cur] == FUSION_EDITOR_RICH {
+            scrollable = 1
+        }
+        if scrollable == 1 { e.press_chain.push(cur) }
+        cur = e.parent[cur]
+    }
+    if e.press_chain.len() > 0 {
+        e.press_scroll = e.press_chain[0]
+    }
+}
+
+// Split divider under the point (expanded 10px grab zone), or
+// -1. Recursive over the tree; later siblings win.
+pulse fusion_split_hit(e: ref Fusion, id: int, px: int, py: int) -> int {
+    if fusion_node_valid(e, id) == 0 { return -1 }
+    shadow found = -1
+    shadow child = e.first_child[id]
+    while child != -1 {
+        atom hit = fusion_split_hit(e, child, px, py)
+        if hit != -1 { found = hit }
+        child = e.next_sibling[child]
+    }
+    if found != -1 { return found }
+    if e.kind[id] != FUSION_SPLIT { return -1 }
+    atom nx = fusion_abs_x(e, id)
+    atom ny = fusion_abs_y(e, id)
+    atom divider = fusion_max(e.gap[id], 4)
+    if e.step_i[id] == FUSION_SPLIT_HORIZONTAL {
+        shadow usable = e.w[id] - divider
+        shadow first_size = usable * e.value_i[id] / 1000
+        if first_size < e.min_i[id] { first_size = e.min_i[id] }
+        if first_size > usable - e.max_i[id] {
+            first_size = usable - e.max_i[id]
+        }
+        atom dx0 = nx + first_size - 10
+        atom dx1 = nx + first_size + divider + 10
+        if px >= dx0 {
+            if px < dx1 {
+                if py >= ny {
+                    if py < ny + e.h[id] { return id }
+                }
+            }
+        }
+    } else {
+        shadow usable2 = e.h[id] - divider
+        shadow first2 = usable2 * e.value_i[id] / 1000
+        if first2 < e.min_i[id] { first2 = e.min_i[id] }
+        if first2 > usable2 - e.max_i[id] {
+            first2 = usable2 - e.max_i[id]
+        }
+        atom dy0 = ny + first2 - 10
+        atom dy1 = ny + first2 + divider + 10
+        if py >= dy0 {
+            if py < dy1 {
+                if px >= nx {
+                    if px < nx + e.w[id] { return id }
+                }
+            }
+        }
+    }
+    return -1
+}
+
+pulse fusion_split_at(e: ref Fusion, px: int, py: int) -> int {
+    atom top = fusion_overlay_top(e)
+    if top >= 0 {
+        atom hit = fusion_split_hit(e, top, px, py)
+        if hit != -1 { return hit }
+        if e.value_i[top] != FUSION_OVERLAY_TOAST { return -1 }
+    }
+    if e.root < 0 { return -1 }
+    return fusion_split_hit(e, e.root, px, py)
+}
+
+// Drag a split divider to a pointer position: ratio from the
+// position, pane min floors honoured by layout clamping and
+// by the ratio bounds computed here.
+pulse fusion_split_drag_to(e: mut_ref Fusion, id: int,
+        px: int, py: int) -> int {
+    if fusion_node_valid(e, id) == 0 { return 0 }
+    atom divider = fusion_max(e.gap[id], 4)
+    if e.step_i[id] == FUSION_SPLIT_HORIZONTAL {
+        shadow usable = e.w[id] - divider
+        if usable <= 0 { return e.value_i[id] }
+        shadow first_size = px - fusion_abs_x(e, id) - divider / 2
+        if first_size < e.min_i[id] { first_size = e.min_i[id] }
+        if first_size > usable - e.max_i[id] {
+            first_size = usable - e.max_i[id]
+        }
+        if first_size < 0 { first_size = 0 }
+        if first_size > usable { first_size = usable }
+        return fusion_split_set_ratio(e, id,
+            first_size * 1000 / usable)
+    }
+    shadow usable2 = e.h[id] - divider
+    if usable2 <= 0 { return e.value_i[id] }
+    shadow first2 = py - fusion_abs_y(e, id) - divider / 2
+    if first2 < e.min_i[id] { first2 = e.min_i[id] }
+    if first2 > usable2 - e.max_i[id] {
+        first2 = usable2 - e.max_i[id]
+    }
+    if first2 < 0 { first2 = 0 }
+    if first2 > usable2 { first2 = usable2 }
+    return fusion_split_set_ratio(e, id, first2 * 1000 / usable2)
 }
 
 pulse fusion_pointer_move(e: mut_ref Fusion, px: int, py: int) {
+    if e.gesture_state == FUSION_GESTURE_PINCH {
+        e.last_px = px
+        e.last_py = py
+        return
+    }
+    if e.split_drag >= 0 {
+        fusion_split_drag_to(e, e.split_drag, px, py)
+        e.last_px = px
+        e.last_py = py
+        return
+    }
+    if e.scrollbar_drag >= 0 {
+        atom sb = e.scrollbar_drag
+        shadow thumb: Vec<int> = spawn Vec<int> { }
+        thumb.push(0)
+        thumb.push(0)
+        thumb.push(0)
+        thumb.push(0)
+        if fusion_scrollbar_thumb(e, sb, thumb) == 1 {
+            atom travel = e.h[sb] - thumb[3]
+            if travel > 0 {
+                shadow top = py - e.scrollbar_grab -
+                    fusion_abs_y(e, sb)
+                if top < 0 { top = 0 }
+                if top > travel { top = travel }
+                e.scroll_y[sb] = top * fusion_scroll_max(e, sb) /
+                    travel
+                e.scroll_vel[sb] = 0
+                fusion_touch(e, sb, 1, 1)
+            }
+        }
+        e.last_px = px
+        e.last_py = py
+        return
+    }
+    if e.press_scroll >= 0 { fusion_hist_record(e, py) }
+    atom old_hover = e.hover
     e.hover = fusion_hit_root(e, px, py)
+    if old_hover != e.hover {
+        if old_hover >= 0 { fusion_touch(e, old_hover, 0, 1) }
+        if e.hover >= 0 { fusion_touch(e, e.hover, 0, 1) }
+    }
     if e.pressed >= 0 {
         if e.kind[e.pressed] == FUSION_LAZY_LIST {
             if e.drag_from >= 0 {
@@ -543,6 +1337,7 @@ pulse fusion_pointer_move(e: mut_ref Fusion, px: int, py: int) {
                 if row >= 0 {
                     if row < fusion_lazy_count(e, e.pressed) {
                         e.value_i[e.pressed] = row
+                        fusion_touch(e, e.pressed, 0, 1)
                     }
                 }
                 e.last_px = px
@@ -562,6 +1357,18 @@ pulse fusion_pointer_move(e: mut_ref Fusion, px: int, py: int) {
         }
     }
     if e.pressed >= 0 {
+        if e.editor_handle[e.pressed] >= 0 {
+            // Selection-handle drag: move the grabbed end to the
+            // pointer's cluster edge, keep the other end anchored.
+            atom hid = e.pressed
+            atom anchor = e.sel_anchor[hid]
+            fusion_text_field_pointer(e, hid, px, py)
+            e.sel_anchor[hid] = anchor
+            e.press_cancelled = 1
+            e.last_px = px
+            e.last_py = py
+            return
+        }
         if fusion_press_beyond_slop(e, px, py) == 1 {
             if e.press_cancelled == 0 {
                 // The tap just became a scroll/drag: cancel the
@@ -570,6 +1377,8 @@ pulse fusion_pointer_move(e: mut_ref Fusion, px: int, py: int) {
                 // the down point so content stays under the
                 // finger from here on.
                 e.press_cancelled = 1
+                e.gesture_state = FUSION_GESTURE_SCROLL
+                e.gesture_target = e.press_scroll
                 e.hover = -1
                 fusion_press_scroll_by(e, e.down_py - py)
             } else {
@@ -583,6 +1392,8 @@ pulse fusion_pointer_move(e: mut_ref Fusion, px: int, py: int) {
             if fusion_press_beyond_slop(e, px, py) == 1 {
                 if e.press_cancelled == 0 {
                     e.press_cancelled = 1
+                    e.gesture_state = FUSION_GESTURE_SCROLL
+                    e.gesture_target = e.press_scroll
                     e.hover = -1
                     fusion_press_scroll_by(e, e.down_py - py)
                 } else {
@@ -603,6 +1414,13 @@ pulse fusion_pointer_down(e: mut_ref Fusion, px: int, py: int) {
     e.press_cancelled = 0
     e.press_row = -1
     e.press_scroll = -1
+    e.press_chain = spawn Vec<int> { }
+    e.hist_t = spawn Vec<int> { }
+    e.hist_y = spawn Vec<int> { }
+    e.scrollbar_drag = -1
+    e.split_drag = -1
+    e.gesture_state = FUSION_GESTURE_POSSIBLE
+    e.gesture_target = -1
     if fusion_on_scrim(e, px, py) == 1 {
         atom top = fusion_overlay_top(e)
         if e.min_i[top] == 1 {
@@ -611,39 +1429,151 @@ pulse fusion_pointer_down(e: mut_ref Fusion, px: int, py: int) {
             return
         }
     }
-    e.pressed = fusion_hit_root(e, px, py)
-    e.focus_visible = 0
-    // Which node a drag would scroll: the lazy list itself, the
-    // nearest Scroll ancestor of the pressed widget, or the
-    // Scroll container under an empty-space press.
-    if e.pressed >= 0 {
-        if e.kind[e.pressed] == FUSION_LAZY_LIST {
-            e.press_scroll = e.pressed
-        } else {
-            shadow cur = e.parent[e.pressed]
-            while cur != -1 {
-                if e.kind[cur] == FUSION_SCROLL {
-                    e.press_scroll = cur
-                    cur = -1
+    // Split divider grab wins over pane widgets: the divider
+    // is chrome, dragging it must never activate a pane row.
+    atom split_hit = fusion_split_at(e, px, py)
+    if split_hit >= 0 {
+        e.split_drag = split_hit
+        e.pressed = split_hit
+        e.focus = split_hit
+        e.focus_visible = 0
+        e.press_cancelled = 1
+        e.gesture_state = FUSION_GESTURE_SPLIT
+        e.gesture_target = split_hit
+        fusion_touch(e, split_hit, 0, 1)
+        return
+    }
+    // Scrollbar grab: rightmost 16px of a scrollable node.
+    atom sb_hit = fusion_scroll_at(e, px, py)
+    if sb_hit >= 0 {
+        if px >= fusion_abs_x(e, sb_hit) + e.w[sb_hit] - 16 {
+            shadow thumb2: Vec<int> = spawn Vec<int> { }
+            thumb2.push(0)
+            thumb2.push(0)
+            thumb2.push(0)
+            thumb2.push(0)
+            if fusion_scrollbar_thumb(e, sb_hit, thumb2) == 1 {
+                e.scrollbar_drag = sb_hit
+                e.pressed = -1
+                e.press_cancelled = 1
+                e.gesture_state = FUSION_GESTURE_SCROLLBAR
+                e.gesture_target = sb_hit
+                e.scroll_vel[sb_hit] = 0
+                if py >= thumb2[1] {
+                    if py < thumb2[1] + thumb2[3] {
+                        e.scrollbar_grab = py - thumb2[1]
+                    } else {
+                        e.scrollbar_grab = thumb2[3] / 2
+                    }
                 } else {
-                    cur = e.parent[cur]
+                    e.scrollbar_grab = thumb2[3] / 2
                 }
+                // Jump so the thumb centres on a track tap.
+                fusion_pointer_move(e, px, py)
+                return
             }
         }
+    }
+    e.pressed = fusion_hit_root(e, px, py)
+    e.focus_visible = 0
+    // Which nodes a drag would scroll, innermost first: the
+    // lazy list / rich editor itself, scrollable ancestors of
+    // the pressed widget, or the scrollable under an
+    // empty-space press -- with nested handoff outward.
+    if e.pressed >= 0 {
+        if e.editor_mode[e.pressed] == FUSION_EDITOR_RICH {
+            atom elh = fusion_editor_line_h(e, e.pressed)
+            e.content_h[e.pressed] =
+                fusion_editor_line_count(e.text[e.pressed]) * elh + 20
+        }
+        fusion_press_chain_build(e, e.pressed)
     } else {
-        e.press_scroll = fusion_scroll_at(e, px, py)
+        atom under = fusion_scroll_at(e, px, py)
+        if under >= 0 { fusion_press_chain_build(e, under) }
+    }
+    if e.press_scroll >= 0 {
+        // Touching a flinging list catches it (no jump).
+        e.scroll_vel[e.press_scroll] = 0
+        fusion_hist_record(e, py)
     }
     if e.pressed >= 0 {
+        if e.focus >= 0 {
+            if e.focus != e.pressed { fusion_touch(e, e.focus, 0, 1) }
+        }
         e.focus = e.pressed
+        fusion_touch(e, e.pressed, 0, 1)
         if e.kind[e.pressed] == FUSION_SLIDER {
             fusion_slider_pointer(e, e.pressed, px, py)
         }
         if e.kind[e.pressed] == FUSION_TEXT_FIELD {
+            e.editor_handle[e.pressed] = -1
+            if e.sel_anchor[e.pressed] >= 0 {
+                if e.sel_anchor[e.pressed] != e.caret[e.pressed] {
+                    // Grabbing within 24px of either selection
+                    // end (same line approx via caret geometry)
+                    // drags that handle instead of re-placing.
+                    shadow range2: Vec<int> = spawn Vec<int> { }
+                    range2.push(0)
+                    range2.push(0)
+                    fusion_selection_range(e, e.pressed, range2)
+                    atom gx = fusion_abs_x(e, e.pressed) + e.pad_x[e.pressed] +
+                        fusion_editor_gutter_w(e, e.pressed) - e.text_scroll[e.pressed]
+                    atom lo_line = fusion_editor_caret_line(e.text[e.pressed], range2[0])
+                    atom hi_line = fusion_editor_caret_line(e.text[e.pressed], range2[1])
+                    atom lo_ls = fusion_editor_line_start(e.text[e.pressed], lo_line)
+                    atom hi_ls = fusion_editor_line_start(e.text[e.pressed], hi_line)
+                    shadow lo_col = ""
+                    shadow lq = lo_ls
+                    while lq < range2[0] {
+                        lo_col += fusion_byte_str(cast(e.text[e.pressed].byte_at(lq), int))
+                        lq += 1
+                    }
+                    shadow hi_col = ""
+                    shadow hq = hi_ls
+                    while hq < range2[1] {
+                        hi_col += fusion_byte_str(cast(e.text[e.pressed].byte_at(hq), int))
+                        hq += 1
+                    }
+                    atom lo_x = gx + fusion_text_width_node(e, e.pressed, lo_col)
+                    atom hi_x = gx + fusion_text_width_node(e, e.pressed, hi_col)
+                    atom elh3 = fusion_editor_line_h(e, e.pressed)
+                    shadow first3 = e.scroll_y[e.pressed] / fusion_max(elh3, 1)
+                    atom lo_y = fusion_abs_y(e, e.pressed) + 10 + (lo_line - first3) * elh3
+                    atom hi_y = fusion_abs_y(e, e.pressed) + 10 + (hi_line - first3) * elh3
+                    shadow near_lo = 0
+                    shadow near_hi = 0
+                    if px >= lo_x - 24 {
+                        if px <= lo_x + 24 {
+                            if py >= lo_y - 12 {
+                                if py <= lo_y + elh3 + 12 { near_lo = 1 }
+                            }
+                        }
+                    }
+                    if px >= hi_x - 24 {
+                        if px <= hi_x + 24 {
+                            if py >= hi_y - 12 {
+                                if py <= hi_y + elh3 + 12 { near_hi = 1 }
+                            }
+                        }
+                    }
+                    if near_lo == 1 {
+                        e.editor_handle[e.pressed] = 0
+                        e.sel_anchor[e.pressed] = range2[1]
+                        e.caret[e.pressed] = range2[0]
+                    } elif near_hi == 1 {
+                        e.editor_handle[e.pressed] = 1
+                        e.sel_anchor[e.pressed] = range2[0]
+                        e.caret[e.pressed] = range2[1]
+                    }
+                }
+            }
             // Caret placement is immediate; the search-field
             // clear zone is NOT -- it fires on a clean tap
             // release (fusion_pointer_up), so a scroll drag
             // starting on the clear zone cannot wipe the query.
-            fusion_text_field_pointer(e, e.pressed, px, py)
+            if e.editor_handle[e.pressed] < 0 {
+                fusion_text_field_pointer(e, e.pressed, px, py)
+            }
         }
         if e.kind[e.pressed] == FUSION_LAZY_LIST {
             // Remember the row, select nothing yet: selection +
@@ -668,6 +1598,26 @@ pulse fusion_pointer_down(e: mut_ref Fusion, px: int, py: int) {
 }
 
 pulse fusion_pointer_up(e: mut_ref Fusion, px: int, py: int) {
+    if e.split_drag >= 0 {
+        fusion_split_drag_to(e, e.split_drag, px, py)
+        fusion_press_reset(e)
+        return
+    }
+    if e.scrollbar_drag >= 0 {
+        fusion_press_reset(e)
+        return
+    }
+    if e.gesture_state == FUSION_GESTURE_PINCH {
+        fusion_press_reset(e)
+        return
+    }
+    if e.pressed >= 0 {
+        if e.editor_handle[e.pressed] >= 0 {
+            e.editor_handle[e.pressed] = -1
+            fusion_press_reset(e)
+            return
+        }
+    }
     if e.drag_from >= 0 {
         if e.pressed >= 0 {
             if e.kind[e.pressed] == FUSION_LAZY_LIST {
@@ -690,6 +1640,9 @@ pulse fusion_pointer_up(e: mut_ref Fusion, px: int, py: int) {
             if e.kind[e.pressed] != FUSION_SLIDER {
                 if fusion_press_beyond_slop(e, px, py) == 1 {
                     e.press_cancelled = 1
+                    e.gesture_state = FUSION_GESTURE_SCROLL
+                    e.gesture_target = e.press_scroll
+                    fusion_hist_record(e, py)
                     fusion_press_scroll_by(e, e.down_py - py)
                 }
             }
@@ -697,7 +1650,15 @@ pulse fusion_pointer_up(e: mut_ref Fusion, px: int, py: int) {
     }
     if e.press_cancelled == 1 {
         // Scroll/drag gesture: never activate whatever option
-        // the finger started on or ended over.
+        // the finger started on or ended over. A fast release
+        // flings instead (velocity from touch history).
+        if e.gesture_state == FUSION_GESTURE_SCROLL {
+            fusion_hist_record(e, py)
+            atom vel = fusion_fling_velocity(e)
+            shadow speed = vel
+            if speed < 0 { speed = 0 - speed }
+            if speed >= 120 { fusion_fling_start(e, vel) }
+        }
         fusion_press_reset(e)
         return
     }
@@ -743,13 +1704,20 @@ pulse fusion_pointer_up(e: mut_ref Fusion, px: int, py: int) {
 // fusion_pointer_up -- a cancelled scroll used to fire the
 // option under the finger.
 pulse fusion_pointer_cancel(e: mut_ref Fusion) {
+    if e.pressed >= 0 { e.editor_handle[e.pressed] = -1 }
     e.drag_from = -1
     e.hover = -1
+    e.ptr_id = spawn Vec<int> { }
+    e.ptr_x = spawn Vec<int> { }
+    e.ptr_y = spawn Vec<int> { }
+    e.gesture_state = FUSION_GESTURE_NONE
+    e.gesture_target = -1
     fusion_press_reset(e)
 }
 
 // Focusable widgets in tree (document) order -- the Tab order.
 pulse fusion_collect_focusable(e: ref Fusion, id: int, out: mut_ref Vec<int>) {
+    if fusion_node_valid(e, id) == 0 { return }
     if fusion_is_focusable(e, id) == 1 { out.push(id) }
     shadow child = e.first_child[id]
     while child != -1 {
@@ -784,6 +1752,16 @@ pulse fusion_key(e: mut_ref Fusion, code: int) -> int {
     }
     if code == FUSION_KEY_SHIFT_TAB {
         return fusion_focus_step(e, -1)
+    }
+    // App shortcut chords (Ctrl+S save, Ctrl+P palette, ...):
+    // bound actions win over widget handling so they work while
+    // the editor field has focus. Unbound chords fall through
+    // to the field's own Ctrl+A/C/X/V/Z/Y handling.
+    atom sc = fusion_shortcut_action(e, code)
+    if sc >= 0 {
+        e.events.push(sc)
+        e.event_value = code
+        return 1
     }
     if e.focus < 0 { return 0 }
     atom kind = e.kind[e.focus]
@@ -828,6 +1806,29 @@ pulse fusion_key(e: mut_ref Fusion, code: int) -> int {
         }
         if code == FUSION_KEY_END {
             fusion_slider_user_set(e, e.focus, e.max_i[e.focus])
+            return 1
+        }
+        return 0
+    }
+    if kind == FUSION_SPLIT {
+        if code == FUSION_KEY_LEFT {
+            fusion_split_set_ratio(e, e.focus,
+                e.value_i[e.focus] - 25)
+            return 1
+        }
+        if code == FUSION_KEY_UP {
+            fusion_split_set_ratio(e, e.focus,
+                e.value_i[e.focus] - 25)
+            return 1
+        }
+        if code == FUSION_KEY_RIGHT {
+            fusion_split_set_ratio(e, e.focus,
+                e.value_i[e.focus] + 25)
+            return 1
+        }
+        if code == FUSION_KEY_DOWN {
+            fusion_split_set_ratio(e, e.focus,
+                e.value_i[e.focus] + 25)
             return 1
         }
         return 0
@@ -920,12 +1921,46 @@ pulse fusion_focus_step(e: mut_ref Fusion, dir: int) -> int {
     shadow next = idx + dir
     if next >= count { next = 0 }
     if next < 0 { next = count - 1 }
+    if e.focus >= 0 { fusion_touch(e, e.focus, 0, 1) }
     e.focus = items[next]
+    fusion_touch(e, e.focus, 0, 1)
     e.focus_visible = 1
     return 1
 }
 
+// Move the caret one line up/down keeping the byte column
+// (clamped to the target line, snapped to a cluster edge).
+pulse fusion_editor_caret_vertical(e: mut_ref Fusion, id: int, dir: int) {
+    atom line = fusion_editor_caret_line(e.text[id], e.caret[id])
+    atom ls = fusion_editor_line_start(e.text[id], line)
+    atom col = e.caret[id] - ls
+    atom total = fusion_editor_line_count(e.text[id])
+    shadow target = line + dir
+    if target < 0 { target = 0 }
+    if target >= total { target = total - 1 }
+    atom tls = fusion_editor_line_start(e.text[id], target)
+    shadow tle = tls
+    while tle < e.text[id].len() {
+        if cast(e.text[id].byte_at(tle), int) == 10 { break }
+        tle += 1
+    }
+    shadow pos = tls + col
+    if pos > tle { pos = tle }
+    // Snap back to a cluster boundary.
+    shadow i = tls
+    shadow prev = tls
+    while i < pos {
+        prev = i
+        i = fusion_cluster_end(e.text[id], i)
+    }
+    if i > pos { pos = prev }
+    e.caret[id] = pos
+    fusion_text_field_ensure_caret(e, id)
+    fusion_touch(e, id, 0, 1)
+}
+
 pulse fusion_text_field_key(e: mut_ref Fusion, id: int, code: int) -> int {
+    e.editor_follow[id] = 1
     // Ctrl+A/C/X/V (shells send control codes 1/3/24/22).
     if code == 1 {
         e.sel_anchor[id] = 0
@@ -947,65 +1982,265 @@ pulse fusion_text_field_key(e: mut_ref Fusion, id: int, code: int) -> int {
         return 1
     }
     if code == 22 {
+        // Paste as ONE undo entry; newline bytes insert only in
+        // multiline/editor fields, other bytes go through the
+        // same insert path (UTF-8 bytes preserved verbatim).
         atom paste = fusion_clipboard_get(e)
+        fusion_undo_group_begin(e, id)
+        if fusion_delete_selection(e, id) == 0 {
+            // group opener already recorded
+        }
         shadow pi = 0
         while pi < paste.len() {
-            fusion_text_field_insert(e, id, cast(paste.byte_at(pi), int))
+            atom pb = cast(paste.byte_at(pi), int)
+            if pb == 10 {
+                if e.multiline[id] == 1 {
+                    shadow outp = ""
+                    shadow qi = 0
+                    while qi < e.caret[id] {
+                        outp += fusion_byte_str(cast(e.text[id].byte_at(qi), int))
+                        qi += 1
+                    }
+                    outp += "\n"
+                    while qi < e.text[id].len() {
+                        outp += fusion_byte_str(cast(e.text[id].byte_at(qi), int))
+                        qi += 1
+                    }
+                    e.text[id] = outp
+                    e.caret[id] = e.caret[id] + 1
+                }
+            } elif pb >= 32 {
+                if pb <= 126 {
+                    fusion_text_field_insert(e, id, pb)
+                } elif pb >= 128 {
+                    // UTF-8 continuation/lead byte: insert raw.
+                    shadow outu = ""
+                    shadow ui = 0
+                    while ui < e.caret[id] {
+                        outu += fusion_byte_str(cast(e.text[id].byte_at(ui), int))
+                        ui += 1
+                    }
+                    outu += fusion_byte_str(pb)
+                    while ui < e.text[id].len() {
+                        outu += fusion_byte_str(cast(e.text[id].byte_at(ui), int))
+                        ui += 1
+                    }
+                    e.text[id] = outu
+                    e.caret[id] = e.caret[id] + 1
+                }
+            }
             pi += 1
         }
+        fusion_undo_group_end(e)
+        fusion_text_field_ensure_caret(e, id)
+        fusion_touch(e, id, 1, 1)
+        return 1
+    }
+    if code == FUSION_KEY_CTRL_Z {
+        fusion_undo(e, id)
+        return 1
+    }
+    if code == FUSION_KEY_CTRL_Y {
+        fusion_redo(e, id)
+        return 1
+    }
+    if code == FUSION_KEY_CTRL_HOME {
+        e.sel_anchor[id] = -1
+        e.caret[id] = 0
+        fusion_text_field_ensure_caret(e, id)
+        return 1
+    }
+    if code == FUSION_KEY_CTRL_END {
+        e.sel_anchor[id] = -1
+        e.caret[id] = e.text[id].len()
+        fusion_text_field_ensure_caret(e, id)
+        return 1
+    }
+    if code == FUSION_KEY_CTRL_LEFT {
+        e.sel_anchor[id] = -1
+        shadow p = e.caret[id]
+        while p > 0 {
+            if fusion_is_ident_byte(cast(e.text[id].byte_at(p - 1), int)) == 1 { break }
+            p = p - 1
+        }
+        while p > 0 {
+            if fusion_is_ident_byte(cast(e.text[id].byte_at(p - 1), int)) == 0 { break }
+            p = p - 1
+        }
+        e.caret[id] = p
+        fusion_text_field_ensure_caret(e, id)
+        return 1
+    }
+    if code == FUSION_KEY_CTRL_RIGHT {
+        e.sel_anchor[id] = -1
+        shadow p2 = e.caret[id]
+        while p2 < e.text[id].len() {
+            if fusion_is_ident_byte(cast(e.text[id].byte_at(p2), int)) == 0 { break }
+            p2 += 1
+        }
+        while p2 < e.text[id].len() {
+            if fusion_is_ident_byte(cast(e.text[id].byte_at(p2), int)) == 1 { break }
+            p2 += 1
+        }
+        e.caret[id] = p2
+        fusion_text_field_ensure_caret(e, id)
         return 1
     }
     if code == FUSION_KEY_SHIFT_LEFT {
         if e.sel_anchor[id] < 0 { e.sel_anchor[id] = e.caret[id] }
-        if e.caret[id] > 0 { e.caret[id] = e.caret[id] - 1 }
+        e.caret[id] = fusion_caret_prev(e.text[id], e.caret[id])
         fusion_text_field_ensure_caret(e, id)
         return 1
     }
     if code == FUSION_KEY_SHIFT_RIGHT {
         if e.sel_anchor[id] < 0 { e.sel_anchor[id] = e.caret[id] }
-        if e.caret[id] < e.text[id].len() { e.caret[id] = e.caret[id] + 1 }
+        e.caret[id] = fusion_caret_next(e.text[id], e.caret[id])
+        fusion_text_field_ensure_caret(e, id)
+        return 1
+    }
+    if code == FUSION_KEY_SHIFT_UP {
+        if e.sel_anchor[id] < 0 { e.sel_anchor[id] = e.caret[id] }
+        fusion_editor_caret_vertical(e, id, -1)
+        return 1
+    }
+    if code == FUSION_KEY_SHIFT_DOWN {
+        if e.sel_anchor[id] < 0 { e.sel_anchor[id] = e.caret[id] }
+        fusion_editor_caret_vertical(e, id, 1)
+        return 1
+    }
+    if code == FUSION_KEY_SHIFT_HOME {
+        if e.sel_anchor[id] < 0 { e.sel_anchor[id] = e.caret[id] }
+        e.caret[id] = fusion_editor_line_start(e.text[id],
+            fusion_editor_caret_line(e.text[id], e.caret[id]))
+        fusion_text_field_ensure_caret(e, id)
+        return 1
+    }
+    if code == FUSION_KEY_SHIFT_END {
+        if e.sel_anchor[id] < 0 { e.sel_anchor[id] = e.caret[id] }
+        shadow le2 = e.caret[id]
+        while le2 < e.text[id].len() {
+            if cast(e.text[id].byte_at(le2), int) == 10 { break }
+            le2 += 1
+        }
+        e.caret[id] = le2
         fusion_text_field_ensure_caret(e, id)
         return 1
     }
     if code == FUSION_KEY_BACKSPACE {
         if fusion_delete_selection(e, id) == 1 { return 1 }
         if e.caret[id] > 0 {
-            e.caret[id] = e.caret[id] - 1
-            fusion_text_field_delete(e, id, e.caret[id])
+            // Delete the whole cluster before the caret (a
+            // Bangla conjunct goes in one backspace, not byte
+            // by byte leaving broken UTF-8).
+            atom from = fusion_caret_prev(e.text[id], e.caret[id])
+            fusion_undo_group_begin(e, id)
+            shadow del_i = e.caret[id] - 1
+            while del_i >= from {
+                fusion_text_field_delete(e, id, del_i)
+                del_i = del_i - 1
+            }
+            fusion_undo_group_end(e)
+            e.caret[id] = from
+            fusion_text_field_ensure_caret(e, id)
         }
         return 1
     }
     if code == 127 {
+        if fusion_delete_selection(e, id) == 1 { return 1 }
         if e.caret[id] > 0 {
-            e.caret[id] = e.caret[id] - 1
-            fusion_text_field_delete(e, id, e.caret[id])
+            atom from2 = fusion_caret_prev(e.text[id], e.caret[id])
+            fusion_undo_group_begin(e, id)
+            shadow del_j = e.caret[id] - 1
+            while del_j >= from2 {
+                fusion_text_field_delete(e, id, del_j)
+                del_j = del_j - 1
+            }
+            fusion_undo_group_end(e)
+            e.caret[id] = from2
+            fusion_text_field_ensure_caret(e, id)
         }
         return 1
     }
     if code == FUSION_KEY_DELETE {
         if fusion_delete_selection(e, id) == 1 { return 1 }
         if e.caret[id] < e.text[id].len() {
-            fusion_text_field_delete(e, id, e.caret[id])
+            atom upto = fusion_caret_next(e.text[id], e.caret[id])
+            fusion_undo_group_begin(e, id)
+            shadow del_k = upto - 1
+            while del_k >= e.caret[id] {
+                fusion_text_field_delete(e, id, del_k)
+                del_k = del_k - 1
+            }
+            fusion_undo_group_end(e)
+            fusion_text_field_ensure_caret(e, id)
         }
         return 1
     }
     if code == FUSION_KEY_LEFT {
-        if e.caret[id] > 0 { e.caret[id] = e.caret[id] - 1 }
+        e.sel_anchor[id] = -1
+        e.caret[id] = fusion_caret_prev(e.text[id], e.caret[id])
         fusion_text_field_ensure_caret(e, id)
         return 1
     }
     if code == FUSION_KEY_RIGHT {
-        if e.caret[id] < e.text[id].len() { e.caret[id] = e.caret[id] + 1 }
+        e.sel_anchor[id] = -1
+        e.caret[id] = fusion_caret_next(e.text[id], e.caret[id])
         fusion_text_field_ensure_caret(e, id)
         return 1
     }
+    if code == FUSION_KEY_UP {
+        e.sel_anchor[id] = -1
+        fusion_editor_caret_vertical(e, id, -1)
+        return 1
+    }
+    if code == FUSION_KEY_DOWN {
+        e.sel_anchor[id] = -1
+        fusion_editor_caret_vertical(e, id, 1)
+        return 1
+    }
+    if code == FUSION_KEY_PAGE_UP {
+        e.sel_anchor[id] = -1
+        shadow pg = 0
+        atom vis = fusion_editor_visible_lines(e, id)
+        while pg < vis {
+            fusion_editor_caret_vertical(e, id, -1)
+            pg += 1
+        }
+        return 1
+    }
+    if code == FUSION_KEY_PAGE_DOWN {
+        e.sel_anchor[id] = -1
+        shadow pg2 = 0
+        atom vis2 = fusion_editor_visible_lines(e, id)
+        while pg2 < vis2 {
+            fusion_editor_caret_vertical(e, id, 1)
+            pg2 += 1
+        }
+        return 1
+    }
     if code == FUSION_KEY_HOME {
-        e.caret[id] = 0
+        e.sel_anchor[id] = -1
+        if e.multiline[id] == 1 {
+            e.caret[id] = fusion_editor_line_start(e.text[id],
+                fusion_editor_caret_line(e.text[id], e.caret[id]))
+        } else {
+            e.caret[id] = 0
+        }
         fusion_text_field_ensure_caret(e, id)
         return 1
     }
     if code == FUSION_KEY_END {
-        e.caret[id] = e.text[id].len()
+        e.sel_anchor[id] = -1
+        if e.multiline[id] == 1 {
+            shadow le3 = e.caret[id]
+            while le3 < e.text[id].len() {
+                if cast(e.text[id].byte_at(le3), int) == 10 { break }
+                le3 += 1
+            }
+            e.caret[id] = le3
+        } else {
+            e.caret[id] = e.text[id].len()
+        }
         fusion_text_field_ensure_caret(e, id)
         return 1
     }
@@ -1085,9 +2320,12 @@ pulse fusion_ime_update(e: mut_ref Fusion, preedit: str) {
 }
 
 pulse fusion_ime_commit(e: mut_ref Fusion, text: str) -> int {
+    // (undo recorded below once the field is known)
     if e.focus < 0 { return 0 }
     if e.kind[e.focus] != FUSION_TEXT_FIELD { return 0 }
     atom id = e.focus
+    e.editor_follow[id] = 1
+    fusion_undo_record(e, id, 1)
     shadow out = ""
     shadow i = 0
     while i < e.caret[id] {
@@ -1189,6 +2427,7 @@ pulse fusion_a11y_role(e: ref Fusion, id: int) -> str {
     if e.kind[id] == FUSION_LAZY_LIST { return "list" }
     if e.kind[id] == FUSION_OVERLAY { return "dialog" }
     if e.kind[id] == FUSION_ICON { return "image" }
+    if e.kind[id] == FUSION_SPLIT { return "separator" }
     if e.kind[id] == FUSION_PROGRESS { return "progressbar" }
     return "container"
 }
@@ -1196,7 +2435,91 @@ pulse fusion_a11y_role(e: ref Fusion, id: int) -> str {
 pulse fusion_a11y_label_of(e: ref Fusion, id: int) -> str {
     if e.a11y_label[id].len() > 0 { return e.a11y_label[id] }
     if e.text[id].len() > 0 { return e.text[id] }
-    return e.placeholder[id]
+    if e.placeholder[id].len() > 0 { return e.placeholder[id] }
+    if e.kind[id] == FUSION_SPLIT { return "Resize divider" }
+    if e.kind[id] == FUSION_SLIDER { return "Slider" }
+    if e.kind[id] == FUSION_SCROLL { return "Scrollable" }
+    if e.kind[id] == FUSION_LAZY_LIST { return "List" }
+    return ""
+}
+
+// Live-region announcement (P1-9): toast/status text the
+// shell speaks via AccessibilityEvent announcement when the
+// sequence changes. Polite by contract; assertive errors set
+// weave_a11y_live on the node as well.
+pulse fusion_a11y_announce(e: mut_ref Fusion, text: str) {
+    if text.len() == 0 { return }
+    e.a11y_announce = text
+    e.a11y_announce_seq = e.a11y_announce_seq + 1
+}
+
+pulse fusion_a11y_announce_text(e: ref Fusion) -> str {
+    return e.a11y_announce
+}
+
+pulse fusion_a11y_announce_seq(e: ref Fusion) -> int {
+    return e.a11y_announce_seq
+}
+
+// Adjustable = slider / split divider (increment/decrement +
+// set-value actions, Android RangeInfo / adjustable trait).
+pulse fusion_a11y_adjustable(e: ref Fusion, id: int) -> int {
+    if fusion_node_valid(e, id) == 0 { return 0 }
+    if e.kind[id] == FUSION_SLIDER { return 1 }
+    if e.kind[id] == FUSION_SPLIT { return 1 }
+    return 0
+}
+
+// Focus order as space-separated node ids (document order,
+// overlay trapped when modal): the sanity contract TalkBack
+// swipe order must follow.
+pulse fusion_a11y_focus_order(e: ref Fusion) -> str {
+    shadow items: Vec<int> = spawn Vec<int> { }
+    atom top = fusion_overlay_top(e)
+    if top >= 0 {
+        if e.value_i[top] != FUSION_OVERLAY_TOAST {
+            fusion_collect_focusable(e, top, items)
+        } else {
+            if e.root >= 0 {
+                fusion_collect_focusable(e, e.root, items)
+            }
+        }
+    } else {
+        if e.root >= 0 { fusion_collect_focusable(e, e.root, items) }
+    }
+    shadow out = ""
+    shadow i = 0
+    while i < items.len() {
+        if i > 0 { out += " " }
+        out += f"{items[i]}"
+        i += 1
+    }
+    return out
+}
+
+// Set an adjustable/scrollable value directly (TalkBack
+// adjustable set, tests): slider value, split ratio
+// per-mille, scroll offset. Returns 1 when handled.
+pulse fusion_a11y_set_value(e: mut_ref Fusion, id: int,
+        value: int) -> int {
+    if fusion_node_valid(e, id) == 0 { return 0 }
+    if e.kind[id] == FUSION_SLIDER {
+        fusion_slider_user_set(e, id, value)
+        return 1
+    }
+    if e.kind[id] == FUSION_SPLIT {
+        fusion_split_set_ratio(e, id, value)
+        return 1
+    }
+    if e.kind[id] == FUSION_SCROLL {
+        fusion_scroll_to(e, id, value)
+        return 1
+    }
+    if e.kind[id] == FUSION_LAZY_LIST {
+        fusion_scroll_to(e, id, value)
+        return 1
+    }
+    return 0
 }
 
 // Labels are serialised inside double quotes, so quotes and
@@ -1280,7 +2603,7 @@ pulse fusion_a11y_walk(e: ref Fusion, id: int, acc: str) -> str {
     if e.kind[id] == FUSION_CHIP {
         if e.value_i[id] != 0 { checked = 1 }
     }
-    out += f"{fusion_a11y_role(e, id)} \"{fusion_a11y_escape(fusion_a11y_label_of(e, id))}\" {sx} {sy} {sw} {sh} focusable={fusion_is_focusable(e, id)} focused={focused} id={id} value={e.value_i[id]} checked={checked} min={e.min_i[id]} max={e.max_i[id]}\n"
+    out += f"{fusion_a11y_role(e, id)} \"{fusion_a11y_escape(fusion_a11y_label_of(e, id))}\" {sx} {sy} {sw} {sh} focusable={fusion_is_focusable(e, id)} focused={focused} id={id} value={e.value_i[id]} checked={checked} min={e.min_i[id]} max={e.max_i[id]} live={e.a11y_live[id]} adjust={fusion_a11y_adjustable(e, id)}\n"
     shadow child = e.first_child[id]
     while child != -1 {
         out = fusion_a11y_walk(e, child, out)
@@ -1296,6 +2619,9 @@ pulse fusion_a11y_tree(e: ref Fusion) -> str {
     while i < e.overlay_stack.len() {
         out = fusion_a11y_walk(e, e.overlay_stack[i], out)
         i += 1
+    }
+    if e.a11y_announce_seq > 0 {
+        out += f"announce {e.a11y_announce_seq} \"{fusion_a11y_escape(e.a11y_announce)}\"\n"
     }
     return out
 }
@@ -1343,6 +2669,10 @@ pulse fusion_a11y_action(e: mut_ref Fusion, id: int, action: int) -> int {
         return 0
     }
     if action == FUSION_A11Y_INCREMENT {
+        if e.kind[id] == FUSION_SPLIT {
+            fusion_split_set_ratio(e, id, e.value_i[id] + 25)
+            return 1
+        }
         if e.kind[id] == FUSION_SLIDER {
             fusion_slider_user_set(e, id, e.value_i[id] + e.step_i[id])
             return 1
@@ -1354,6 +2684,10 @@ pulse fusion_a11y_action(e: mut_ref Fusion, id: int, action: int) -> int {
         return 0
     }
     if action == FUSION_A11Y_DECREMENT {
+        if e.kind[id] == FUSION_SPLIT {
+            fusion_split_set_ratio(e, id, e.value_i[id] - 25)
+            return 1
+        }
         if e.kind[id] == FUSION_SLIDER {
             fusion_slider_user_set(e, id, e.value_i[id] - e.step_i[id])
             return 1
@@ -1401,8 +2735,33 @@ atom FUSION_SWIPE_DOWN: int = 4
 atom FUSION_LONG_PRESS_OFFSET: int = 1000000
 
 pulse fusion_long_press(e: mut_ref Fusion, px: int, py: int) -> int {
+    // Recogniser arbitration: scroll/pinch/split/scrollbar
+    // already own this gesture; long-press is cancelled.
+    if e.press_cancelled == 1 { return 0 }
+    if e.gesture_state == FUSION_GESTURE_SCROLL { return 0 }
+    if e.gesture_state == FUSION_GESTURE_PINCH { return 0 }
+    if e.gesture_state == FUSION_GESTURE_SPLIT { return 0 }
+    if e.gesture_state == FUSION_GESTURE_SCROLLBAR { return 0 }
     atom hit = fusion_hit_root(e, px, py)
     if hit < 0 { return 0 }
+    if e.kind[hit] == FUSION_TEXT_FIELD {
+        // Long-press selects the word under the finger (editor
+        // and plain fields); handles paint at both ends and a
+        // drag starting on a handle extends the selection
+        // (fusion_pointer_move). Copy/cut/paste then work via
+        // chords, the app toolbar, or the shell clipboard.
+        e.focus = hit
+        fusion_text_field_pointer(e, hit, px, py)
+        shadow range: Vec<int> = spawn Vec<int> { }
+        range.push(0)
+        range.push(0)
+        fusion_word_range(e.text[hit], e.caret[hit], range)
+        e.sel_anchor[hit] = range[0]
+        e.caret[hit] = range[1]
+        fusion_text_field_ensure_caret(e, hit)
+        fusion_touch(e, hit, 0, 1)
+        return 1
+    }
     if e.kind[hit] == FUSION_LAZY_LIST {
         atom row = (py - fusion_abs_y(e, hit) + e.scroll_y[hit]) / fusion_max(e.step_i[hit], 1)
         if row >= 0 {
@@ -1454,4 +2813,191 @@ pulse fusion_pinch(e: mut_ref Fusion, id: int, scale_milli: int) -> int {
     atom clamped = fusion_clamp(scale_milli, 500, 4000)
     weave_scale(e, id, clamped)
     return clamped
+}
+
+// ============================================================ multi-touch
+// P1-3: pointer table + pinch / two-finger pan recogniser.
+// Shells feed platform pointer ids (Android MotionEvent
+// pointerId) through fusion_pointer_*_id; the legacy
+// single-pointer pulses above remain the tap/scroll path and
+// are what a one-finger gesture uses. A second finger down
+// promotes the gesture to PINCH: tap, long-press and scroll
+// are cancelled (press_cancelled + recogniser state), the
+// fling velocity is zeroed, and releasing fingers never
+// activates whatever was under them. Pinch target: deepest
+// image / rich editor / scrollable under the centroid, else
+// root. Consumers: image zoom (transform scale), editor zoom
+// (font size), scrollable two-finger pan (centroid delta
+// scrolls); other targets pan via translate.
+
+pulse fusion_ptr_index(e: ref Fusion, pid: int) -> int {
+    shadow i = 0
+    while i < e.ptr_id.len() {
+        if e.ptr_id[i] == pid { return i }
+        i += 1
+    }
+    return -1
+}
+
+pulse fusion_ptr_remove(e: mut_ref Fusion, pid: int) {
+    shadow ids: Vec<int> = spawn Vec<int> { }
+    shadow xs: Vec<int> = spawn Vec<int> { }
+    shadow ys: Vec<int> = spawn Vec<int> { }
+    shadow i = 0
+    while i < e.ptr_id.len() {
+        if e.ptr_id[i] != pid {
+            ids.push(e.ptr_id[i])
+            xs.push(e.ptr_x[i])
+            ys.push(e.ptr_y[i])
+        }
+        i += 1
+    }
+    e.ptr_id = ids
+    e.ptr_x = xs
+    e.ptr_y = ys
+}
+
+pulse fusion_pinch_target_hit(e: ref Fusion, id: int,
+        px: int, py: int) -> int {
+    if fusion_node_valid(e, id) == 0 { return -1 }
+    atom nx = fusion_abs_x(e, id)
+    atom ny = fusion_abs_y(e, id)
+    if px < nx { return -1 }
+    if py < ny { return -1 }
+    if px >= nx + e.w[id] { return -1 }
+    if py >= ny + e.h[id] { return -1 }
+    shadow found = -1
+    shadow child = e.first_child[id]
+    while child != -1 {
+        atom hit = fusion_pinch_target_hit(e, child, px, py)
+        if hit != -1 { found = hit }
+        child = e.next_sibling[child]
+    }
+    if found != -1 { return found }
+    if e.kind[id] == FUSION_IMAGE { return id }
+    if e.editor_mode[id] == FUSION_EDITOR_RICH { return id }
+    if e.kind[id] == FUSION_SCROLL { return id }
+    if e.kind[id] == FUSION_LAZY_LIST { return id }
+    return -1
+}
+
+pulse fusion_pinch_target_at(e: ref Fusion, px: int, py: int) -> int {
+    if e.root < 0 { return -1 }
+    atom hit = fusion_pinch_target_hit(e, e.root, px, py)
+    if hit != -1 { return hit }
+    return e.root
+}
+
+pulse fusion_ptr_dist(e: ref Fusion) -> int {
+    if e.ptr_id.len() < 2 { return 0 }
+    atom dx = e.ptr_x[1] - e.ptr_x[0]
+    atom dy = e.ptr_y[1] - e.ptr_y[0]
+    atom d2 = dx * dx + dy * dy
+    shadow d = cast(sqrt(cast(d2, float)) + 0.5, int)
+    if d < 1 { d = 1 }
+    return d
+}
+
+pulse fusion_pointer_down_id(e: mut_ref Fusion, pid: int,
+        px: int, py: int) {
+    if fusion_ptr_index(e, pid) >= 0 {
+        fusion_pointer_move_id(e, pid, px, py)
+        return
+    }
+    e.ptr_id.push(pid)
+    e.ptr_x.push(px)
+    e.ptr_y.push(py)
+    if e.ptr_id.len() == 1 {
+        fusion_pointer_down(e, px, py)
+        return
+    }
+    if e.ptr_id.len() == 2 {
+        // Promote to pinch: cancel tap/long-press/scroll.
+        e.press_cancelled = 1
+        e.hover = -1
+        if e.press_scroll >= 0 { e.scroll_vel[e.press_scroll] = 0 }
+        atom cx = (e.ptr_x[0] + e.ptr_x[1]) / 2
+        atom cy = (e.ptr_y[0] + e.ptr_y[1]) / 2
+        e.gesture_state = FUSION_GESTURE_PINCH
+        e.gesture_target = fusion_pinch_target_at(e, cx, cy)
+        e.pinch_start_dist = fusion_ptr_dist(e)
+        e.pinch_last_cx = cx
+        e.pinch_last_cy = cy
+        if e.gesture_target >= 0 {
+            if e.editor_mode[e.gesture_target] == FUSION_EDITOR_RICH {
+                e.pinch_start_scale = e.font_milli[e.gesture_target]
+            } else {
+                e.pinch_start_scale = e.scale_milli[e.gesture_target]
+            }
+        }
+    }
+}
+
+pulse fusion_pointer_move_id(e: mut_ref Fusion, pid: int,
+        px: int, py: int) {
+    atom idx = fusion_ptr_index(e, pid)
+    if idx < 0 { return }
+    e.ptr_x[idx] = px
+    e.ptr_y[idx] = py
+    if e.ptr_id.len() == 1 {
+        fusion_pointer_move(e, px, py)
+        return
+    }
+    if e.gesture_state != FUSION_GESTURE_PINCH { return }
+    atom target = e.gesture_target
+    if target < 0 { return }
+    if fusion_node_valid(e, target) == 0 { return }
+    atom cx = (e.ptr_x[0] + e.ptr_x[1]) / 2
+    atom cy = (e.ptr_y[0] + e.ptr_y[1]) / 2
+    atom dcx = cx - e.pinch_last_cx
+    atom dcy = cy - e.pinch_last_cy
+    e.pinch_last_cx = cx
+    e.pinch_last_cy = cy
+    atom dist = fusion_ptr_dist(e)
+    if e.pinch_start_dist > 0 {
+        atom scale = e.pinch_start_scale * dist /
+            e.pinch_start_dist
+        if e.editor_mode[target] == FUSION_EDITOR_RICH {
+            // Editor zoom consumer: pinch changes font size.
+            e.font_milli[target] = fusion_clamp(scale, 500, 2000)
+            e.font_scale[target] = fusion_max(
+                (e.font_milli[target] * 16 / 1000 + 8) / 16, 1)
+            fusion_touch(e, target, 1, 1)
+        } elif e.kind[target] == FUSION_SCROLL {
+            fusion_scroll_apply(e, target, 0 - dcy)
+        } elif e.kind[target] == FUSION_LAZY_LIST {
+            fusion_scroll_apply(e, target, 0 - dcy)
+        } else {
+            fusion_pinch(e, target, scale)
+            if dcx != 0 {
+                e.translate_x[target] = e.translate_x[target] + dcx
+            }
+            if dcy != 0 {
+                e.translate_y[target] = e.translate_y[target] + dcy
+            }
+            fusion_touch(e, target, 0, 1)
+        }
+    }
+}
+
+pulse fusion_pointer_up_id(e: mut_ref Fusion, pid: int,
+        px: int, py: int) {
+    shadow was_pinch = 0
+    if e.gesture_state == FUSION_GESTURE_PINCH { was_pinch = 1 }
+    fusion_ptr_remove(e, pid)
+    if was_pinch == 1 {
+        if e.ptr_id.len() == 0 {
+            e.gesture_state = FUSION_GESTURE_NONE
+            e.gesture_target = -1
+            fusion_press_reset(e)
+        }
+        // Remaining finger(s) stay cancelled: no activation.
+        return
+    }
+    fusion_pointer_up(e, px, py)
+}
+
+pulse fusion_pointer_cancel_id(e: mut_ref Fusion, pid: int) {
+    fusion_ptr_remove(e, pid)
+    if e.ptr_id.len() == 0 { fusion_pointer_cancel(e) }
 }

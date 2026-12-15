@@ -183,15 +183,16 @@ maintenance; canonical build list and dependency table in
 every build, `src/aeoncorex/fusion/font/font.xp` the generated glyphs, then
 `src/aeoncorex/fusion/core/core.xp` (forge/constants/colours/arena), `src/aeoncorex/fusion/widgets/widgets.xp`
 (builders + `weave_*`), `src/aeoncorex/fusion/text/text.xp` (measure/wrap/paint text),
-`src/aeoncorex/fusion/layout/layout.xp`, `src/aeoncorex/fusion/input/input.xp`, `src/aeoncorex/fusion/animation/animation.xp`, and
-`src/aeoncorex/fusion/render/render.xp` (rasteriser/paint/screenshots). Builds list the
+`src/aeoncorex/fusion/layout/layout.xp`, `src/aeoncorex/fusion/input/input.xp`, `src/aeoncorex/fusion/animation/animation.xp`,
+`src/aeoncorex/fusion/render/render.xp` (rasteriser/paint/screenshots), and
+`src/aeoncorex/fusion/resource/resource.xp` (decoded-asset LRU cache, Stage C). Builds list the
 entry file first, then the engine files in that order; there is no
 include mechanism yet, and each module header states its
 responsibility, dependencies, and public API.
 
 ## 4b. Professional UI stage (Stage A, unreleased)
 
-Implemented and test-verified (454/454 unit + 57/57 flux,
+Implemented and test-verified (500/500 unit + 57/57 flux,
 counter golden byte-exact): navigation stack with deep links,
 overlay layer (dialog/sheet/menu/toast), lazy virtualised
 list, checkbox/radio/progress/chip/avatar/badge/divider/app
@@ -293,3 +294,213 @@ commands (windowed); 100 rebuilds grow the arena to 200 nodes
 — the P0-2 node-lifecycle baseline. Mac/Windows/iOS remain
 future roadmap; Android is the current focus. Next: P0-2
 lifecycle + P0-3 text-run contract.
+
+## 4e. Audit Stage A: lifecycle + invalidation + perf gates (2026-12-15, unreleased)
+
+P0-2 / P0-5 / P1-8 (harness) implemented, test-verified
+(500/500 unit + 57/57 flux, counter golden byte-identical;
+Capsid host simulation, no APK built in this stage):
+
+- **Node lifecycle**: `fusion_dispose` frees a subtree (hooks,
+  lazy rows, animations, focus/root/overlay/nav references),
+  slots recycle through a free list with full field reset, and
+  generation handles (`fusion_handle`/`fusion_handle_valid`)
+  reject stale ids after reuse. `fusion_replace_root`,
+  `fusion_dispose_detached` (probe/diverge branches the
+  compiler builds but does not attach), nav-replace disposal
+  and toast-expiry disposal keep rebuilds plateaued:
+  acceptance 6.8 live/arena = 2/2 after 100 dispose-rebuilds
+  (was 200 live at M1); Capsid glue dispose+sweep per rebuild
+  holds live 35 / arena 123 over 100 nav + 50 palette cycles
+  in host simulation (editor screen live 69, arena unchanged).
+- **Keyed identity**: `weave_key` + `fusion_reconcile_children`
+  match by key+kind (unkeyed by position among same-kind),
+  update declarative props, preserve scroll/caret/field text/
+  stateful values/focus on kept nodes, dispose unmatched old
+  children and duplicate shells. Mount/dispose hooks are
+  action ids on the normal event queue. Honest limit: the
+  compiler `.xui` lowering does not emit keys yet, so
+  probe/repeat/Stream use this through the builder/glue API
+  until a `.key(...)` lowering lands in the compiler repo.
+- **Invalidation + batching**: per-node layout/paint dirty
+  flags (`fusion_touch`, wired through setters/weaves/input/
+  animation/theme), ancestor marking, measure/arrange caches
+  keyed by dirty sequence (clean subtrees skip; measure never
+  disturbs arranged geometry), whole-layout skip on
+  paint-only frames, oracle damage-repaint subtree skip, and
+  nestable mutation batches coalesced into one frame.
+  Measured on a 23-node scene: toggle = 0 layout node-passes,
+  2/347 DL commands changed; typing = 3 layout node-passes,
+  3/341 DL changed; damage repaint paints 4, skips 19.
+  Direct field writes bypassing setters change the layout/
+  frame signatures and force a safe full pass instead of
+  trusting stale clean flags. DL emission still walks the
+  tree (shell needs a complete list); the DL-diff counter is
+  the locality proof, layout/damage skips are the saved work.
+- **Perf gates**: counters for live/arena/free nodes, DL,
+  dirty layout/paint, last-frame layout/paint visited vs
+  skipped (node-passes) and DL-changed; budget assertions at
+  ~3-4x measured baselines (10k list DL 321 <= 400, typing DL
+  diff 3 <= 12, typing layout 3 <= 10, damage paint 4 <= 10).
+  No golden-matrix or device perf gate yet (P1-8 remainder).
+
+## 4f. Audit Stage B: text-run + editor + clipboard/keyboard + fonts (2026-12-15, unreleased)
+
+P0-3 / P0-4 / P1-4 / P1-6 (Android-feasible subset) implemented,
+test-verified (563/563 unit + 57/57 flux, counter golden
+byte-identical; Capsid host simulation + oracle screenshot;
+Java compile-checked, shell C++ compile-checked against the
+NDK — no APK built or pushed in this stage, Fusion release
+hold stands):
+
+- **Text-run contract (P0-3)**: shell-measured shaped advances
+  returned to the engine in one batched drain per frame,
+  cached LRU (1024) keyed (cluster, milli, weight, family,
+  font_id); measure/wrap/ellipsis/caret/click share the
+  measured advance once it lands (`tm_version` re-runs layout),
+  script-aware fallback before that. `setTextScaleX` squeeze
+  removed; Paint measures/rasterises at natural size. DL
+  bumped to v2 (DL_TEXT seed packs size/weight/family/font,
+  docs/dl-spec.md). Android shell: one packed 2048x1024 shelf
+  atlas (free-rect reuse, LRU eviction, 1024-entry budget)
+  bound once per frame for all shaped text, replacing
+  texture-per-cluster; frame log carries shaped commands /
+  atlas binds / entries / metrics cache+pending. Host proof:
+  Bangla/Chinese/mixed measured widths + caret prefix + click
+  caret + wrap agree; DL_TEXT rects carry the measured advance.
+  Phone proof of the new atlas pending the next APK.
+- **Rich-text editor core (P0-4)**: `weave_editor` mode on a
+  text-field node (IME/a11y contracts unchanged): span model
+  (byte range → colour/weight/kind), per-visible-line XPhage
+  syntax highlighter (Capsid is XPhage-only), line-number
+  gutter, virtualised line rendering (1,000-line document:
+  1,001 lines total, 10 painted, DL 177; scrolled to line 500:
+  DL 234, same painted bound), line-aware caret placement,
+  drag scroll, long-press word selection + drag handles,
+  multiline selection paint, undo/redo snapshot stack (typing/
+  delete coalescing, paste/symbol groups, 50-entry cap).
+  Capsid editor wired (syntax + gutter + Copy/Cut/Paste/
+  Select-all row); host simulation: palette, long-press select
+  "main", copy hook, paste, Ctrl+Z, 20 nav cycles live 77 /
+  arena 131 plateau. Honest limits: per-line lexing (no block
+  comments/multiline strings across lines), undo history is
+  per editor node (screen rebuild resets it; Capsid snapshot
+  fallback covers Format), Gboard whole-text sync does not
+  record engine undo (shell editor owns that history).
+- **Clipboard + hardware keyboard (P1-4)**: engine copy/cut
+  hooks + sequence, shell sync without echo, paste-request
+  hook; Android ClipboardManager bridge (copy/cut write,
+  Ctrl+V + Paste button read-then-paste). Hardware chords in
+  `dispatchKeyEvent` → `fusion_key`: app shortcuts
+  (`fusion_shortcut_bind`, Capsid Ctrl+S save, Ctrl+P/F
+  palette) win over widget handling; editor Ctrl+A/C/X/V/Z/Y,
+  arrows/Home/End (line-aware), PageUp/Down, Shift+arrows/
+  Home/End selection, Ctrl+arrows word jump, Ctrl+Home/End.
+  Cluster-aware caret/backspace/delete (Bangla conjunct = one
+  step). Host-tested engine side; Java compile-checked.
+- **Font loading + fallback (P1-6 subset)**: `fusion_font_
+  register(name, asset)` + `weave_font_id`; shell loads the
+  asset with `Typeface.createFromAsset`, shaped runs carry the
+  id in the DL seed + metrics key. Fallback chain formalised:
+  registered font → system per-script font (Paint) → tofu.
+  Emoji via system fallback; alpha-only atlas means colour
+  emoji paint as monochrome silhouettes — RGBA colour-emoji
+  atlas is future work. No HarfBuzz embedded (P2).
+
+## 4g. Audit Stage C: scroll physics + gestures + split + resources + persistence + a11y (2026-12-15, unreleased)
+
+P0-1 remainder / P1-1 / P1-2 / P1-3 / P1-5 / P1-7 / P1-8
+remainder / P1-9 implemented, test-verified (654/654 unit +
+57/57 flux, counter golden byte-identical, golden matrix
+byte-exact; Capsid APK 0.1.11-capsid-mobile versionCode 27
+built, signed and badging-verified; Fusion release hold
+stands, no release/tag):
+
+- **Scroll physics (P1-2)**: touch-history fling velocity
+  (120ms window, stale-hold guard) with exponential
+  deceleration on the injected clock; measured host fling
+  release scroll 90 -> settled 907 of max 4600, velocity
+  settles to 0 and position is stable. Overscroll rubber-band
+  (damped 1/2, capped 72px, scroll offset stays clamped)
+  with primary edge glow and spring-back. Nested scroll:
+  innermost consumes to its edge, remainder hands to the
+  parent (host-verified inner 850/850, outer +60). Transient
+  scrollbar (visible only while scrolling/flinging/dragging)
+  with thumb geometry, track jump and thumb drag in the
+  rightmost 16px. Touch-slop accidental-click regressions
+  (lazy-row tap, scroll release, cancel) still pass.
+- **Multi-touch recognisers (P1-3)**: pointer-id table,
+  formal gesture states (none/possible/scroll/pinch/split/
+  scrollbar). Second finger promotes to pinch and cancels
+  tap/long-press/scroll; remaining-finger release never
+  activates. Consumers: image pinch scale (host 2000 milli),
+  rich-editor pinch font zoom (1000 -> 2000 milli, Capsid
+  folds it into persisted font size), two-finger pan scroll
+  (host +40px). Long-press returns 0 under scroll/pinch/
+  split/scrollbar arbitration.
+- **Split panels (P1-1)**: `fusion_split` vertical/horizontal,
+  ratio per-mille, min-size floors (proportional when the
+  container is too small), draggable divider with grab pill,
+  keyboard/a11y adjust, ratio preserved across keyed rebuild
+  and state save/restore. Capsid editor/problems split wired
+  in glue (ratio persisted); compiler `.xui` Split lowering
+  is future work, builder/glue is the honest current path.
+- **Resource cache (P1-5)**: `resource` module, LRU byte
+  budget (64MiB default), stable asset ids with pixel
+  compaction on eviction, procedural fallback, hit/miss/
+  eviction stats (host: 2 live / 8 bytes / 1 eviction under
+  an 8-byte test budget). Shell multi-texture cache keyed by
+  DL image seed with segmented draws in painter order;
+  surface/context loss bumps the engine generation and the
+  shell rebuilds textures from arena pixels on restore
+  (host-simulated; phone surface-loss proof pending).
+- **Persistence + lifecycle (P1-7)**: engine store hooks
+  (`store:<key>` / `store-get:<key>`, engine never touches
+  the filesystem); Android shell writes app-private files and
+  provides the blob before first build; lifecycle bridge
+  forwards resume/pause. Capsid serialises files (escaped
+  name/content), tab, theme, backend, autosave, font, split
+  ratio and editor caret/first-line; restore is clamped and
+  versioned by key presence. Host/no-shell fallback stays
+  in-memory. Disk restart proof is a phone test.
+- **TalkBack depth (P1-9)**: live regions (polite/assertive)
+  serialised in the a11y tree, toast/status announce queue
+  with sequence, adjustable slider/split (RangeInfo +
+  increment/decrement/set-value), checked/scrollable states,
+  separator role, document focus order, Capsid icon labels
+  (Previous/Next file, symbol keys, Editor font size, Code
+  editor <file>). Android provider maps all of it; real
+  TalkBack phone proof remains a user test, not claimed.
+- **Golden matrix + perf budgets (P1-8 remainder)**:
+  per-widget/theme oracle scenes (widgets dark, widgets
+  light, split-editor) generated by the unit suite, visually
+  verified, and byte-compared against `tests/golden/` with
+  SHA256SUMS. Measured Stage C baselines: widgets DL 78,
+  split-editor DL 48, budgets at ~5x; earlier budgets stand
+  (10k list DL 321 <= 400, typing DL diff 3 <= 12).
+
+### Audit roadmap P0/P1 status (2026-12-15)
+
+| Item | Status |
+| --- | --- |
+| P0-1 touch/gesture arbitration | Done (slop, scroll/pinch/split/scrollbar cancellation) |
+| P0-2 node lifecycle | Done (Stage A) |
+| P0-3 text-run contract | Done (Stage B, DL v2) |
+| P0-4 rich-text editor | Done (Stage B) |
+| P0-5 invalidation/batching | Done (Stage A) |
+| P1-1 split panels | Done (builder/glue; compiler lowering future) |
+| P1-2 scroll physics | Done |
+| P1-3 multi-touch recognisers | Done |
+| P1-4 clipboard/hardware keyboard | Done (Stage B) |
+| P1-5 multi-asset/resource cache | Done |
+| P1-6 font loading/fallback | Done subset (Stage B; colour emoji future) |
+| P1-7 persistence/lifecycle | Done (phone restart proof pending) |
+| P1-8 counters/golden/perf gates | Done |
+| P1-9 TalkBack/a11y depth | Done (real TalkBack proof pending) |
+
+Honest remaining (P2/P3/future): HarfBuzz shaping inside the
+engine (platform shell shapes today), Vulkan swapchain,
+WebGPU, desktop/Metal/D3D12/iOS backends, colour emoji
+(RGBA atlas), compiler `.xui` `.key`/Split lowering, and
+phone proof for TalkBack, persistence restart, fling/pinch/
+split feel, keyboard header pan and the packed atlas.

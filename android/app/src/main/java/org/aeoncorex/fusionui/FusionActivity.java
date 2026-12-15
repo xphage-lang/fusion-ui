@@ -8,6 +8,9 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Rect;
+import android.graphics.Typeface;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -32,9 +35,14 @@ import android.widget.FrameLayout;
 
 import javax.microedition.khronos.egl.EGLConfig;
 import javax.microedition.khronos.opengles.GL10;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -95,31 +103,112 @@ public class FusionActivity extends Activity {
     private native void nativeFocusField();
     private native void nativeInsets(int topPx, int bottomPx);
     private native void nativeImePan(int panPx);
+    private native String nativePollHook();
+    private native void nativeClipboardSync(String text);
+    private native void nativeLongPress(float x, float y);
+    private native void nativePointerId(int kind, int pid,
+                                        float x, float y);
+    private native void nativeStoreProvide(String blob);
+    private native void nativeLifecycle(int event);
 
-    /**
-     * Dynamic shaped-glyph atlas rasteriser, called from the GL
-     * thread via JNI for FUSION_DL_TEXT clusters. Android Paint
-     * shapes with HarfBuzz (Minikin) and rasterises with
-     * FreeType using the system font (Noto Sans Bengali), so
-     * Bangla conjuncts / vowel signs come out as real shaped
-     * glyphs -- the engine atlas is ASCII-only and used to emit
-     * '?' for every Bangla cluster. Returns w*h alpha bytes.
-     */
-    public static byte[] renderClusterAlpha(String text, int w, int h) {
-        byte[] out = new byte[w * h];
-        if (w <= 0 || h <= 0 || text == null || text.isEmpty()) return out;
-        Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-        Canvas canvas = new Canvas(bmp);
+    // ------------------------------------------------ text-run contract (P0-3/P1-6)
+    // The shell is the shaper: Android Paint (HarfBuzz/Minikin +
+    // FreeType) measures and rasterises shaped clusters at
+    // NATURAL size. The engine caches the measured advance
+    // (fusion_text_metrics_provide) and lays out caret/wrap with
+    // it; nothing is ever squeezed to fit an invented box (the
+    // old setTextScaleX path is gone).
+    //
+    // Fallback chain (P1-6): registered asset font (fontId > 0,
+    // Typeface.createFromAsset) -> system per-script font via
+    // Paint's own fallback (Noto Bengali / CJK / Arabic / emoji)
+    // -> .notdef. Emoji: the packed atlas is alpha-only, so a
+    // colour emoji paints as a monochrome silhouette in the text
+    // colour; a colour (RGBA) atlas is the documented next step,
+    // not silently claimed here.
+    private static final Map<Integer, Typeface> registeredFonts =
+            new HashMap<>();
+    private static FusionActivity instance;
+
+    private static Typeface typefaceFor(int weight, int family,
+                                        int fontId) {
+        Typeface base = null;
+        if (fontId > 0) base = registeredFonts.get(fontId);
+        if (base == null) {
+            base = family == 1 ? Typeface.MONOSPACE
+                    : Typeface.DEFAULT;
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 28) {
+            return Typeface.create(base, weight, false);
+        }
+        return weight >= 600
+                ? Typeface.create(base, Typeface.BOLD) : base;
+    }
+
+    private static Paint runPaint(float textSizePx, int weight,
+                                  int family, int fontId) {
         Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         paint.setColor(Color.WHITE);
-        paint.setTextSize(h * 0.80f);
-        float tw = paint.measureText(text);
-        if (tw > w * 0.96f && tw > 0) {
-            paint.setTextScaleX((w * 0.96f) / tw);
+        paint.setTextSize(textSizePx);
+        paint.setTypeface(typefaceFor(weight, family, fontId));
+        return paint;
+    }
+
+    /** Register an XPM/app asset font (engine fontId). */
+    public static boolean registerFontAsset(int fontId, String asset) {
+        if (instance == null || asset == null) return false;
+        try {
+            Typeface tf = Typeface.createFromAsset(
+                    instance.getAssets(), asset);
+            if (tf == null) return false;
+            registeredFonts.put(fontId, tf);
+            Log.i("FusionUI", "font registered id=" + fontId
+                    + " asset=" + asset);
+            return true;
+        } catch (RuntimeException ex) {
+            Log.e("FusionUI", "font load failed " + asset, ex);
+            return false;
         }
+    }
+
+    /**
+     * Measure one shaped cluster: returns
+     * {advance, ascent, descent} in milli-physical-px at
+     * textSizePx. The shell converts to logical milli-px.
+     */
+    public static int[] measureRun(String text, float textSizePx,
+                                   int weight, int family,
+                                   int fontId) {
+        Paint paint = runPaint(textSizePx, weight, family, fontId);
         Paint.FontMetrics fm = paint.getFontMetrics();
-        float baseline = h / 2f - (fm.ascent + fm.descent) / 2f;
-        canvas.drawText(text, w * 0.02f, baseline, paint);
+        return new int[] {
+            Math.round(paint.measureText(text) * 1000f),
+            Math.round(-fm.ascent * 1000f),
+            Math.round(fm.descent * 1000f)
+        };
+    }
+
+    /**
+     * Rasterise one shaped cluster into a w*h alpha bitmap at
+     * natural size: baseline at -ascent + padPx, pen at padPx.
+     * w/h come from the measured advance/metrics plus pad, so
+     * glyphs are never scaled horizontally.
+     */
+    public static byte[] renderRunAlpha(String text,
+                                        float textSizePx,
+                                        int weight, int family,
+                                        int fontId, int w, int h,
+                                        int padPx) {
+        byte[] out = new byte[Math.max(0, w * h)];
+        if (w <= 0 || h <= 0 || text == null || text.isEmpty()) {
+            return out;
+        }
+        Bitmap bmp = Bitmap.createBitmap(w, h,
+                Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(bmp);
+        Paint paint = runPaint(textSizePx, weight, family, fontId);
+        Paint.FontMetrics fm = paint.getFontMetrics();
+        canvas.drawText(text, padPx, padPx - fm.ascent, paint);
         int[] px = new int[w * h];
         bmp.getPixels(px, 0, w, 0, 0, w, h);
         for (int i = 0; i < px.length; i++) {
@@ -156,6 +245,17 @@ public class FusionActivity extends Activity {
     private int imeShowAttempts;
     private long lastImeShowMs;
     private String lastSnapshot = "";
+    private float downX;
+    private float downY;
+    private boolean longPressFired;
+    private final Runnable longPressRunnable = () -> {
+        if (!longPressFired) {
+            longPressFired = true;
+            try {
+                nativeLongPress(downX, downY);
+            } catch (UnsatisfiedLinkError ignored) {}
+        }
+    };
     private int a11yFocusedVirtualId = View.NO_ID;
     private final Handler handler = new Handler(Looper.getMainLooper());
 
@@ -169,6 +269,8 @@ public class FusionActivity extends Activity {
         int value;
         boolean checked;
         int min, max;
+        int live;
+        boolean adjust;
     }
 
     private float snapshotScale = 1f;
@@ -177,11 +279,16 @@ public class FusionActivity extends Activity {
     private static final Pattern NODE_LINE = Pattern.compile(
             "^(\\S+) \"(.*)\" (-?\\d+) (-?\\d+) (-?\\d+) (-?\\d+) " +
             "focusable=(\\d) focused=(\\d) id=(\\d+) value=(-?\\d+) " +
-            "checked=(\\d) min=(-?\\d+) max=(-?\\d+)$");
+            "checked=(\\d) min=(-?\\d+) max=(-?\\d+)" +
+            "(?: live=(\\d) adjust=(\\d))?$");
+    private static final Pattern ANNOUNCE_LINE = Pattern.compile(
+            "^announce (\\d+) \"(.*)\"$");
+    private int lastAnnounceSeq = 0;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        instance = this;
         // Normal Activity window: NOT edge-to-edge, so content
         // starts below the status bar and the title can never
         // overlap the clock/icons. Bars painted app background.
@@ -211,20 +318,7 @@ public class FusionActivity extends Activity {
         });
         glView.setRenderMode(GLSurfaceView.RENDERMODE_CONTINUOUSLY);
         glView.setOnTouchListener((v, ev) -> {
-            int kind = -1;
-            switch (ev.getActionMasked()) {
-                case MotionEvent.ACTION_DOWN: kind = 0; break;
-                case MotionEvent.ACTION_MOVE: kind = 1; break;
-                case MotionEvent.ACTION_UP: kind = 2; break;
-                // Cancel is NOT an up: routing it to pointer-up
-                // fired whatever option the finger was over when
-                // the system took the gesture away.
-                case MotionEvent.ACTION_CANCEL: kind = 3; break;
-                default: break;
-            }
-            if (kind >= 0) {
-                nativePointer(kind, ev.getX(), ev.getY());
-            }
+            dispatchTouch(ev, 0f, 0f);
             return true;
         });
         root.addView(glView, new FrameLayout.LayoutParams(
@@ -240,38 +334,277 @@ public class FusionActivity extends Activity {
         installImeVisibility(getWindow().getDecorView());
         nativeSetImeBridge();
         bridgeReady = true;
+        String savedSession = storeRead("capsid-state");
+        if (savedSession != null && !savedSession.isEmpty()) {
+            try { nativeStoreProvide(savedSession); }
+            catch (UnsatisfiedLinkError ignored) {}
+        }
         handler.postDelayed(this::pollBridge, 150);
+    }
+
+    // Multi-touch dispatch (P1-3): every pointer is forwarded
+    // with its platform id; the engine recogniser promotes a
+    // second finger to pinch/two-finger pan and cancels tap /
+    // scroll / long-press. Long-press timer only runs for a
+    // still single finger within slop.
+    private void dispatchTouch(MotionEvent ev, float ox, float oy) {
+        int action = ev.getActionMasked();
+        int idx = ev.getActionIndex();
+        try {
+            switch (action) {
+                case MotionEvent.ACTION_DOWN:
+                    downX = ev.getX() + ox;
+                    downY = ev.getY() + oy;
+                    longPressFired = false;
+                    handler.postDelayed(longPressRunnable, 500);
+                    nativePointerId(0, ev.getPointerId(0),
+                            ev.getX() + ox, ev.getY() + oy);
+                    break;
+                case MotionEvent.ACTION_POINTER_DOWN:
+                    handler.removeCallbacks(longPressRunnable);
+                    nativePointerId(0, ev.getPointerId(idx),
+                            ev.getX(idx) + ox, ev.getY(idx) + oy);
+                    break;
+                case MotionEvent.ACTION_MOVE:
+                    if (ev.getPointerCount() == 1
+                            && (Math.abs(ev.getX() + ox - downX) > 36
+                            || Math.abs(ev.getY() + oy - downY) > 36)) {
+                        handler.removeCallbacks(longPressRunnable);
+                    }
+                    for (int i = 0; i < ev.getPointerCount(); i++) {
+                        nativePointerId(1, ev.getPointerId(i),
+                                ev.getX(i) + ox, ev.getY(i) + oy);
+                    }
+                    break;
+                case MotionEvent.ACTION_POINTER_UP:
+                    handler.removeCallbacks(longPressRunnable);
+                    nativePointerId(2, ev.getPointerId(idx),
+                            ev.getX(idx) + ox, ev.getY(idx) + oy);
+                    break;
+                case MotionEvent.ACTION_UP:
+                    handler.removeCallbacks(longPressRunnable);
+                    nativePointerId(2, ev.getPointerId(0),
+                            ev.getX() + ox, ev.getY() + oy);
+                    break;
+                case MotionEvent.ACTION_CANCEL:
+                    handler.removeCallbacks(longPressRunnable);
+                    for (int i = 0; i < ev.getPointerCount(); i++) {
+                        nativePointerId(3, ev.getPointerId(i),
+                                ev.getX(i) + ox, ev.getY(i) + oy);
+                    }
+                    break;
+                default:
+                    break;
+            }
+        } catch (UnsatisfiedLinkError ignored) {}
+    }
+
+    // App-private store (P1-7): engine store hooks write
+    // filesDir/fusion-store-<key>.txt; launch reads the
+    // Capsid session blob back into the engine.
+    private File storeFile(String key) {
+        String safe = key.replaceAll("[^A-Za-z0-9-]", "-");
+        return new File(getFilesDir(), "fusion-store-" + safe + ".txt");
+    }
+
+    private void storeWrite(String key, String value) {
+        try (FileOutputStream out = new FileOutputStream(storeFile(key))) {
+            out.write(value.getBytes(StandardCharsets.UTF_8));
+            Log.i("FusionUI", "store write " + key + " "
+                    + value.length() + " chars");
+        } catch (Exception ex) {
+            Log.e("FusionUI", "store write failed " + key, ex);
+        }
+    }
+
+    private String storeRead(String key) {
+        try {
+            File f = storeFile(key);
+            if (!f.exists()) return null;
+            byte[] buf = new byte[(int) f.length()];
+            try (FileInputStream in = new FileInputStream(f)) {
+                int read = in.read(buf);
+                if (read < 0) return null;
+            }
+            return new String(buf, StandardCharsets.UTF_8);
+        } catch (Exception ex) {
+            Log.e("FusionUI", "store read failed " + key, ex);
+            return null;
+        }
     }
 
     @Override protected void onResume() {
         super.onResume();
         if (glView != null) glView.onResume();
+        try { nativeLifecycle(1); }
+        catch (UnsatisfiedLinkError ignored) {}
     }
 
     @Override protected void onPause() {
+        try { nativeLifecycle(0); }
+        catch (UnsatisfiedLinkError ignored) {}
         if (glView != null) glView.onPause();
         super.onPause();
     }
 
-    // Hardware keys when the editor is not consuming them.
+    // Hardware keyboard (P1-4): Ctrl/Cmd chords and navigation
+    // keys go to the engine (fusion_key: app shortcuts Ctrl+S /
+    // Ctrl+P, editor Ctrl+Z/Y/A/C/X/V, arrows/Home/End/Page,
+    // Shift+arrows selection, Ctrl+arrows word jump, Ctrl+Home/
+    // End document). Plain typing stays with the focused
+    // EditText/IME when it has focus; when it does not, letters
+    // go to the engine as before.
     @Override public boolean dispatchKeyEvent(KeyEvent ev) {
-        if (ev.getAction() == KeyEvent.ACTION_DOWN
-                && (editor == null || !editor.isFocused())) {
+        if (ev.getAction() == KeyEvent.ACTION_DOWN) {
             int code = ev.getKeyCode();
+            boolean ctrl = ev.isCtrlPressed() || ev.isMetaPressed();
+            boolean shift = ev.isShiftPressed();
             int key = -1;
-            if (code >= KeyEvent.KEYCODE_A
+            if (ctrl && code >= KeyEvent.KEYCODE_A
                     && code <= KeyEvent.KEYCODE_Z) {
-                key = 'A' + code - KeyEvent.KEYCODE_A;
-            } else if (code >= KeyEvent.KEYCODE_0
-                    && code <= KeyEvent.KEYCODE_9) {
-                key = '0' + code - KeyEvent.KEYCODE_0;
-            } else if (code == KeyEvent.KEYCODE_SPACE) key = 32;
-            else if (code == KeyEvent.KEYCODE_DEL) key = 8;
-            else if (code == KeyEvent.KEYCODE_ENTER) key = 13;
-            else if (code == KeyEvent.KEYCODE_TAB) key = 9;
-            if (key >= 0) { nativeKey(key); return true; }
+                // Classic control code: A=1 .. Z=26.
+                key = 1 + code - KeyEvent.KEYCODE_A;
+                if (key == 22) syncClipboardToEngine(); // paste
+            } else if (ctrl && code == KeyEvent.KEYCODE_MOVE_HOME) {
+                key = 1020;
+            } else if (ctrl && code == KeyEvent.KEYCODE_MOVE_END) {
+                key = 1021;
+            } else if (ctrl && code == KeyEvent.KEYCODE_DPAD_LEFT) {
+                key = 1022;
+            } else if (ctrl && code == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                key = 1023;
+            } else if (shift && code == KeyEvent.KEYCODE_DPAD_LEFT) {
+                key = 1014;
+            } else if (shift && code == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                key = 1015;
+            } else if (shift && code == KeyEvent.KEYCODE_DPAD_UP) {
+                key = 1016;
+            } else if (shift && code == KeyEvent.KEYCODE_DPAD_DOWN) {
+                key = 1017;
+            } else if (shift && code == KeyEvent.KEYCODE_MOVE_HOME) {
+                key = 1018;
+            } else if (shift && code == KeyEvent.KEYCODE_MOVE_END) {
+                key = 1019;
+            } else if (code == KeyEvent.KEYCODE_DPAD_LEFT) key = 1001;
+            else if (code == KeyEvent.KEYCODE_DPAD_RIGHT) key = 1002;
+            else if (code == KeyEvent.KEYCODE_DPAD_UP) key = 1003;
+            else if (code == KeyEvent.KEYCODE_DPAD_DOWN) key = 1004;
+            else if (code == KeyEvent.KEYCODE_MOVE_HOME) key = 1005;
+            else if (code == KeyEvent.KEYCODE_MOVE_END) key = 1006;
+            else if (code == KeyEvent.KEYCODE_FORWARD_DEL) key = 1007;
+            else if (code == KeyEvent.KEYCODE_PAGE_UP) key = 1012;
+            else if (code == KeyEvent.KEYCODE_PAGE_DOWN) key = 1013;
+            else if (code == KeyEvent.KEYCODE_ESCAPE) key = 1010;
+            if (key >= 0) {
+                // Navigation/chords belong to the engine editor,
+                // not the transparent IME overlay (which would
+                // move its own invisible caret and desync).
+                nativeKey(key);
+                return true;
+            }
+            if (editor == null || !editor.isFocused()) {
+                if (code >= KeyEvent.KEYCODE_A
+                        && code <= KeyEvent.KEYCODE_Z) {
+                    int letter = (shift ? 'A' : 'a')
+                            + code - KeyEvent.KEYCODE_A;
+                    nativeKey(letter);
+                    return true;
+                } else if (code >= KeyEvent.KEYCODE_0
+                        && code <= KeyEvent.KEYCODE_9) {
+                    nativeKey('0' + code - KeyEvent.KEYCODE_0);
+                    return true;
+                } else if (code == KeyEvent.KEYCODE_SPACE) {
+                    nativeKey(32);
+                    return true;
+                } else if (code == KeyEvent.KEYCODE_DEL) {
+                    nativeKey(8);
+                    return true;
+                } else if (code == KeyEvent.KEYCODE_ENTER) {
+                    nativeKey(13);
+                    return true;
+                } else if (code == KeyEvent.KEYCODE_TAB) {
+                    nativeKey(shift ? 1008 : 9);
+                    return true;
+                }
+            }
         }
         return super.dispatchKeyEvent(ev);
+    }
+
+    // ------------------------------------------------ clipboard (P1-4)
+    private void syncClipboardToEngine() {
+        try {
+            ClipboardManager cm = (ClipboardManager)
+                    getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null && cm.hasPrimaryClip()) {
+                ClipData clip = cm.getPrimaryClip();
+                if (clip != null && clip.getItemCount() > 0) {
+                    CharSequence text =
+                            clip.getItemAt(0).coerceToText(this);
+                    if (text != null) {
+                        nativeClipboardSync(text.toString());
+                    }
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // Clipboard access can throw on some OEM builds;
+            // paste then uses the engine's last known copy.
+        }
+    }
+
+    private void writeSystemClipboard(String text) {
+        try {
+            ClipboardManager cm = (ClipboardManager)
+                    getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(
+                        ClipData.newPlainText("Fusion", text));
+            }
+        } catch (RuntimeException ignored) {}
+    }
+
+    // Engine platform hooks, drained via the bridge poll:
+    // clipboard:<text> (copy/cut -> system clipboard),
+    // font:<id>|<name>|<asset> (register asset font). Haptics /
+    // share / notify are logged until their shells land.
+    private void drainHooks() {
+        for (int i = 0; i < 16; i++) {
+            String hook;
+            try {
+                hook = nativePollHook();
+            } catch (UnsatisfiedLinkError ex) {
+                return;
+            }
+            if (hook == null || hook.isEmpty()) return;
+            if (hook.equals("clipboard-paste")) {
+                syncClipboardToEngine();
+                nativeKey(22);
+            } else if (hook.startsWith("clipboard:")) {
+                writeSystemClipboard(hook.substring(10));
+            } else if (hook.startsWith("store:")) {
+                int nl = hook.indexOf('\n');
+                if (nl > 6) {
+                    storeWrite(hook.substring(6, nl),
+                            hook.substring(nl + 1));
+                }
+            } else if (hook.startsWith("store-get:")) {
+                String blob = storeRead(hook.substring(10));
+                if (blob != null) {
+                    try { nativeStoreProvide(blob); }
+                    catch (UnsatisfiedLinkError ignored) {}
+                }
+            } else if (hook.startsWith("font:")) {
+                String[] parts = hook.substring(5).split("\\|", 3);
+                if (parts.length == 3) {
+                    try {
+                        registerFontAsset(
+                                Integer.parseInt(parts[0]), parts[2]);
+                    } catch (NumberFormatException ignored) {}
+                }
+            } else {
+                Log.i("FusionUI", "hook " + hook);
+            }
+        }
     }
 
     private boolean tryInstallBridge() {
@@ -328,16 +661,44 @@ public class FusionActivity extends Activity {
     private void updatePan() {
         int pan = 0;
         if (imeBottomPx > 0 && root != null && root.getHeight() > 0) {
+            // Pan for the FOCUSED field, not whichever textfield
+            // the snapshot lists first (a screen can carry a
+            // search field plus the editor field).
+            Node field = null;
             for (Node n : snapshotNodes) {
                 if (!"textfield".equals(n.role)) continue;
-                int fieldBottom = Math.round(
-                        (n.y + n.h) * snapshotScale);
+                if (field == null) field = n;
+                if (n.focused) { field = n; break; }
+            }
+            if (field != null) {
+                // Reveal cap: a tall multiline editor field does
+                // NOT need its whole bottom above the keyboard.
+                // Panning for the full field bottom shoved the
+                // whole scene up and cut the header into the
+                // status bar (phone report 2026-12-15: keyboard
+                // on, header pan overlap). Reveal at most the
+                // first 160 logical px of a tall field -- the
+                // field scrolls internally to the caret, and
+                // its top (plus header above it) stays put.
+                // Short fields (search/input) reveal fully,
+                // exactly as before.
+                int revealH = Math.min(field.h, 160);
+                int revealBottom = Math.round(
+                        (field.y + revealH) * snapshotScale);
                 int margin = Math.round(24
                         * getResources().getDisplayMetrics().density);
                 int visibleBottom = root.getHeight() - imeBottomPx;
-                pan = Math.max(0, fieldBottom + margin - visibleBottom);
+                pan = Math.max(0, revealBottom + margin - visibleBottom);
                 pan = Math.min(pan, imeBottomPx);
-                break;
+                // Header guard: never pan so far that a field
+                // already in the upper screen drags the header
+                // off the top. A genuinely low field may still
+                // pan past this (normal adjustPan behaviour),
+                // because then the field itself starts below
+                // the guard line.
+                int headerGuard = Math.round(
+                        Math.max(0, field.y - 96) * snapshotScale);
+                if (field.y <= 320) pan = Math.min(pan, headerGuard);
             }
         }
         if (pan != panPx) {
@@ -377,6 +738,49 @@ public class FusionActivity extends Activity {
         editor.setInputType(InputType.TYPE_CLASS_TEXT
                 | InputType.TYPE_TEXT_FLAG_AUTO_CORRECT
                 | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        editor.setLongClickable(true);
+        editor.setOnLongClickListener(v -> {
+            float lx = downX;
+            float ly = downY;
+            if (lx == 0 && ly == 0) {
+                lx = editor.getLeft() + editor.getWidth() / 2f;
+                ly = editor.getTop() + editor.getHeight() / 2f;
+            }
+            try {
+                nativeLongPress(lx, ly);
+            } catch (UnsatisfiedLinkError ignored) {}
+            return true;
+        });
+        editor.setOnTouchListener((v, ev) -> {
+            // Pinch over the editor lands on this overlay:
+            // forward multi-touch to the engine recogniser
+            // (editor pinch-zoom); single touch stays IME.
+            if (ev.getPointerCount() > 1
+                    || ev.getActionMasked()
+                            == MotionEvent.ACTION_POINTER_DOWN
+                    || ev.getActionMasked()
+                            == MotionEvent.ACTION_POINTER_UP) {
+                dispatchTouch(ev, editor.getLeft(), editor.getTop());
+                return true;
+            }
+            if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                downX = ev.getX() + editor.getLeft();
+                downY = ev.getY() + editor.getTop();
+                longPressFired = false;
+                handler.postDelayed(longPressRunnable, 500);
+            } else if (ev.getActionMasked()
+                    == MotionEvent.ACTION_MOVE) {
+                float mx = ev.getX() + editor.getLeft();
+                float my = ev.getY() + editor.getTop();
+                if (Math.abs(mx - downX) > 36
+                        || Math.abs(my - downY) > 36) {
+                    handler.removeCallbacks(longPressRunnable);
+                }
+            } else {
+                handler.removeCallbacks(longPressRunnable);
+            }
+            return false;
+        });
         editor.setImportantForAccessibility(
                 View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
         int h = Math.round(56
@@ -574,6 +978,7 @@ public class FusionActivity extends Activity {
             return;
         }
         try {
+            drainHooks();
             boolean fieldFocused = nativeFieldFocused();
             // app_field_text reports the current screen's field
             // even unfocused, so after a tab switch the overlay
@@ -638,6 +1043,19 @@ public class FusionActivity extends Activity {
                 }
                 continue;
             }
+            Matcher am = ANNOUNCE_LINE.matcher(line);
+            if (am.matches()) {
+                int seq = Integer.parseInt(am.group(1));
+                if (seq != lastAnnounceSeq) {
+                    lastAnnounceSeq = seq;
+                    String text = am.group(2);
+                    if (root != null && !text.isEmpty()) {
+                        root.announceForAccessibility(text);
+                        Log.i("FusionUI", "a11y announce: " + text);
+                    }
+                }
+                continue;
+            }
             Matcher m = NODE_LINE.matcher(line);
             if (!m.matches()) continue;
             Node n = new Node();
@@ -654,8 +1072,16 @@ public class FusionActivity extends Activity {
             n.checked = "1".equals(m.group(11));
             n.min = Integer.parseInt(m.group(12));
             n.max = Integer.parseInt(m.group(13));
+            n.live = m.group(14) != null
+                    ? Integer.parseInt(m.group(14)) : 0;
+            n.adjust = "1".equals(m.group(15));
             // Containers are structure, not screen-reader stops.
-            if (!"container".equals(n.role)) nodes.add(n);
+            // Live regions stay even when container-shaped
+            // (toast/status announcements, P1-9).
+            if (!"container".equals(n.role) || n.live > 0) {
+                nodes.add(n);
+            }
+            continue;
         }
         snapshotNodes = nodes;
     }
@@ -687,6 +1113,12 @@ public class FusionActivity extends Activity {
             case "switch": return "android.widget.Switch";
             case "slider": return "android.widget.SeekBar";
             case "scroll": return "android.widget.ScrollView";
+            case "list": return "android.widget.ListView";
+            case "checkbox": return "android.widget.CheckBox";
+            case "radio": return "android.widget.RadioButton";
+            case "progressbar": return "android.widget.ProgressBar";
+            case "separator": return "android.view.View";
+            case "dialog": return "android.app.Dialog";
             case "image": return "android.widget.ImageView";
             default: return "android.widget.TextView";
         }
@@ -741,17 +1173,30 @@ public class FusionActivity extends Activity {
                             info.addAction(AccessibilityNodeInfo
                                     .AccessibilityAction.ACTION_CLICK);
                         }
-                        if ("switch".equals(n.role)) {
+                        if (n.live > 0) {
+                            info.setLiveRegion(n.live == 2
+                                    ? View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE
+                                    : View.ACCESSIBILITY_LIVE_REGION_POLITE);
+                        }
+                        if ("switch".equals(n.role)
+                                || "checkbox".equals(n.role)
+                                || "radio".equals(n.role)) {
                             info.setCheckable(true);
                             info.setChecked(n.checked);
                         }
-                        if ("slider".equals(n.role)) {
+                        if (n.adjust || "slider".equals(n.role)) {
+                            // Adjustable (slider / split divider):
+                            // RangeInfo + scroll actions step it.
+                            int lo = "separator".equals(n.role)
+                                    ? 50 : n.min;
+                            int hi = "separator".equals(n.role)
+                                    ? 950 : n.max;
                             info.setRangeInfo(AccessibilityNodeInfo
                                     .RangeInfo.obtain(
                                             AccessibilityNodeInfo
                                                     .RangeInfo
                                                     .RANGE_TYPE_INT,
-                                            n.min, n.max, n.value));
+                                            lo, hi, n.value));
                             info.addAction(AccessibilityNodeInfo
                                     .AccessibilityAction
                                     .ACTION_SCROLL_FORWARD);
@@ -759,7 +1204,16 @@ public class FusionActivity extends Activity {
                                     .AccessibilityAction
                                     .ACTION_SCROLL_BACKWARD);
                         }
-                        if ("scroll".equals(n.role)) {
+                        if ("progressbar".equals(n.role)) {
+                            info.setRangeInfo(AccessibilityNodeInfo
+                                    .RangeInfo.obtain(
+                                            AccessibilityNodeInfo
+                                                    .RangeInfo
+                                                    .RANGE_TYPE_INT,
+                                            n.min, n.max, n.value));
+                        }
+                        if ("scroll".equals(n.role)
+                                || "list".equals(n.role)) {
                             info.setScrollable(true);
                             info.addAction(AccessibilityNodeInfo
                                     .AccessibilityAction
@@ -807,14 +1261,14 @@ public class FusionActivity extends Activity {
                         }
                         if (action == AccessibilityNodeInfo
                                 .ACTION_SCROLL_FORWARD) {
-                            nativeA11yAction(n.id, "slider".equals(n.role)
+                            nativeA11yAction(n.id, n.adjust
                                     ? A11Y_INCREMENT
                                     : A11Y_SCROLL_FORWARD);
                             return true;
                         }
                         if (action == AccessibilityNodeInfo
                                 .ACTION_SCROLL_BACKWARD) {
-                            nativeA11yAction(n.id, "slider".equals(n.role)
+                            nativeA11yAction(n.id, n.adjust
                                     ? A11Y_DECREMENT
                                     : A11Y_SCROLL_BACKWARD);
                             return true;

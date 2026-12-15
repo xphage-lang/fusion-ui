@@ -61,7 +61,7 @@ Compile and render it today through the prototype compiler
 
 ```sh
 python3 tools/xui_compile.py examples/widgets.xui -o /tmp/widgets.xp --demo-clicks
-$XPHAGE build /tmp/widgets.xp src/aeoncorex/fusion/fusion.xp src/aeoncorex/fusion/font/font.xp src/aeoncorex/fusion/core/core.xp src/aeoncorex/fusion/widgets/widgets.xp src/aeoncorex/fusion/text/text.xp src/aeoncorex/fusion/layout/layout.xp src/aeoncorex/fusion/input/input.xp src/aeoncorex/fusion/animation/animation.xp src/aeoncorex/fusion/render/render.xp
+$XPHAGE build /tmp/widgets.xp src/aeoncorex/fusion/fusion.xp src/aeoncorex/fusion/font/font.xp src/aeoncorex/fusion/core/core.xp src/aeoncorex/fusion/widgets/widgets.xp src/aeoncorex/fusion/text/text.xp src/aeoncorex/fusion/layout/layout.xp src/aeoncorex/fusion/input/input.xp src/aeoncorex/fusion/animation/animation.xp src/aeoncorex/fusion/render/render.xp src/aeoncorex/fusion/resource/resource.xp
 ./a.out out        # writes out/widgets.png (Count: 1 after the demo clicks)
 ```
 
@@ -95,6 +95,30 @@ headless and deterministic:
   `fusion_measure` min/preferred/max constraint protocol.
 - Damage/frame scheduling: scene-signature idle skip with cached
   display list, explicit damage rect, oracle partial repaint.
+- Node lifecycle (audit P0-2): subtree disposal with free-list
+  slot recycling + generation handles (`fusion_dispose`,
+  `fusion_replace_root`, `fusion_dispose_detached` for probe
+  branches, `fusion_handle_valid` stale check), keyed identity
+  (`weave_key`) + `fusion_reconcile_children` (kept nodes retain
+  scroll/caret/field text/focus), mount/dispose hooks. Repeated
+  rebuild plateaus: acceptance 6.8 live/arena stay at one tree
+  over 100 rebuilds (M1 baseline grew to 200); Capsid mobile
+  glue disposes + sweeps per rebuild (host simulation: live 35,
+  arena 123, unchanged over 100 nav + 50 palette cycles).
+- Invalidation + batched mutation (P0-5): per-node layout/paint
+  dirty flags via `fusion_touch` (setters/weaves/input wired),
+  clean-subtree measure/arrange cache skips, whole-layout skip
+  on paint-only frames, oracle damage-repaint subtree skip,
+  DL-diff counter, `fusion_begin_batch`/`fusion_end_batch`
+  coalescing. Measured: typing one char = 3 layout node-passes,
+  3 changed DL commands of 341; toggle = 0 layout, 2 DL changed.
+  Direct field writes bypassing setters are caught by layout/
+  frame signatures and fall back to a safe full pass.
+- Perf counters + budgets (P1-8 harness): live/arena/free node
+  counts, DL count, dirty counts, last-frame layout/paint
+  visited-vs-skipped and DL-changed counters, with budget
+  assertions in the unit suite at ~3-4x measured baselines
+  (10k-row list DL 321, budget 400).
 - SDF atlas text: Inter proportional advances + kerning, real
   Medium/SemiBold weight faces, mono face for code surfaces
   (ASCII 32–126; non-ASCII via shaped shell path).
@@ -175,8 +199,24 @@ headless and deterministic:
   + decoded-JPEG images, scroll list, live FPS + DL command
   count) rendered through the display-list GLES3 backend — for
   real-phone testing.
-- 454/454 unit + 57/57 flux assertions, `.xui` compile+run, and
-  byte-exact golden PPM/PNG comparison (`tests/run_tests.sh`).
+- Audit Stage C (final P0/P1, unreleased): scroll physics
+  (touch-history fling momentum, overscroll rubber-band + edge
+  glow, nested-scroll handoff, transient scrollbar drag),
+  multi-touch gesture recognisers (pinch zoom on image/editor,
+  two-finger pan, recogniser cancellation), resizable split
+  panels (draggable divider, min floors, ratio survives keyed
+  rebuild + state save/restore; Capsid editor/problems split),
+  resource module with LRU byte budget + shell multi-texture
+  cache + context-loss rebuild, Capsid disk persistence
+  (app-private store bridge: files/theme/backend/autosave/
+  split/caret survive restart; in-memory fallback on host),
+  TalkBack depth (live regions, adjustable slider/split,
+  announce queue, icon labels, focus order), golden matrix
+  (widgets dark/light + split-editor oracle screenshots,
+  checksum-compared) and perf budget assertions.
+- 654/654 unit + 57/57 flux assertions, `.xui` compile+run, and
+  byte-exact golden PPM/PNG + golden-matrix comparison
+  (`tests/run_tests.sh`).
 
 ## Run it
 
@@ -185,7 +225,7 @@ headless and deterministic:
 tests/run_tests.sh
 
 # or by hand:
-$XPHAGE build examples/counter.xp src/aeoncorex/fusion/fusion.xp src/aeoncorex/fusion/font/font.xp src/aeoncorex/fusion/core/core.xp src/aeoncorex/fusion/widgets/widgets.xp src/aeoncorex/fusion/text/text.xp src/aeoncorex/fusion/layout/layout.xp src/aeoncorex/fusion/input/input.xp src/aeoncorex/fusion/animation/animation.xp src/aeoncorex/fusion/render/render.xp
+$XPHAGE build examples/counter.xp src/aeoncorex/fusion/fusion.xp src/aeoncorex/fusion/font/font.xp src/aeoncorex/fusion/core/core.xp src/aeoncorex/fusion/widgets/widgets.xp src/aeoncorex/fusion/text/text.xp src/aeoncorex/fusion/layout/layout.xp src/aeoncorex/fusion/input/input.xp src/aeoncorex/fusion/animation/animation.xp src/aeoncorex/fusion/render/render.xp src/aeoncorex/fusion/resource/resource.xp
 ./a.out out        # writes out/counter.ppm and out/counter.png
 ```
 
@@ -205,18 +245,35 @@ Text: ASCII SDF glyphs (Inter proportional, kerning, real
 weight faces, mono code face) with wrap/ellipsis/clip, plus
 cluster-correct segmentation (Bangla conjuncts/vowel signs count
 as one cluster, 2 cells wide) and bidi-lite visual order.
-Non-ASCII clusters travel in the display list as FUSION_DL_TEXT;
-the Android shell rasterises them into a dynamic glyph-atlas
-cache with the platform text stack (Paint = HarfBuzz shaping +
-FreeType, system Noto Bengali), so Bangla renders as shaped
-glyphs on device. The software oracle has no font rasteriser
+Non-ASCII clusters travel in the display list as FUSION_DL_TEXT
+(DL v2, seed packs size/weight/family/font); the Android shell
+measures them with the platform text stack (Paint = HarfBuzz
+shaping + FreeType, system Noto Bengali) and returns advances
+to the engine's LRU metrics cache, so caret/wrap/ellipsis/click
+geometry agrees with the painted glyphs after the first frame
+(script-aware fallback before metrics land, never squeezed).
+Shaped bitmaps share one packed shelf atlas (LRU + free-rect
+reuse) bound once per frame. Runtime asset fonts register via
+`fusion_font_register` + `weave_font_id`; fallback is
+registered font → system per-script font → tofu (alpha atlas:
+colour emoji paint as monochrome silhouettes, stated limit).
+The rich-text editor core (`weave_editor`/`fusion_rich_editor`)
+adds span painting, an XPhage syntax highlighter, line-number
+gutter, virtualised visible-line rendering (1,000-line doc:
+10 lines painted, DL 177 in host tests), long-press word
+selection with drag handles, and an undo/redo stack; Capsid
+mobile wires it with Copy/Cut/Paste (system clipboard bridge)
+and Ctrl+S/P/F hardware chords. The software oracle has no font rasteriser
 and still marks non-ASCII clusters as tofu boxes. Image decoding is
 pure XPhage: PNG (inflate + all filters, colour types 0/2/3/4/6,
 8/16-bit; interlaced rejected loudly), baseline JPEG (Huffman,
 restart markers, subsampling to 4x, nearest upsampling;
 progressive/arithmetic/12-bit/4-component rejected loudly) and
-uncompressed BMP (24/32-bit + 8-bit palette). One decoded asset
-per engine for now. SDF shadows, the full transform stack
+uncompressed BMP (24/32-bit + 8-bit palette). Decoded assets
+live in the resource cache (LRU byte budget, 64MiB default;
+evicted assets fall back to procedural paint, ids stay stable),
+and the Android shell keeps a matching multi-texture GPU cache
+rebuilt after surface/context loss. SDF shadows, the full transform stack
 (rotate/scale/translate, subtree paint + hit-testing; layout
 untransformed, rotated clip is the screen AABB) and spring
 animation are in. IME composition (begin/update/commit/cancel +
@@ -228,13 +285,23 @@ IME phone-verified (Gboard Bangla/English); TalkBack awaiting real-phone verific
 natively in the compiler; the Python prototype is a test oracle
 for the original vocabulary only. Remaining honest limits:
 Vulkan/Metal/D3D12/WebGPU backends, own run-based text shaping
-(non-ASCII still shapes in the platform shell; shaped-cluster
-advance is script-aware fixed px until shell-measured metrics land (P0-3)),
-TalkBack real-phone verification, platform hook implementations
-(haptics/share/notify are engine hooks the shells perform),
-multi-asset GPU texture cache in the Android shell (oracle +
-DL contract carry asset ids), and `probe`/`repeat` evaluate at
-build time (bound Vision templates still re-render reactively).
+(non-ASCII still shapes in the platform shell — HarfBuzz in the
+engine is P2, only when desktop/web needs it; measured metrics
++ packed atlas landed in Stage B, phone re-verification of the
+new atlas/editor/clipboard paths pending the next APK),
+TalkBack real-phone verification (provider + live regions +
+adjustable actions are wired; no phone TalkBack proof claimed),
+persistence/fling/pinch/split phone-feel verification on the
+next APK, haptics/share/notify hook implementations (clipboard
++ font registration + store hooks are performed by the Android
+shell), compiler `.xui` Split/`.key` lowering (split panels and
+keyed identity are builder/glue API until the compiler emits
+them), and `probe`/`repeat` evaluate at
+build time (bound Vision templates still re-render reactively;
+keyed reconciliation is an engine/builder API -- the compiler
+`.xui` lowering does not emit keys yet, and DL emission still
+walks the tree each frame even though layout/damage work is
+skipped for clean subtrees).
 
 ## Layout of this repo
 
@@ -242,13 +309,14 @@ build time (bound Vision templates still re-render reactively).
 - `src/MODULES.md` — engine module map + canonical build list.
 - `src/aeoncorex/fusion/fusion.xp` — engine index (no code; module map + build
   command, kept in every build so it cannot rot).
-- `src/aeoncorex/fusion/core/core.xp` — `Fusion` forge, constants, colours, node arena.
+- `src/aeoncorex/fusion/core/core.xp` — `Fusion` forge, constants, colours, node arena + lifecycle/reconciliation/invalidation.
 - `src/aeoncorex/fusion/widgets/widgets.xp` — builders + `weave_*` modifiers.
 - `src/aeoncorex/fusion/text/text.xp` — text measure / wrap / paint text.
 - `src/aeoncorex/fusion/layout/layout.xp` — flex/box layout.
-- `src/aeoncorex/fusion/input/input.xp` — pointer + keyboard focus, event queue.
+- `src/aeoncorex/fusion/input/input.xp` — pointer/multi-touch gestures, scroll physics, keyboard focus, a11y, event queue.
 - `src/aeoncorex/fusion/animation/animation.xp` — `strand` tweens on an injected clock.
 - `src/aeoncorex/fusion/render/render.xp` — software rasteriser, paint, screenshots.
+- `src/aeoncorex/fusion/resource/resource.xp` — decoded-asset LRU cache, byte budget, context-loss contract.
 - `src/aeoncorex/fusion/font/font.xp` — generated SDF glyph atlas + metrics
   (`tools/gen_font.py`; Inter OFL + DejaVu mono, sources and
   licences in `assets/fonts/`).

@@ -8,7 +8,11 @@
 // Depends on: src/aeoncorex/fusion/font/font.xp only (fusion_new builds the glyph table
 // via fusion_font_build). Every other module depends on this one.
 // Public API: Fusion, FUSION_* constants, fusion_new, fusion_rgb,
-// fusion_color, fusion_add, fusion_set_root. Shared-internal (used
+// fusion_color, fusion_add, fusion_set_root, node lifecycle
+// (fusion_dispose / fusion_replace_root / generation handles),
+// keyed reconciliation (fusion_reconcile_children), dirty
+// invalidation + mutation batching (fusion_touch /
+// fusion_begin_batch) and perf counters. Shared-internal (used
 // across modules, not app-facing): fusion_node, fusion_clamp,
 // fusion_max, fusion_hex_digit, fusion_byte_str.
 // Module map + canonical build list: src/MODULES.md.
@@ -54,6 +58,27 @@ atom FUSION_DIVIDER: int = 17
 atom FUSION_LAZY_LIST: int = 18
 atom FUSION_OVERLAY: int = 19
 atom FUSION_ICON: int = 20
+// Resizable split panels (P1-1): two panes + draggable divider.
+// value_i = first-pane ratio per-mille, min_i/max_i = pane min
+// sizes px, step_i = orientation below.
+atom FUSION_SPLIT: int = 21
+atom FUSION_SPLIT_VERTICAL: int = 0
+atom FUSION_SPLIT_HORIZONTAL: int = 1
+// Gesture recogniser states (P1-3): exactly one recogniser owns
+// a gesture; entering scroll/pinch/split/scrollbar cancels the
+// tap + long-press recognisers (press_cancelled), pinch cancels
+// scroll. fusion_gesture_state exposes it for tests/apps.
+atom FUSION_GESTURE_NONE: int = 0
+atom FUSION_GESTURE_POSSIBLE: int = 1
+atom FUSION_GESTURE_SCROLL: int = 2
+atom FUSION_GESTURE_PINCH: int = 3
+atom FUSION_GESTURE_SPLIT: int = 4
+atom FUSION_GESTURE_SCROLLBAR: int = 5
+// Accessibility live regions (P1-9): 0 off, 1 polite (toast /
+// status), 2 assertive (errors). Serialised in the a11y tree.
+atom FUSION_A11Y_LIVE_OFF: int = 0
+atom FUSION_A11Y_LIVE_POLITE: int = 1
+atom FUSION_A11Y_LIVE_ASSERTIVE: int = 2
 // Text-field keyboard types (weave_keyboard_type).
 atom FUSION_KB_TEXT: int = 0
 atom FUSION_KB_EMAIL: int = 1
@@ -132,6 +157,40 @@ atom FUSION_KEY_PAGE_UP: int = 1012
 atom FUSION_KEY_PAGE_DOWN: int = 1013
 atom FUSION_KEY_SHIFT_LEFT: int = 1014
 atom FUSION_KEY_SHIFT_RIGHT: int = 1015
+atom FUSION_KEY_SHIFT_UP: int = 1016
+atom FUSION_KEY_SHIFT_DOWN: int = 1017
+atom FUSION_KEY_SHIFT_HOME: int = 1018
+atom FUSION_KEY_SHIFT_END: int = 1019
+// Hardware-keyboard chords (P1-4). Ctrl+letter uses the classic
+// control code (letter - 64) so shells that already send control
+// codes keep working; named aliases document the chord contract.
+atom FUSION_KEY_CTRL_A: int = 1
+atom FUSION_KEY_CTRL_C: int = 3
+atom FUSION_KEY_CTRL_F: int = 6
+atom FUSION_KEY_CTRL_P: int = 16
+atom FUSION_KEY_CTRL_S: int = 19
+atom FUSION_KEY_CTRL_V: int = 22
+atom FUSION_KEY_CTRL_X: int = 24
+atom FUSION_KEY_CTRL_Y: int = 25
+atom FUSION_KEY_CTRL_Z: int = 26
+atom FUSION_KEY_CTRL_HOME: int = 1020
+atom FUSION_KEY_CTRL_END: int = 1021
+atom FUSION_KEY_CTRL_LEFT: int = 1022
+atom FUSION_KEY_CTRL_RIGHT: int = 1023
+// Rich-text editor mode (P0-4): a TEXT_FIELD node with
+// editor_mode=1 gains span painting, a line-number gutter and
+// virtualised line rendering. It stays a text field so the IME,
+// accessibility and caret contracts are unchanged.
+atom FUSION_EDITOR_OFF: int = 0
+atom FUSION_EDITOR_RICH: int = 1
+// Span kinds for fusion_span_add / the XPhage highlighter.
+atom FUSION_SPAN_TEXT: int = 0
+atom FUSION_SPAN_KEYWORD: int = 1
+atom FUSION_SPAN_STRING: int = 2
+atom FUSION_SPAN_NUMBER: int = 3
+atom FUSION_SPAN_COMMENT: int = 4
+atom FUSION_SPAN_TYPE: int = 5
+atom FUSION_SPAN_PULSE: int = 6
 
 // Text overflow modes (weave_text_overflow).
 atom FUSION_TEXT_WRAP: int = 0
@@ -167,35 +226,57 @@ atom FUSION_DL_IMAGE: int = 5
 // Shaped text cluster (non-ASCII): dl_text carries the cluster's
 // UTF-8; the shell rasterises it with the platform text stack
 // (Android Paint = HarfBuzz shaping + FreeType rasterisation,
-// system Noto Bengali) into a dynamic glyph-atlas cache texture
-// and samples it. This is what makes Bangla conjuncts/vowel
-// signs render as shaped glyphs instead of '?' (seed 63).
+// system Noto Bengali) into the packed dynamic atlas and samples
+// it. DL v2 seed packs the text style the shell must shape with:
+// seed = milli + style * 10000, style = weight_code (0=400,
+// 1=500, 2=600, 3=700) + family * 4 + font_id * 8. The rect w/h
+// is the engine advance (shell-measured when the metrics cache
+// has landed, script-aware fallback before that); the shell
+// rasterises at natural size and never squeezes to fit.
 atom FUSION_DL_TEXT: int = 6
 
 // Display-list contract version (docs/dl-spec.md). Shells must
 // refuse a version they do not implement instead of guessing at
 // kind numbers. Bump on any kind/seed/semantics change.
-atom FUSION_DL_VERSION: int = 1
+atom FUSION_DL_VERSION: int = 2
 // Capability bits a shell declares / the engine requires.
 atom FUSION_DL_CAP_SHAPED_TEXT: int = 1
 atom FUSION_DL_CAP_IMAGE: int = 2
 atom FUSION_DL_CAP_SHADOW: int = 4
 atom FUSION_DL_CAP_TRANSFORM: int = 8
+atom FUSION_DL_CAP_MEASURED_TEXT: int = 16
+atom FUSION_DL_CAP_PACKED_ATLAS: int = 32
 
 pulse fusion_dl_version() -> int { return FUSION_DL_VERSION }
 pulse fusion_dl_capabilities() -> int {
-    return FUSION_DL_CAP_SHAPED_TEXT + FUSION_DL_CAP_IMAGE + FUSION_DL_CAP_SHADOW + FUSION_DL_CAP_TRANSFORM
+    return FUSION_DL_CAP_SHAPED_TEXT + FUSION_DL_CAP_IMAGE + FUSION_DL_CAP_SHADOW + FUSION_DL_CAP_TRANSFORM + FUSION_DL_CAP_MEASURED_TEXT + FUSION_DL_CAP_PACKED_ATLAS
 }
 // 1 when a shell implementing `shell_version` may consume this DL.
 pulse fusion_dl_check_version(shell_version: int) -> int {
     if shell_version == FUSION_DL_VERSION { return 1 }
     return 0
 }
-// Counters for acceptance/perf harness (M1): live arena size and
-// current display-list command count. Node count only grows today
-// (append-only arena, P0-2) -- the harness measures that baseline.
-pulse fusion_node_count(e: ref Fusion) -> int { return e.kind.len() }
+// Counters for acceptance/perf harness (M1 + P0-2/P0-5/P1-8):
+// live node count (disposed slots do not count), arena capacity
+// (slots ever allocated; plateaus once the free list recycles),
+// free slots waiting for reuse, and the current display-list
+// command count.
+pulse fusion_node_count(e: ref Fusion) -> int { return e.live_count }
+pulse fusion_arena_count(e: ref Fusion) -> int { return e.kind.len() }
+pulse fusion_free_count(e: ref Fusion) -> int { return e.free_list.len() }
 pulse fusion_dl_count(e: ref Fusion) -> int { return e.dl_kind.len() }
+// Per-frame work counters from the last layout/paint pass:
+// nodes actually laid out / painted vs clean subtrees skipped,
+// and how many DL commands changed vs the previous DL frame
+// (typing/small-change proof: changed << total).
+pulse fusion_perf_layout_last(e: ref Fusion) -> int { return e.perf_layout_last }
+pulse fusion_perf_layout_skip_last(e: ref Fusion) -> int { return e.perf_layout_skip_last }
+pulse fusion_perf_paint_last(e: ref Fusion) -> int { return e.perf_paint_last }
+pulse fusion_perf_paint_skip_last(e: ref Fusion) -> int { return e.perf_paint_skip_last }
+pulse fusion_perf_dl_changed_last(e: ref Fusion) -> int { return e.perf_dl_changed_last }
+pulse fusion_dirty_layout_count(e: ref Fusion) -> int { return e.dirty_layout_count }
+pulse fusion_dirty_paint_count(e: ref Fusion) -> int { return e.dirty_paint_count }
+pulse fusion_mutations_since_frame(e: ref Fusion) -> int { return e.mutations_since_frame }
 
 // Strand properties and easings.
 atom FUSION_PROP_ALPHA: int = 0
@@ -486,6 +567,188 @@ forge Fusion {
     oracle_rendered: int
     frames_rendered: int
     frames_skipped: int
+    // Node lifecycle (P0-2): alive=0 slots sit on free_list and
+    // are recycled by fusion_node; generation increments on
+    // dispose so a stale handle (fusion_handle) never validates
+    // against the recycled slot. node_key is the keyed identity
+    // reconciliation matches on ("" = unkeyed). mounted tracks
+    // reachability from root/overlay for mount/dispose hooks
+    // (action ids queued like emit, -1 = no hook).
+    alive: Vec<int>
+    generation: Vec<int>
+    node_key: Vec<str>
+    mounted: Vec<int>
+    mount_action: Vec<int>
+    dispose_action: Vec<int>
+    free_list: Vec<int>
+    live_count: int
+    // Invalidation (P0-5): per-node layout/paint dirty flags.
+    // A mutation marks the node and its ancestors; layout/paint
+    // skip clean subtrees (layout via the measure/arrange caches
+    // below, keyed by dirty_seq so a re-dirtied node never hits
+    // a stale cache entry).
+    dirty_layout: Vec<int>
+    dirty_paint: Vec<int>
+    dirty_seq: Vec<int>
+    dirty_layout_count: int
+    dirty_paint_count: int
+    seq_counter: int
+    lay_nat_aw: Vec<int>
+    lay_nat_ah: Vec<int>
+    lay_nat_w: Vec<int>
+    lay_nat_h: Vec<int>
+    lay_nat_content: Vec<int>
+    lay_nat_seq: Vec<int>
+    lay_arr_x: Vec<int>
+    lay_arr_y: Vec<int>
+    lay_arr_fw: Vec<int>
+    lay_arr_fh: Vec<int>
+    lay_arr_aw: Vec<int>
+    lay_arr_ah: Vec<int>
+    lay_arr_seq: Vec<int>
+    // Mutation batching: between begin/end, touches only mark
+    // dirty; the next frame coalesces them into one layout/paint.
+    batch_depth: int
+    batch_mutations: int
+    mutations_since_frame: int
+    // Perf counters (P1-8) + layout signature guard: direct
+    // field writes that bypass fusion_touch change the layout
+    // signature, which forces a safe full re-layout instead of
+    // trusting stale clean flags.
+    perf_layout_last: int
+    perf_layout_skip_last: int
+    perf_paint_last: int
+    perf_paint_skip_last: int
+    perf_dl_changed_last: int
+    layout_sig: int
+    layout_done: int
+    damage_paint_active: int
+    prev_dl_kind: Vec<int>
+    prev_dl_x: Vec<int>
+    prev_dl_y: Vec<int>
+    prev_dl_w: Vec<int>
+    prev_dl_h: Vec<int>
+    prev_dl_color: Vec<int>
+    prev_dl_seed: Vec<int>
+    prev_dl_text: Vec<str>
+    // ---- Stage B (P0-3/P0-4/P1-4/P1-6) ----
+    // Text-run metrics cache: shell-measured shaped advances
+    // keyed (cluster, milli, weight, family, font_id); advance /
+    // ascent / descent in milli-px. tm_req_* is the batched
+    // per-frame request queue the shell drains and answers via
+    // fusion_text_metrics_provide. tm_version bumps on every
+    // landed measurement so frame/layout signatures re-run.
+    tm_text: Vec<str>
+    tm_milli: Vec<int>
+    tm_weight: Vec<int>
+    tm_family: Vec<int>
+    tm_font: Vec<int>
+    tm_adv: Vec<int>
+    tm_ascent: Vec<int>
+    tm_descent: Vec<int>
+    tm_used: Vec<int>
+    tm_req_text: Vec<str>
+    tm_req_milli: Vec<int>
+    tm_req_weight: Vec<int>
+    tm_req_family: Vec<int>
+    tm_req_font: Vec<int>
+    tm_hits: int
+    tm_misses: int
+    tm_version: int
+    tm_clock: int
+    // Rich-text spans (P0-4): byte range -> colour/weight/kind,
+    // owned by a node. span_version bumps on mutation.
+    span_owner: Vec<int>
+    span_start: Vec<int>
+    span_end: Vec<int>
+    span_color: Vec<int>
+    span_weight: Vec<int>
+    span_kind: Vec<int>
+    span_version: int
+    // Per-node editor/font state.
+    editor_mode: Vec<int>
+    editor_highlight: Vec<int>
+    editor_gutter: Vec<int>
+    editor_first_line: Vec<int>
+    editor_lines_total: Vec<int>
+    editor_lines_painted: Vec<int>
+    editor_handle: Vec<int>
+    editor_follow: Vec<int>
+    font_id: Vec<int>
+    // ---- Stage C (P0-1/P1-1/P1-2/P1-3/P1-5/P1-9) ----
+    // Per-node scroll physics: fling velocity px/s (signed,
+    // + = content scrolling up) and visual overscroll px
+    // (+ pulled past top, - past bottom; scroll_y itself stays
+    // clamped, paint/layout apply the rubber-band offset).
+    scroll_vel: Vec<int>
+    overscroll: Vec<int>
+    a11y_live: Vec<int>
+    // Undo/redo snapshot stacks (P0-4 contract): owner + kind
+    // (0 undo, 1 redo) + text/caret before the edit. Typing and
+    // deleting coalesce within 800ms; undo_suppress stops the
+    // restore itself recording; undo_group batches paste/symbol
+    // inserts into one entry.
+    undo_owner: Vec<int>
+    undo_kind: Vec<int>
+    undo_text: Vec<str>
+    undo_caret: Vec<int>
+    undo_time: Vec<int>
+    undo_tag: Vec<int>
+    undo_suppress: int
+    undo_group: int
+    // Clipboard sync (P1-4): clipboard_seq bumps on every engine
+    // set so the shell can tell a new copy from a stale poll;
+    // shell-originated text lands via fusion_clipboard_sync and
+    // does not echo back as a hook.
+    clipboard_seq: int
+    // App shortcut chords (P1-4): code -> action id queue.
+    sc_code: Vec<int>
+    sc_action: Vec<int>
+    // Runtime font registry (P1-6): id = index + 1 (0 = baked /
+    // system). asset is an XPM/app asset path the shell loads
+    // with its platform font loader (Android Typeface).
+    font_reg_name: Vec<str>
+    font_reg_asset: Vec<str>
+    // Multi-touch pointer table (P1-3): platform pointer id ->
+    // logical x/y. The single-pointer press path above stays the
+    // tap/scroll recogniser; a second pointer promotes the
+    // gesture to pinch / two-finger pan and cancels tap/scroll.
+    ptr_id: Vec<int>
+    ptr_x: Vec<int>
+    ptr_y: Vec<int>
+    gesture_state: int
+    gesture_target: int
+    pinch_start_dist: int
+    pinch_start_scale: int
+    pinch_last_cx: int
+    pinch_last_cy: int
+    // Touch history for fling velocity (P1-2): (time ms, y)
+    // samples of the current press, pruned to the last 120ms.
+    hist_t: Vec<int>
+    hist_y: Vec<int>
+    // Nested-scroll chain (P1-2): scrollable ancestors of the
+    // press, innermost first; a drag delta is consumed inner
+    // until its edge, the remainder hands off outward.
+    press_chain: Vec<int>
+    scrollbar_drag: int
+    scrollbar_grab: int
+    split_drag: int
+    // Live-region announcement queue head (P1-9): toast/status
+    // text + sequence; the shell announces on seq change.
+    a11y_announce: str
+    a11y_announce_seq: int
+    // Resource cache (P1-5, resource.xp): per-asset LRU clock,
+    // byte budget over decoded pixels, stats, and the GPU
+    // context generation (surface loss bumps it; shells must
+    // re-upload every texture whose generation is stale).
+    asset_used: Vec<int>
+    res_budget: int
+    res_clock: int
+    res_evictions: int
+    res_hits: int
+    res_misses: int
+    res_context_gen: int
+    res_gpu_valid: int
 }
 
 pulse fusion_new(fb_w: int, fb_h: int) -> Fusion {
@@ -572,7 +835,70 @@ pulse fusion_new(fb_w: int, fb_h: int) -> Fusion {
         damage_x: 0, damage_y: 0, damage_w: 0, damage_h: 0,
         damage_valid: 0, frame_sig: 0, frame_rendered: 0,
         oracle_sig: 0, oracle_rendered: 0,
-        frames_rendered: 0, frames_skipped: 0
+        frames_rendered: 0, frames_skipped: 0,
+        alive: spawn Vec<int> { }, generation: spawn Vec<int> { },
+        node_key: spawn Vec<str> { }, mounted: spawn Vec<int> { },
+        mount_action: spawn Vec<int> { }, dispose_action: spawn Vec<int> { },
+        free_list: spawn Vec<int> { }, live_count: 0,
+        dirty_layout: spawn Vec<int> { }, dirty_paint: spawn Vec<int> { },
+        dirty_seq: spawn Vec<int> { },
+        dirty_layout_count: 0, dirty_paint_count: 0, seq_counter: 0,
+        lay_nat_aw: spawn Vec<int> { }, lay_nat_ah: spawn Vec<int> { },
+        lay_nat_w: spawn Vec<int> { }, lay_nat_h: spawn Vec<int> { },
+        lay_nat_content: spawn Vec<int> { }, lay_nat_seq: spawn Vec<int> { },
+        lay_arr_x: spawn Vec<int> { }, lay_arr_y: spawn Vec<int> { },
+        lay_arr_fw: spawn Vec<int> { }, lay_arr_fh: spawn Vec<int> { },
+        lay_arr_aw: spawn Vec<int> { }, lay_arr_ah: spawn Vec<int> { },
+        lay_arr_seq: spawn Vec<int> { },
+        batch_depth: 0, batch_mutations: 0, mutations_since_frame: 0,
+        perf_layout_last: 0, perf_layout_skip_last: 0,
+        perf_paint_last: 0, perf_paint_skip_last: 0,
+        perf_dl_changed_last: 0,
+        layout_sig: 0, layout_done: 0, damage_paint_active: 0,
+        prev_dl_kind: spawn Vec<int> { }, prev_dl_x: spawn Vec<int> { },
+        prev_dl_y: spawn Vec<int> { }, prev_dl_w: spawn Vec<int> { },
+        prev_dl_h: spawn Vec<int> { }, prev_dl_color: spawn Vec<int> { },
+        prev_dl_seed: spawn Vec<int> { }, prev_dl_text: spawn Vec<str> { },
+        tm_text: spawn Vec<str> { }, tm_milli: spawn Vec<int> { },
+        tm_weight: spawn Vec<int> { }, tm_family: spawn Vec<int> { },
+        tm_font: spawn Vec<int> { }, tm_adv: spawn Vec<int> { },
+        tm_ascent: spawn Vec<int> { }, tm_descent: spawn Vec<int> { },
+        tm_used: spawn Vec<int> { },
+        tm_req_text: spawn Vec<str> { }, tm_req_milli: spawn Vec<int> { },
+        tm_req_weight: spawn Vec<int> { }, tm_req_family: spawn Vec<int> { },
+        tm_req_font: spawn Vec<int> { },
+        tm_hits: 0, tm_misses: 0, tm_version: 0, tm_clock: 0,
+        span_owner: spawn Vec<int> { }, span_start: spawn Vec<int> { },
+        span_end: spawn Vec<int> { }, span_color: spawn Vec<int> { },
+        span_weight: spawn Vec<int> { }, span_kind: spawn Vec<int> { },
+        span_version: 0,
+        editor_mode: spawn Vec<int> { }, editor_highlight: spawn Vec<int> { },
+        editor_gutter: spawn Vec<int> { }, editor_first_line: spawn Vec<int> { },
+        editor_lines_total: spawn Vec<int> { }, editor_lines_painted: spawn Vec<int> { },
+        editor_handle: spawn Vec<int> { }, editor_follow: spawn Vec<int> { },
+        font_id: spawn Vec<int> { },
+        undo_owner: spawn Vec<int> { }, undo_kind: spawn Vec<int> { },
+        undo_text: spawn Vec<str> { }, undo_caret: spawn Vec<int> { },
+        undo_time: spawn Vec<int> { }, undo_tag: spawn Vec<int> { },
+        undo_suppress: 0, undo_group: 0,
+        clipboard_seq: 0,
+        sc_code: spawn Vec<int> { }, sc_action: spawn Vec<int> { },
+        font_reg_name: spawn Vec<str> { }, font_reg_asset: spawn Vec<str> { },
+        scroll_vel: spawn Vec<int> { }, overscroll: spawn Vec<int> { },
+        a11y_live: spawn Vec<int> { },
+        ptr_id: spawn Vec<int> { }, ptr_x: spawn Vec<int> { },
+        ptr_y: spawn Vec<int> { },
+        gesture_state: 0, gesture_target: -1,
+        pinch_start_dist: 0, pinch_start_scale: 1000,
+        pinch_last_cx: 0, pinch_last_cy: 0,
+        hist_t: spawn Vec<int> { }, hist_y: spawn Vec<int> { },
+        press_chain: spawn Vec<int> { },
+        scrollbar_drag: -1, scrollbar_grab: 0, split_drag: -1,
+        a11y_announce: "", a11y_announce_seq: 0,
+        asset_used: spawn Vec<int> { },
+        res_budget: 67108864, res_clock: 0, res_evictions: 0,
+        res_hits: 0, res_misses: 0, res_context_gen: 1,
+        res_gpu_valid: 1
     }
     fusion_theme_dark(e)
     shadow i = 0
@@ -623,22 +949,304 @@ pulse fusion_color(hex: str) -> int {
 }
 
 // ============================================================ node arena
-// Append / attach / root: the only pulses that grow the tree.
-// Constructors in src/aeoncorex/fusion/widgets/widgets.xp build on fusion_node.
+// Append-or-recycle / attach / root / dispose / reconcile.
+// Constructors in src/aeoncorex/fusion/widgets/widgets.xp build on
+// fusion_node. P0-2 lifecycle: disposing a subtree returns its
+// slots to a free list; fusion_node recycles them (resetting
+// every per-node field) before growing the arena, so repeated
+// rebuild/navigation plateaus instead of appending forever.
+// Generation increments on dispose: a handle taken before
+// disposal never validates against the recycled slot.
+
+pulse fusion_node_valid(e: ref Fusion, id: int) -> int {
+    if id < 0 { return 0 }
+    if id >= e.kind.len() { return 0 }
+    if e.alive[id] == 0 { return 0 }
+    return 1
+}
+
+pulse fusion_node_alive(e: ref Fusion, id: int) -> int {
+    return fusion_node_valid(e, id)
+}
+
+pulse fusion_node_generation(e: ref Fusion, id: int) -> int {
+    if id < 0 { return -1 }
+    if id >= e.kind.len() { return -1 }
+    return e.generation[id]
+}
+
+// Generation-tagged handle: id in the low 20 bits, generation
+// above. fusion_handle_valid is the stale-use check apps (and
+// glue holding node ids across rebuilds) must use after disposal
+// or slot reuse; a bare id alone cannot distinguish incarnations.
+pulse fusion_handle(e: ref Fusion, id: int) -> int {
+    if fusion_node_valid(e, id) == 0 { return -1 }
+    return e.generation[id] * 1048576 + id
+}
+
+pulse fusion_handle_id(handle: int) -> int {
+    if handle < 0 { return -1 }
+    return handle % 1048576
+}
+
+pulse fusion_handle_valid(e: ref Fusion, handle: int) -> int {
+    if handle < 0 { return 0 }
+    atom id = fusion_handle_id(handle)
+    if fusion_node_valid(e, id) == 0 { return 0 }
+    if e.generation[id] != handle / 1048576 { return 0 }
+    return 1
+}
+
+// ---- invalidation + batching (P0-5) ----
+// fusion_touch is the one mutation entry setters/weaves/input
+// call: it marks layout and/or paint dirty on the node and every
+// ancestor (ancestors must re-measure/repaint around it), counts
+// the mutation, and -- inside a batch -- defers all frame work
+// to the next render, which coalesces the whole batch into one
+// layout/paint pass. Direct field writes bypass this; the
+// layout/frame signatures in layout.xp/render.xp catch those
+// and fall back to a safe full pass (honest limit, by design).
+pulse fusion_mark_dirty(e: mut_ref Fusion, id: int, layout: int, paint: int) {
+    if fusion_node_valid(e, id) == 0 { return }
+    shadow cur = id
+    while cur != -1 {
+        if layout != 0 {
+            if e.dirty_layout[cur] == 0 {
+                e.dirty_layout[cur] = 1
+                e.dirty_layout_count = e.dirty_layout_count + 1
+            }
+            e.seq_counter = e.seq_counter + 1
+            e.dirty_seq[cur] = e.seq_counter
+        }
+        if paint != 0 {
+            if e.dirty_paint[cur] == 0 {
+                e.dirty_paint[cur] = 1
+                e.dirty_paint_count = e.dirty_paint_count + 1
+            }
+        }
+        cur = e.parent[cur]
+    }
+}
+
+pulse fusion_touch(e: mut_ref Fusion, id: int, layout: int, paint: int) {
+    if fusion_node_valid(e, id) == 0 { return }
+    fusion_mark_dirty(e, id, layout, paint)
+    e.mutations_since_frame = e.mutations_since_frame + 1
+    if e.batch_depth > 0 {
+        e.batch_mutations = e.batch_mutations + 1
+    }
+}
+
+// Mark a whole subtree (reparenting, direct-write fallback).
+pulse fusion_mark_subtree_dirty(e: mut_ref Fusion, id: int, layout: int, paint: int) {
+    if fusion_node_valid(e, id) == 0 { return }
+    if layout != 0 {
+        if e.dirty_layout[id] == 0 {
+            e.dirty_layout[id] = 1
+            e.dirty_layout_count = e.dirty_layout_count + 1
+        }
+        e.seq_counter = e.seq_counter + 1
+        e.dirty_seq[id] = e.seq_counter
+    }
+    if paint != 0 {
+        if e.dirty_paint[id] == 0 {
+            e.dirty_paint[id] = 1
+            e.dirty_paint_count = e.dirty_paint_count + 1
+        }
+    }
+    shadow child = e.first_child[id]
+    while child != -1 {
+        fusion_mark_subtree_dirty(e, child, layout, paint)
+        child = e.next_sibling[child]
+    }
+}
+
+pulse fusion_clear_dirty_layout(e: mut_ref Fusion, id: int) {
+    if e.dirty_layout[id] == 1 {
+        e.dirty_layout[id] = 0
+        e.dirty_layout_count = e.dirty_layout_count - 1
+    }
+}
+
+pulse fusion_clear_dirty_paint(e: mut_ref Fusion, id: int) {
+    if e.dirty_paint[id] == 1 {
+        e.dirty_paint[id] = 0
+        e.dirty_paint_count = e.dirty_paint_count - 1
+    }
+}
+
+// Batched flux/mutation: nestable. end returns how many touches
+// the outermost batch coalesced (0 for an inner end).
+pulse fusion_begin_batch(e: mut_ref Fusion) {
+    if e.batch_depth == 0 { e.batch_mutations = 0 }
+    e.batch_depth = e.batch_depth + 1
+}
+
+pulse fusion_end_batch(e: mut_ref Fusion) -> int {
+    if e.batch_depth <= 0 { return 0 }
+    e.batch_depth = e.batch_depth - 1
+    if e.batch_depth == 0 { return e.batch_mutations }
+    return 0
+}
+
+pulse fusion_batch_depth(e: ref Fusion) -> int { return e.batch_depth }
+
+// ---- mount / dispose hooks ----
+// Mount = becomes reachable from root/overlay; dispose hook
+// fires on fusion_dispose. Hooks are action ids queued into the
+// same event queue as emit/absorb, so apps absorb them with the
+// existing drain loop. -1 (default) = no hook, no event.
+pulse fusion_mount_subtree(e: mut_ref Fusion, id: int) {
+    if fusion_node_valid(e, id) == 0 { return }
+    if e.mounted[id] == 0 {
+        e.mounted[id] = 1
+        if e.mount_action[id] >= 0 { e.events.push(e.mount_action[id]) }
+    }
+    shadow child = e.first_child[id]
+    while child != -1 {
+        fusion_mount_subtree(e, child)
+        child = e.next_sibling[child]
+    }
+}
+
+pulse fusion_unmount_subtree(e: mut_ref Fusion, id: int) {
+    if id < 0 { return }
+    if id >= e.kind.len() { return }
+    e.mounted[id] = 0
+    shadow child = e.first_child[id]
+    while child != -1 {
+        fusion_unmount_subtree(e, child)
+        child = e.next_sibling[child]
+    }
+}
+
+pulse fusion_node_mounted(e: ref Fusion, id: int) -> int {
+    if fusion_node_valid(e, id) == 0 { return 0 }
+    return e.mounted[id]
+}
+
+// Reset every per-node field to builder defaults. Used for both
+// fresh slots and recycled ones, so a reused id can never leak
+// the previous incarnation's state (text, scroll, caret, key...).
+pulse fusion_node_reset(e: mut_ref Fusion, id: int, kind: int, text: str) {
+    e.kind[id] = kind
+    e.parent[id] = -1
+    e.first_child[id] = -1
+    e.last_child[id] = -1
+    e.next_sibling[id] = -1
+    e.text[id] = text
+    e.action[id] = -1
+    e.pad_x[id] = 0
+    e.pad_y[id] = 0
+    e.gap[id] = 0
+    e.bg[id] = -1
+    e.fg[id] = 0xFFFFFFFF
+    e.radius[id] = 0
+    e.fixed_w[id] = -1
+    e.fixed_h[id] = -1
+    e.weight[id] = 0
+    e.fill_w[id] = 0
+    e.fill_h[id] = 0
+    e.font_scale[id] = 1
+    e.align[id] = FUSION_START
+    e.justify[id] = FUSION_START
+    e.x[id] = 0
+    e.y[id] = 0
+    e.w[id] = 0
+    e.h[id] = 0
+    e.alpha[id] = 255
+    e.offset_x[id] = 0
+    e.offset_y[id] = 0
+    e.shadow_dx[id] = 0
+    e.shadow_dy[id] = 0
+    e.shadow_blur[id] = 0
+    e.shadow_alpha[id] = 0
+    e.scale_milli[id] = 1000
+    e.scale_y_milli[id] = 1000
+    e.rotate_cdeg[id] = 0
+    e.translate_x[id] = 0
+    e.translate_y[id] = 0
+    e.text_overflow[id] = FUSION_TEXT_WRAP
+    e.scroll_y[id] = 0
+    e.content_h[id] = 0
+    e.placeholder[id] = ""
+    e.a11y_label[id] = ""
+    e.value_i[id] = 0
+    e.min_i[id] = 0
+    e.max_i[id] = 0
+    e.step_i[id] = 1
+    e.caret[id] = 0
+    e.text_scroll[id] = 0
+    e.hue_i[id] = -1
+    e.font_milli[id] = 1000
+    e.font_weight[id] = 400
+    e.font_family[id] = FUSION_FONT_UI
+    e.min_w[id] = -1
+    e.min_h[id] = -1
+    e.max_w[id] = -1
+    e.max_h[id] = -1
+    e.letter_spacing[id] = 0
+    e.theme_role[id] = 0
+    e.disabled[id] = 0
+    e.sel_anchor[id] = -1
+    e.editor_mode[id] = 0
+    e.editor_highlight[id] = 0
+    e.editor_gutter[id] = 0
+    e.editor_first_line[id] = 0
+    e.editor_lines_total[id] = 0
+    e.editor_lines_painted[id] = 0
+    e.editor_handle[id] = -1
+    e.editor_follow[id] = 1
+    e.font_id[id] = 0
+    e.scroll_vel[id] = 0
+    e.overscroll[id] = 0
+    e.a11y_live[id] = 0
+    e.kb_type[id] = 0
+    e.error_i[id] = 0
+    e.err_text[id] = ""
+    e.multiline[id] = 0
+    e.alive[id] = 1
+    e.node_key[id] = ""
+    e.mounted[id] = 0
+    e.mount_action[id] = -1
+    e.dispose_action[id] = -1
+    e.dirty_layout[id] = 1
+    e.dirty_paint[id] = 1
+    e.dirty_layout_count = e.dirty_layout_count + 1
+    e.dirty_paint_count = e.dirty_paint_count + 1
+    e.seq_counter = e.seq_counter + 1
+    e.dirty_seq[id] = e.seq_counter
+    e.lay_nat_seq[id] = -1
+    e.lay_arr_seq[id] = -1
+    e.live_count = e.live_count + 1
+}
+
 pulse fusion_node(e: mut_ref Fusion, kind: int, text: str) -> int {
+    if e.free_list.len() > 0 {
+        atom reused = e.free_list[e.free_list.len() - 1]
+        shadow rest: Vec<int> = spawn Vec<int> { }
+        shadow i = 0
+        while i < e.free_list.len() - 1 {
+            rest.push(e.free_list[i])
+            i += 1
+        }
+        e.free_list = rest
+        fusion_node_reset(e, reused, kind, text)
+        return reused
+    }
     atom id = e.kind.len()
-    e.kind.push(kind)
+    e.kind.push(0)
     e.parent.push(-1)
     e.first_child.push(-1)
     e.last_child.push(-1)
     e.next_sibling.push(-1)
-    e.text.push(text)
+    e.text.push("")
     e.action.push(-1)
     e.pad_x.push(0)
     e.pad_y.push(0)
     e.gap.push(0)
     e.bg.push(-1)
-    e.fg.push(0xFFFFFFFF)
+    e.fg.push(0)
     e.radius.push(0)
     e.fixed_w.push(-1)
     e.fixed_h.push(-1)
@@ -646,8 +1254,8 @@ pulse fusion_node(e: mut_ref Fusion, kind: int, text: str) -> int {
     e.fill_w.push(0)
     e.fill_h.push(0)
     e.font_scale.push(1)
-    e.align.push(FUSION_START)
-    e.justify.push(FUSION_START)
+    e.align.push(0)
+    e.justify.push(0)
     e.x.push(0)
     e.y.push(0)
     e.w.push(0)
@@ -664,7 +1272,7 @@ pulse fusion_node(e: mut_ref Fusion, kind: int, text: str) -> int {
     e.rotate_cdeg.push(0)
     e.translate_x.push(0)
     e.translate_y.push(0)
-    e.text_overflow.push(FUSION_TEXT_WRAP)
+    e.text_overflow.push(0)
     e.scroll_y.push(0)
     e.content_h.push(0)
     e.placeholder.push("")
@@ -678,7 +1286,7 @@ pulse fusion_node(e: mut_ref Fusion, kind: int, text: str) -> int {
     e.hue_i.push(-1)
     e.font_milli.push(1000)
     e.font_weight.push(400)
-    e.font_family.push(FUSION_FONT_UI)
+    e.font_family.push(0)
     e.min_w.push(-1)
     e.min_h.push(-1)
     e.max_w.push(-1)
@@ -687,26 +1295,541 @@ pulse fusion_node(e: mut_ref Fusion, kind: int, text: str) -> int {
     e.theme_role.push(0)
     e.disabled.push(0)
     e.sel_anchor.push(-1)
+    e.editor_mode.push(0)
+    e.editor_highlight.push(0)
+    e.editor_gutter.push(0)
+    e.editor_first_line.push(0)
+    e.editor_lines_total.push(0)
+    e.editor_lines_painted.push(0)
+    e.editor_handle.push(-1)
+    e.editor_follow.push(1)
+    e.font_id.push(0)
+    e.scroll_vel.push(0)
+    e.overscroll.push(0)
+    e.a11y_live.push(0)
     e.kb_type.push(0)
     e.error_i.push(0)
     e.err_text.push("")
     e.multiline.push(0)
+    e.alive.push(0)
+    e.generation.push(0)
+    e.node_key.push("")
+    e.mounted.push(0)
+    e.mount_action.push(-1)
+    e.dispose_action.push(-1)
+    e.dirty_layout.push(0)
+    e.dirty_paint.push(0)
+    e.dirty_seq.push(0)
+    e.lay_nat_aw.push(0)
+    e.lay_nat_ah.push(0)
+    e.lay_nat_w.push(0)
+    e.lay_nat_h.push(0)
+    e.lay_nat_content.push(0)
+    e.lay_nat_seq.push(-1)
+    e.lay_arr_x.push(0)
+    e.lay_arr_y.push(0)
+    e.lay_arr_fw.push(0)
+    e.lay_arr_fh.push(0)
+    e.lay_arr_aw.push(0)
+    e.lay_arr_ah.push(0)
+    e.lay_arr_seq.push(-1)
+    fusion_node_reset(e, id, kind, text)
     return id
 }
 
+// Detach a node from its parent's child chain (keeps subtree).
+pulse fusion_detach(e: mut_ref Fusion, child: int) {
+    if fusion_node_valid(e, child) == 0 { return }
+    atom parent = e.parent[child]
+    if parent >= 0 {
+        shadow prev = -1
+        shadow cur = e.first_child[parent]
+        while cur != -1 {
+            if cur == child { break }
+            prev = cur
+            cur = e.next_sibling[cur]
+        }
+        if cur == child {
+            if prev == -1 {
+                e.first_child[parent] = e.next_sibling[child]
+            } else {
+                e.next_sibling[prev] = e.next_sibling[child]
+            }
+            if e.last_child[parent] == child {
+                e.last_child[parent] = prev
+            }
+        }
+        fusion_touch(e, parent, 1, 1)
+    }
+    e.parent[child] = -1
+    e.next_sibling[child] = -1
+    fusion_unmount_subtree(e, child)
+}
+
 pulse fusion_add(e: mut_ref Fusion, parent: int, child: int) -> int {
+    if fusion_node_valid(e, parent) == 0 { return child }
+    if fusion_node_valid(e, child) == 0 { return child }
+    if e.parent[child] != -1 { fusion_detach(e, child) }
     e.parent[child] = parent
+    e.next_sibling[child] = -1
     if e.first_child[parent] == -1 {
         e.first_child[parent] = child
     } else {
         e.next_sibling[e.last_child[parent]] = child
     }
     e.last_child[parent] = child
+    fusion_mark_subtree_dirty(e, child, 1, 1)
+    fusion_touch(e, parent, 1, 1)
+    if e.mounted[parent] == 1 { fusion_mount_subtree(e, child) }
     return child
 }
 
 pulse fusion_set_root(e: mut_ref Fusion, id: int) {
+    if fusion_node_valid(e, id) == 0 {
+        e.root = -1
+        return
+    }
     e.root = id
+    fusion_mount_subtree(e, id)
+    fusion_touch(e, id, 1, 1)
+}
+
+// Collect subtree ids (root first) into out.
+pulse fusion_collect_subtree(e: ref Fusion, id: int, out: mut_ref Vec<int>) {
+    if fusion_node_valid(e, id) == 0 { return }
+    out.push(id)
+    shadow child = e.first_child[id]
+    while child != -1 {
+        fusion_collect_subtree(e, child, out)
+        child = e.next_sibling[child]
+    }
+}
+
+pulse fusion_subtree_count(e: ref Fusion, id: int) -> int {
+    shadow ids: Vec<int> = spawn Vec<int> { }
+    fusion_collect_subtree(e, id, ids)
+    return ids.len()
+}
+
+pulse fusion_id_in(ids: Vec<int>, id: int) -> int {
+    shadow i = 0
+    while i < ids.len() {
+        if ids[i] == id { return 1 }
+        i += 1
+    }
+    return 0
+}
+
+// Dispose a whole subtree: fire dispose hooks, purge lazy-list
+// rows and animations it owned, clear focus/hover/press/root/
+// overlay/nav references into it, free strings, bump generation
+// and return every slot to the free list for reuse. Returns how
+// many nodes were disposed (0 for an already-dead id: double
+// dispose is safe and cannot free a recycled incarnation,
+// because the slot is only dead until fusion_node revives it --
+// callers holding bare ids across a rebuild must still prefer
+// handles; see fusion_handle).
+pulse fusion_dispose(e: mut_ref Fusion, id: int) -> int {
+    if fusion_node_valid(e, id) == 0 { return 0 }
+    shadow ids: Vec<int> = spawn Vec<int> { }
+    fusion_collect_subtree(e, id, ids)
+    fusion_detach(e, id)
+    // References into the subtree must not dangle into a slot
+    // that is about to be recycled for an unrelated node.
+    if fusion_id_in(ids, e.root) == 1 { e.root = -1 }
+    if fusion_id_in(ids, e.focus) == 1 {
+        e.focus = -1
+        e.focus_visible = 0
+    }
+    if fusion_id_in(ids, e.hover) == 1 { e.hover = -1 }
+    if fusion_id_in(ids, e.pressed) == 1 { e.pressed = -1 }
+    if fusion_id_in(ids, e.press_scroll) == 1 { e.press_scroll = -1 }
+    shadow overlays: Vec<int> = spawn Vec<int> { }
+    shadow oi = 0
+    while oi < e.overlay_stack.len() {
+        if fusion_id_in(ids, e.overlay_stack[oi]) == 0 {
+            overlays.push(e.overlay_stack[oi])
+        }
+        oi += 1
+    }
+    e.overlay_stack = overlays
+    shadow nav_roots: Vec<int> = spawn Vec<int> { }
+    shadow nav_routes: Vec<str> = spawn Vec<str> { }
+    shadow nav_params: Vec<str> = spawn Vec<str> { }
+    shadow ni = 0
+    while ni < e.nav_root.len() {
+        if fusion_id_in(ids, e.nav_root[ni]) == 0 {
+            nav_roots.push(e.nav_root[ni])
+            nav_routes.push(e.nav_route[ni])
+            nav_params.push(e.nav_param[ni])
+        }
+        ni += 1
+    }
+    e.nav_root = nav_roots
+    e.nav_route = nav_routes
+    e.nav_param = nav_params
+    // Lazy-list rows owned by disposed lists.
+    shadow owners: Vec<int> = spawn Vec<int> { }
+    shadow labels: Vec<str> = spawn Vec<str> { }
+    shadow subs: Vec<str> = spawn Vec<str> { }
+    shadow li = 0
+    while li < e.list_owner.len() {
+        if fusion_id_in(ids, e.list_owner[li]) == 0 {
+            owners.push(e.list_owner[li])
+            labels.push(e.list_label[li])
+            subs.push(e.list_sub[li])
+        }
+        li += 1
+    }
+    e.list_owner = owners
+    e.list_label = labels
+    e.list_sub = subs
+    // Spans + undo snapshots owned by disposed nodes (a recycled
+    // slot must never inherit another editor's spans/history).
+    shadow spo: Vec<int> = spawn Vec<int> { }
+    shadow sps: Vec<int> = spawn Vec<int> { }
+    shadow spe: Vec<int> = spawn Vec<int> { }
+    shadow spc: Vec<int> = spawn Vec<int> { }
+    shadow spw: Vec<int> = spawn Vec<int> { }
+    shadow spk: Vec<int> = spawn Vec<int> { }
+    shadow spi = 0
+    while spi < e.span_owner.len() {
+        if fusion_id_in(ids, e.span_owner[spi]) == 0 {
+            spo.push(e.span_owner[spi])
+            sps.push(e.span_start[spi])
+            spe.push(e.span_end[spi])
+            spc.push(e.span_color[spi])
+            spw.push(e.span_weight[spi])
+            spk.push(e.span_kind[spi])
+        }
+        spi += 1
+    }
+    e.span_owner = spo
+    e.span_start = sps
+    e.span_end = spe
+    e.span_color = spc
+    e.span_weight = spw
+    e.span_kind = spk
+    shadow uno: Vec<int> = spawn Vec<int> { }
+    shadow unk: Vec<int> = spawn Vec<int> { }
+    shadow unt: Vec<str> = spawn Vec<str> { }
+    shadow unc: Vec<int> = spawn Vec<int> { }
+    shadow unm: Vec<int> = spawn Vec<int> { }
+    shadow ung: Vec<int> = spawn Vec<int> { }
+    shadow uni = 0
+    while uni < e.undo_owner.len() {
+        if fusion_id_in(ids, e.undo_owner[uni]) == 0 {
+            uno.push(e.undo_owner[uni])
+            unk.push(e.undo_kind[uni])
+            unt.push(e.undo_text[uni])
+            unc.push(e.undo_caret[uni])
+            unm.push(e.undo_time[uni])
+            ung.push(e.undo_tag[uni])
+        }
+        uni += 1
+    }
+    e.undo_owner = uno
+    e.undo_kind = unk
+    e.undo_text = unt
+    e.undo_caret = unc
+    e.undo_time = unm
+    e.undo_tag = ung
+    // Animations targeting disposed nodes.
+    shadow ai = 0
+    while ai < e.anim_node.len() {
+        if fusion_id_in(ids, e.anim_node[ai]) == 1 {
+            e.anim_kind[ai] = 2
+        }
+        ai += 1
+    }
+    shadow i = 0
+    while i < ids.len() {
+        atom node = ids[i]
+        if e.dispose_action[node] >= 0 {
+            e.events.push(e.dispose_action[node])
+        }
+        fusion_clear_dirty_layout(e, node)
+        fusion_clear_dirty_paint(e, node)
+        e.alive[node] = 0
+        e.mounted[node] = 0
+        e.generation[node] = e.generation[node] + 1
+        e.parent[node] = -1
+        e.first_child[node] = -1
+        e.last_child[node] = -1
+        e.next_sibling[node] = -1
+        e.text[node] = ""
+        e.placeholder[node] = ""
+        e.a11y_label[node] = ""
+        e.err_text[node] = ""
+        e.node_key[node] = ""
+        e.action[node] = -1
+        e.mount_action[node] = -1
+        e.dispose_action[node] = -1
+        e.live_count = e.live_count - 1
+        e.free_list.push(node)
+        i += 1
+    }
+    e.layout_done = 0
+    return ids.len()
+}
+
+// Replace the current root with an already-built new root,
+// disposing the old tree (the Capsid screen-switch pattern when
+// the new tree is built first). Live count plateaus at one tree;
+// arena capacity plateaus at two. Disposing before building
+// (Capsid glue) plateaus capacity at one tree.
+pulse fusion_replace_root(e: mut_ref Fusion, new_root: int) -> int {
+    atom old_root = e.root
+    fusion_set_root(e, new_root)
+    if old_root >= 0 {
+        if old_root != new_root {
+            return fusion_dispose(e, old_root)
+        }
+    }
+    return 0
+}
+
+// Dispose every live subtree not reachable from root, the
+// overlay stack or the navigation stack. Compiler probe/diverge
+// lowering builds every branch and attaches only the selected
+// one, so a rebuild leaves the unselected branches as detached
+// live subtrees; sweeping after build (Capsid glue does) keeps
+// live count at one attached tree. Do not call while holding a
+// detached subtree you intend to reattach later (async kept
+// content): it will be disposed. Nav/overlay trees are
+// reachable and survive. Returns nodes disposed.
+pulse fusion_dispose_detached(e: mut_ref Fusion) -> int {
+    shadow reachable: Vec<int> = spawn Vec<int> { }
+    if e.root >= 0 { fusion_collect_subtree(e, e.root, reachable) }
+    shadow oi = 0
+    while oi < e.overlay_stack.len() {
+        fusion_collect_subtree(e, e.overlay_stack[oi], reachable)
+        oi += 1
+    }
+    shadow ni = 0
+    while ni < e.nav_root.len() {
+        fusion_collect_subtree(e, e.nav_root[ni], reachable)
+        ni += 1
+    }
+    shadow doomed: Vec<int> = spawn Vec<int> { }
+    shadow i = 0
+    while i < e.kind.len() {
+        if e.alive[i] == 1 {
+            if e.parent[i] == -1 {
+                if fusion_id_in(reachable, i) == 0 {
+                    doomed.push(i)
+                }
+            }
+        }
+        i += 1
+    }
+    shadow disposed = 0
+    shadow di = 0
+    while di < doomed.len() {
+        disposed = disposed + fusion_dispose(e, doomed[di])
+        di += 1
+    }
+    return disposed
+}
+
+// ---- keyed identity + reconciliation (P0-2) ----
+// weave_key (widgets.xp) tags a node; reconcile matches a freshly
+// built child list against the live children by key (same kind),
+// falling back to position among unkeyed same-kind children --
+// the probe/repeat/Stream/Capsid-rebuild contract. Kept nodes
+// retain identity and state (scroll, caret, field text, toggle/
+// slider/lazy value, focus inside them); their declarative props
+// update from the new node and their children reconcile
+// recursively. Unmatched old children dispose, unmatched new
+// children adopt, duplicate new incarnations of kept nodes
+// dispose. Returns how many children were kept by identity.
+pulse fusion_node_key(e: ref Fusion, id: int) -> str {
+    if fusion_node_valid(e, id) == 0 { return "" }
+    return e.node_key[id]
+}
+
+pulse fusion_find_key(e: ref Fusion, parent: int, key: str) -> int {
+    if fusion_node_valid(e, parent) == 0 { return -1 }
+    shadow child = e.first_child[parent]
+    while child != -1 {
+        if e.node_key[child] == key { return child }
+        child = e.next_sibling[child]
+    }
+    return -1
+}
+
+// Copy declarative props src -> dst, preserving dst state.
+pulse fusion_copy_props(e: mut_ref Fusion, dst: int, src: int) {
+    e.action[dst] = e.action[src]
+    e.pad_x[dst] = e.pad_x[src]
+    e.pad_y[dst] = e.pad_y[src]
+    e.gap[dst] = e.gap[src]
+    e.bg[dst] = e.bg[src]
+    e.fg[dst] = e.fg[src]
+    e.radius[dst] = e.radius[src]
+    e.fixed_w[dst] = e.fixed_w[src]
+    e.fixed_h[dst] = e.fixed_h[src]
+    e.weight[dst] = e.weight[src]
+    e.fill_w[dst] = e.fill_w[src]
+    e.fill_h[dst] = e.fill_h[src]
+    e.font_scale[dst] = e.font_scale[src]
+    e.align[dst] = e.align[src]
+    e.justify[dst] = e.justify[src]
+    e.alpha[dst] = e.alpha[src]
+    e.shadow_dx[dst] = e.shadow_dx[src]
+    e.shadow_dy[dst] = e.shadow_dy[src]
+    e.shadow_blur[dst] = e.shadow_blur[src]
+    e.shadow_alpha[dst] = e.shadow_alpha[src]
+    e.scale_milli[dst] = e.scale_milli[src]
+    e.scale_y_milli[dst] = e.scale_y_milli[src]
+    e.rotate_cdeg[dst] = e.rotate_cdeg[src]
+    e.translate_x[dst] = e.translate_x[src]
+    e.translate_y[dst] = e.translate_y[src]
+    e.text_overflow[dst] = e.text_overflow[src]
+    e.placeholder[dst] = e.placeholder[src]
+    e.a11y_label[dst] = e.a11y_label[src]
+    e.min_i[dst] = e.min_i[src]
+    e.max_i[dst] = e.max_i[src]
+    e.step_i[dst] = e.step_i[src]
+    e.hue_i[dst] = e.hue_i[src]
+    e.font_milli[dst] = e.font_milli[src]
+    e.font_weight[dst] = e.font_weight[src]
+    e.font_family[dst] = e.font_family[src]
+    e.min_w[dst] = e.min_w[src]
+    e.min_h[dst] = e.min_h[src]
+    e.max_w[dst] = e.max_w[src]
+    e.max_h[dst] = e.max_h[src]
+    e.letter_spacing[dst] = e.letter_spacing[src]
+    e.theme_role[dst] = e.theme_role[src]
+    e.disabled[dst] = e.disabled[src]
+    e.kb_type[dst] = e.kb_type[src]
+    e.multiline[dst] = e.multiline[src]
+    e.editor_mode[dst] = e.editor_mode[src]
+    e.editor_highlight[dst] = e.editor_highlight[src]
+    e.editor_gutter[dst] = e.editor_gutter[src]
+    e.font_id[dst] = e.font_id[src]
+    e.a11y_live[dst] = e.a11y_live[src]
+    e.mount_action[dst] = e.mount_action[src]
+    e.dispose_action[dst] = e.dispose_action[src]
+    // Text updates except a text field's user value; value_i is
+    // state for stateful kinds, declarative for the rest.
+    if e.kind[dst] != FUSION_TEXT_FIELD {
+        e.text[dst] = e.text[src]
+    }
+    shadow stateful = 0
+    if e.kind[dst] == FUSION_TOGGLE { stateful = 1 }
+    if e.kind[dst] == FUSION_CHECKBOX { stateful = 1 }
+    if e.kind[dst] == FUSION_RADIO { stateful = 1 }
+    if e.kind[dst] == FUSION_SLIDER { stateful = 1 }
+    if e.kind[dst] == FUSION_LAZY_LIST { stateful = 1 }
+    if e.kind[dst] == FUSION_CHIP { stateful = 1 }
+    // Split ratio is user state: a keyed rebuild keeps the
+    // divider where the user dragged it (P1-1).
+    if e.kind[dst] == FUSION_SPLIT { stateful = 1 }
+    if stateful == 0 { e.value_i[dst] = e.value_i[src] }
+    fusion_touch(e, dst, 1, 1)
+}
+
+pulse fusion_reconcile_children(e: mut_ref Fusion, parent: int, new_children: Vec<int>) -> int {
+    if fusion_node_valid(e, parent) == 0 { return 0 }
+    shadow old_children: Vec<int> = spawn Vec<int> { }
+    shadow cur = e.first_child[parent]
+    while cur != -1 {
+        old_children.push(cur)
+        cur = e.next_sibling[cur]
+    }
+    shadow result: Vec<int> = spawn Vec<int> { }
+    shadow used_old: Vec<int> = spawn Vec<int> { }
+    shadow kept = 0
+    shadow ni = 0
+    while ni < new_children.len() {
+        atom fresh = new_children[ni]
+        shadow match = -1
+        if fusion_node_valid(e, fresh) == 1 {
+            if e.node_key[fresh].len() > 0 {
+                shadow oi = 0
+                while oi < old_children.len() {
+                    atom old = old_children[oi]
+                    if fusion_id_in(used_old, old) == 0 {
+                        if e.node_key[old] == e.node_key[fresh] {
+                            if e.kind[old] == e.kind[fresh] {
+                                match = old
+                            }
+                        }
+                    }
+                    oi += 1
+                }
+            } else {
+                // Unkeyed: position among unkeyed same-kind.
+                shadow oi2 = 0
+                while oi2 < old_children.len() {
+                    atom old2 = old_children[oi2]
+                    if match == -1 {
+                        if fusion_id_in(used_old, old2) == 0 {
+                            if e.node_key[old2].len() == 0 {
+                                if e.kind[old2] == e.kind[fresh] {
+                                    match = old2
+                                }
+                            }
+                        }
+                    }
+                    oi2 += 1
+                }
+            }
+        }
+        if match >= 0 {
+            used_old.push(match)
+            fusion_copy_props(e, match, fresh)
+            shadow fresh_children: Vec<int> = spawn Vec<int> { }
+            shadow fc = e.first_child[fresh]
+            while fc != -1 {
+                fresh_children.push(fc)
+                fc = e.next_sibling[fc]
+            }
+            fusion_reconcile_children(e, match, fresh_children)
+            // Dispose only the duplicate shell: its children were
+            // adopted/kept above, so detach them from fresh first
+            // by clearing its child chain after reconcile (kept
+            // children now hang under match; adopted ones were
+            // reparented by the recursive call's relink).
+            e.first_child[fresh] = -1
+            e.last_child[fresh] = -1
+            fusion_dispose(e, fresh)
+            result.push(match)
+            kept += 1
+        } elif fusion_node_valid(e, fresh) == 1 {
+            result.push(fresh)
+        }
+        ni += 1
+    }
+    // Dispose unmatched old children.
+    shadow oi3 = 0
+    while oi3 < old_children.len() {
+        if fusion_id_in(used_old, old_children[oi3]) == 0 {
+            fusion_dispose(e, old_children[oi3])
+        }
+        oi3 += 1
+    }
+    // Relink result in order under parent.
+    e.first_child[parent] = -1
+    e.last_child[parent] = -1
+    shadow ri = 0
+    while ri < result.len() {
+        atom node = result[ri]
+        e.parent[node] = parent
+        e.next_sibling[node] = -1
+        if e.first_child[parent] == -1 {
+            e.first_child[parent] = node
+        } else {
+            e.next_sibling[e.last_child[parent]] = node
+        }
+        e.last_child[parent] = node
+        fusion_mark_subtree_dirty(e, node, 1, 1)
+        if e.mounted[parent] == 1 { fusion_mount_subtree(e, node) }
+        ri += 1
+    }
+    fusion_touch(e, parent, 1, 1)
+    return kept
 }
 
 // One raw byte as a 1-char str, NUL included. Lives in core
@@ -895,6 +2018,9 @@ pulse fusion_theme_color(e: ref Fusion, role: int) -> int {
 pulse fusion_theme_apply(e: mut_ref Fusion) {
     shadow i = 0
     while i < e.kind.len() {
+        if e.alive[i] == 0 {
+            i += 1
+        } else {
         atom role = e.theme_role[i]
         if role != FUSION_THEME_NONE {
             e.bg[i] = fusion_theme_color(e, role)
@@ -914,7 +2040,12 @@ pulse fusion_theme_apply(e: mut_ref Fusion) {
                 if e.bg[i] == e.th_prev_bg { e.bg[i] = e.th_bg }
             }
         }
+        if e.dirty_paint[i] == 0 {
+            e.dirty_paint[i] = 1
+            e.dirty_paint_count = e.dirty_paint_count + 1
+        }
         i += 1
+        }
     }
     e.th_prev_text = e.th_text
     e.th_prev_muted = e.th_muted
@@ -938,6 +2069,8 @@ pulse fusion_nav_push(e: mut_ref Fusion, root: int, route: str, param: str) -> i
     e.nav_route.push(route)
     e.nav_param.push(param)
     e.root = root
+    fusion_mount_subtree(e, root)
+    fusion_touch(e, root, 1, 1)
     e.focus = -1
     e.pressed = -1
     e.hover = -1
@@ -945,16 +2078,30 @@ pulse fusion_nav_push(e: mut_ref Fusion, root: int, route: str, param: str) -> i
 }
 
 // Replace the current screen (tab switch / redirect): depth and
-// the back history below stay untouched.
+// the back history below stay untouched. The replaced screen is
+// disposed (P0-2) unless it also appears elsewhere in the stack,
+// so tab switches plateau instead of retaining every screen.
 pulse fusion_nav_replace(e: mut_ref Fusion, root: int, route: str, param: str) -> int {
     if fusion_nav_depth(e) == 0 {
         return fusion_nav_push(e, root, route, param)
     }
     atom top = fusion_nav_depth(e) - 1
+    atom old_root = e.nav_root[top]
     e.nav_root[top] = root
     e.nav_route[top] = route
     e.nav_param[top] = param
     e.root = root
+    fusion_mount_subtree(e, root)
+    fusion_touch(e, root, 1, 1)
+    if old_root != root {
+        shadow elsewhere = 0
+        shadow ni = 0
+        while ni < e.nav_root.len() {
+            if e.nav_root[ni] == old_root { elsewhere = 1 }
+            ni += 1
+        }
+        if elsewhere == 0 { fusion_dispose(e, old_root) }
+    }
     e.focus = -1
     e.pressed = -1
     return fusion_nav_depth(e)
@@ -974,10 +2121,14 @@ pulse fusion_nav_pop(e: mut_ref Fusion) -> int {
         params.push(e.nav_param[i])
         i += 1
     }
+    atom popped = e.nav_root[fusion_nav_depth(e) - 1]
     e.nav_root = roots
     e.nav_route = routes
     e.nav_param = params
+    fusion_unmount_subtree(e, popped)
     e.root = e.nav_root[fusion_nav_depth(e) - 1]
+    fusion_mount_subtree(e, e.root)
+    fusion_touch(e, e.root, 1, 1)
     e.focus = -1
     e.pressed = -1
     e.hover = -1
@@ -1089,6 +2240,8 @@ pulse fusion_overlay_top(e: ref Fusion) -> int {
 
 pulse fusion_overlay_show(e: mut_ref Fusion, id: int) -> int {
     e.overlay_stack.push(id)
+    fusion_mount_subtree(e, id)
+    fusion_touch(e, id, 1, 1)
     e.focus = -1
     e.focus_visible = 0
     return fusion_overlay_depth(e)
@@ -1105,6 +2258,8 @@ pulse fusion_overlay_dismiss(e: mut_ref Fusion) -> int {
         i += 1
     }
     e.overlay_stack = rest
+    fusion_unmount_subtree(e, top)
+    if e.root >= 0 { fusion_touch(e, e.root, 0, 1) }
     e.focus = -1
     e.pressed = -1
     return top
@@ -1137,6 +2292,8 @@ pulse fusion_effective_font_milli(e: ref Fusion, id: int) -> int {
 pulse fusion_set_rtl(e: mut_ref Fusion, rtl: int) {
     e.rtl = 0
     if rtl != 0 { e.rtl = 1 }
+    if e.root >= 0 { fusion_mark_subtree_dirty(e, e.root, 1, 1) }
+    e.layout_done = 0
 }
 
 pulse fusion_set_safe_area(e: mut_ref Fusion, top: int, bottom: int, left: int, right: int) {
@@ -1144,6 +2301,7 @@ pulse fusion_set_safe_area(e: mut_ref Fusion, top: int, bottom: int, left: int, 
     e.safe_bottom = fusion_max(bottom, 0)
     e.safe_left = fusion_max(left, 0)
     e.safe_right = fusion_max(right, 0)
+    if e.root >= 0 { fusion_touch(e, e.root, 1, 1) }
 }
 
 // Responsive breakpoint: 0 compact (<600), 1 medium (<1024),
@@ -1173,6 +2331,8 @@ pulse fusion_resize(e: mut_ref Fusion, fb_w: int, fb_h: int) {
     e.damage_w = e.fb_w
     e.damage_h = e.fb_h
     e.damage_valid = 1
+    e.layout_done = 0
+    if e.root >= 0 { fusion_mark_subtree_dirty(e, e.root, 1, 1) }
 }
 
 pulse fusion_lifecycle(e: mut_ref Fusion, event: int) -> int {
@@ -1185,6 +2345,7 @@ pulse fusion_lifecycle(e: mut_ref Fusion, event: int) -> int {
         e.asset_w = spawn Vec<int> { }
         e.asset_h = spawn Vec<int> { }
         e.asset_off = spawn Vec<int> { }
+        e.asset_used = spawn Vec<int> { }
         e.img_w = 0
         e.img_h = 0
         e.img_pixels = spawn Vec<int> { }
@@ -1221,10 +2382,86 @@ pulse fusion_poll_hook(e: mut_ref Fusion) -> str {
 
 pulse fusion_clipboard_set(e: mut_ref Fusion, text: str) {
     e.clipboard = text
+    e.clipboard_seq = e.clipboard_seq + 1
     e.hooks.push("clipboard:" + text)
 }
 
 pulse fusion_clipboard_get(e: ref Fusion) -> str { return e.clipboard }
+
+// Sequence of the last engine-side copy (shell polls this to
+// write the system clipboard exactly once per copy/cut).
+pulse fusion_clipboard_seq(e: ref Fusion) -> int { return e.clipboard_seq }
+
+// Shell -> engine clipboard sync (system clipboard changed, or
+// the shell read it before a paste chord): updates the engine
+// copy WITHOUT queueing a hook back, so copy/paste never echo.
+pulse fusion_clipboard_sync(e: mut_ref Fusion, text: str) {
+    e.clipboard = text
+}
+
+// Ask the shell to read the system clipboard and paste it into
+// the focused field (toolbar Paste button; Ctrl+V syncs first
+// in the shell dispatch instead).
+pulse fusion_clipboard_request_paste(e: mut_ref Fusion) {
+    e.hooks.push("clipboard-paste")
+}
+
+// ---- app shortcut chords (P1-4) ----
+// Bind a hardware chord (FUSION_KEY_CTRL_*) to an app action id;
+// fusion_key queues the action before widget handling, so e.g.
+// Ctrl+S saves and Ctrl+P opens the palette even while the
+// editor field has focus. Re-binding a code replaces it.
+pulse fusion_shortcut_bind(e: mut_ref Fusion, code: int, action: int) {
+    shadow i = 0
+    while i < e.sc_code.len() {
+        if e.sc_code[i] == code {
+            e.sc_action[i] = action
+            return
+        }
+        i += 1
+    }
+    e.sc_code.push(code)
+    e.sc_action.push(action)
+}
+
+pulse fusion_shortcut_action(e: ref Fusion, code: int) -> int {
+    shadow i = 0
+    while i < e.sc_code.len() {
+        if e.sc_code[i] == code { return e.sc_action[i] }
+        i += 1
+    }
+    return -1
+}
+
+// ---- runtime font registry (P1-6) ----
+// Register an app/XPM asset font by name + asset path; returns
+// the font id nodes select with weave_font_id (0 = baked ASCII
+// faces + system per-script fallback). The hook tells the shell
+// to load it with the platform loader (Android:
+// Typeface.createFromAsset); shaped runs then carry the id in
+// the DL_TEXT seed and the metrics key, and the fallback chain
+// is registered font -> system per-script font -> oracle tofu.
+pulse fusion_font_register(e: mut_ref Fusion, name: str, asset: str) -> int {
+    shadow i = 0
+    while i < e.font_reg_name.len() {
+        if e.font_reg_name[i] == name { return i + 1 }
+        i += 1
+    }
+    e.font_reg_name.push(name)
+    e.font_reg_asset.push(asset)
+    e.hooks.push(f"font:{e.font_reg_name.len()}|" + name + "|" + asset)
+    return e.font_reg_name.len()
+}
+
+pulse fusion_font_registered_count(e: ref Fusion) -> int {
+    return e.font_reg_name.len()
+}
+
+pulse fusion_font_registered_asset(e: ref Fusion, font_id: int) -> str {
+    if font_id < 1 { return "" }
+    if font_id > e.font_reg_asset.len() { return "" }
+    return e.font_reg_asset[font_id - 1]
+}
 
 // Typed event payload: the value of the widget that produced
 // the last polled event (slider value, toggle/checkbox state,
@@ -1241,6 +2478,9 @@ pulse fusion_state_save(e: ref Fusion) -> str {
     out += "param=" + fusion_nav_param(e) + "\n"
     shadow i = 0
     while i < e.kind.len() {
+        if e.alive[i] == 0 {
+            i += 1
+        } else {
         if e.kind[i] == FUSION_SCROLL {
             out += f"scroll.{i}={e.scroll_y[i]}\n"
         }
@@ -1251,7 +2491,11 @@ pulse fusion_state_save(e: ref Fusion) -> str {
         if e.kind[i] == FUSION_TEXT_FIELD {
             out += f"text.{i}=" + e.text[i] + "\n"
         }
+        if e.kind[i] == FUSION_SPLIT {
+            out += f"split.{i}={e.value_i[i]}\n"
+        }
         i += 1
+        }
     }
     return out
 }
@@ -1308,7 +2552,7 @@ pulse fusion_state_restore(e: mut_ref Fusion, state: str) -> int {
                     m += 1
                 }
                 if id >= 0 {
-                    if id < e.kind.len() {
+                    if fusion_node_valid(e, id) == 1 {
                         shadow prefix = ""
                         shadow q = 0
                         while q < dot {
@@ -1343,6 +2587,13 @@ pulse fusion_state_restore(e: mut_ref Fusion, state: str) -> int {
                                 e.value_i[id] = num * sign
                                 applied += 1
                             }
+                            if prefix == "split" {
+                                if e.kind[id] == FUSION_SPLIT {
+                                    e.value_i[id] =
+                                        fusion_clamp(num * sign, 50, 950)
+                                    applied += 1
+                                }
+                            }
                         }
                     }
                 }
@@ -1350,4 +2601,155 @@ pulse fusion_state_restore(e: mut_ref Fusion, state: str) -> int {
         }
     }
     return applied
+}
+
+// ============================================================ persistence
+// P1-7: app-private key/value store contract. The engine
+// never touches a filesystem: fusion_store_put queues a
+// "store:<key>\n<value>" platform hook the shell writes to
+// app-private storage (Android filesDir); on launch the
+// shell reads it back and hands the blob to the app's
+// app_store_restore before the first frame. With no shell
+// (host tests) hooks simply queue -- in-memory fallback,
+// stated honestly. Values are arbitrary text (newlines ok);
+// keys are [a-z0-9-] by contract (shells sanitise filenames).
+
+pulse fusion_store_put(e: mut_ref Fusion, key: str, value: str) {
+    e.hooks.push("store:" + key + "\n" + value)
+}
+
+pulse fusion_store_request(e: mut_ref Fusion, key: str) {
+    e.hooks.push("store-get:" + key)
+}
+
+// Escape a value for one-line key=value serialisation:
+// backslash and newline are the only specials.
+pulse fusion_kv_escape(value: str) -> str {
+    shadow out = ""
+    shadow i = 0
+    while i < value.len() {
+        atom c = cast(value.byte_at(i), int)
+        if c == 92 { out += "\\\\" }
+        elif c == 10 { out += "\\n" }
+        elif c == 13 { out += "\\r" }
+        else { out += fusion_byte_str(c) }
+        i += 1
+    }
+    return out
+}
+
+pulse fusion_kv_unescape(value: str) -> str {
+    shadow out = ""
+    shadow i = 0
+    while i < value.len() {
+        atom c = cast(value.byte_at(i), int)
+        if c == 92 {
+            if i + 1 < value.len() {
+                atom n = cast(value.byte_at(i + 1), int)
+                if n == 110 { out += "\n" }
+                elif n == 114 { out += "\r" }
+                elif n == 92 { out += "\\" }
+                else { out += fusion_byte_str(n) }
+                i += 2
+            } else {
+                i += 1
+            }
+        } else {
+            out += fusion_byte_str(c)
+            i += 1
+        }
+    }
+    return out
+}
+
+// Look up key in a key=value-per-line blob (values escaped
+// with fusion_kv_escape). Returns "" when absent; use
+// fusion_kv_has to distinguish absent from empty.
+pulse fusion_kv_get(blob: str, key: str) -> str {
+    shadow i = 0
+    while i < blob.len() {
+        shadow line = ""
+        while i < blob.len() {
+            atom c = cast(blob.byte_at(i), int)
+            i += 1
+            if c == 10 { break }
+            line += fusion_byte_str(c)
+        }
+        shadow eq = -1
+        shadow j = 0
+        while j < line.len() {
+            if cast(line.byte_at(j), int) == 61 { eq = j
+                break }
+            j += 1
+        }
+        if eq > 0 {
+            shadow k = ""
+            shadow m = 0
+            while m < eq {
+                k += fusion_byte_str(cast(line.byte_at(m), int))
+                m += 1
+            }
+            if k == key {
+                shadow v = ""
+                shadow n = eq + 1
+                while n < line.len() {
+                    v += fusion_byte_str(
+                        cast(line.byte_at(n), int))
+                    n += 1
+                }
+                return fusion_kv_unescape(v)
+            }
+        }
+    }
+    return ""
+}
+
+pulse fusion_kv_has(blob: str, key: str) -> int {
+    shadow needle = key + "="
+    if blob.len() >= needle.len() {
+        shadow i = 0
+        shadow ok = 1
+        while i < needle.len() {
+            if cast(blob.byte_at(i), int) !=
+                    cast(needle.byte_at(i), int) { ok = 0 }
+            i += 1
+        }
+        if ok == 1 { return 1 }
+    }
+    shadow i2 = 0
+    while i2 + needle.len() < blob.len() {
+        if cast(blob.byte_at(i2), int) == 10 {
+            shadow ok2 = 1
+            shadow j = 0
+            while j < needle.len() {
+                if cast(blob.byte_at(i2 + 1 + j), int) !=
+                        cast(needle.byte_at(j), int) { ok2 = 0 }
+                j += 1
+            }
+            if ok2 == 1 { return 1 }
+        }
+        i2 += 1
+    }
+    return 0
+}
+
+// Parse a signed decimal int (0 on garbage/empty).
+pulse fusion_parse_int(text: str) -> int {
+    shadow i = 0
+    shadow sign = 1
+    if text.len() > 0 {
+        if cast(text.byte_at(0), int) == 45 {
+            sign = -1
+            i = 1
+        }
+    }
+    shadow value = 0
+    while i < text.len() {
+        atom c = cast(text.byte_at(i), int)
+        if c < 48 { return value * sign }
+        if c > 57 { return value * sign }
+        value = value * 10 + (c - 48)
+        i += 1
+    }
+    return value * sign
 }

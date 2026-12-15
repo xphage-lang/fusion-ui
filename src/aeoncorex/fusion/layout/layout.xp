@@ -11,7 +11,10 @@
 // src/aeoncorex/fusion/input/input.xp (a laid-out field re-clamps its caret scroll).
 // Public API: fusion_layout, fusion_measure, fusion_scroll_by,
 // fusion_scroll_to.
-// Internal: fusion_layout_node, fusion_pick.
+// Internal: fusion_layout_node, fusion_pick. Invalidation
+// (P0-5): clean subtrees skip measure/arrange via per-node
+// caches keyed by dirty_seq (core.xp fusion_touch); a layout
+// signature catches direct field writes that bypass touches.
 // Module map + canonical build list: src/MODULES.md.
 
 // ============================================================ layout
@@ -35,6 +38,15 @@
 // this instead of hand-tuned constants. out gets 6 slots:
 // [min_w, pref_w, max_w, min_h, pref_h, max_h]; max -1 = none.
 pulse fusion_measure(e: ref Fusion, id: int, avail_w: int, avail_h: int, out: mut_ref Vec<int>) {
+    if fusion_node_valid(e, id) == 0 {
+        out[0] = 0
+        out[1] = 0
+        out[2] = 0
+        out[3] = 0
+        out[4] = 0
+        out[5] = 0
+        return
+    }
     atom kind = e.kind[id]
     shadow min_w = 0
     shadow pref_w = 0
@@ -166,6 +178,11 @@ pulse fusion_measure(e: ref Fusion, id: int, avail_w: int, avail_h: int, out: mu
         // Containers merge children.
         shadow horizontal = 0
         if kind == FUSION_ORBIT_H { horizontal = 1 }
+        if kind == FUSION_SPLIT {
+            if e.step_i[id] == FUSION_SPLIT_HORIZONTAL {
+                horizontal = 1
+            }
+        }
         shadow child: Vec<int> = spawn Vec<int> { }
         child.push(0)
         child.push(0)
@@ -206,6 +223,16 @@ pulse fusion_measure(e: ref Fusion, id: int, avail_w: int, avail_h: int, out: mu
         pref_h = pref_h + e.pad_y[id] * 2
         max_w = -1
         max_h = -1
+        if kind == FUSION_SPLIT {
+            // Pane min floors + divider are the split minimum.
+            if horizontal == 1 {
+                min_w = fusion_max(min_w,
+                    e.min_i[id] + e.max_i[id] + e.gap[id])
+            } else {
+                min_h = fusion_max(min_h,
+                    e.min_i[id] + e.max_i[id] + e.gap[id])
+            }
+        }
     }
     if e.fixed_w[id] >= 0 {
         min_w = e.fixed_w[id]
@@ -270,7 +297,122 @@ pulse fusion_measure6(e: ref Fusion, id: int, avail_w: int, avail_h: int) -> Vec
     return out
 }
 
+// Layout-relevant signature: everything fusion_layout_node
+// reads (paint-only state excluded, so hover/theme/typing-caret
+// frames can skip layout entirely). Direct writes bypassing
+// fusion_touch change this and force a safe full re-layout.
+pulse fusion_layout_mix(h: int, v: int) -> int {
+    shadow x = v % 1000000007
+    if x < 0 { x = x + 1000000007 }
+    return (h * 131 + x + 7) % 1000000007
+}
+
+pulse fusion_layout_signature(e: ref Fusion) -> int {
+    shadow h = 23
+    h = fusion_layout_mix(h, e.fb_w)
+    h = fusion_layout_mix(h, e.fb_h)
+    h = fusion_layout_mix(h, e.safe_top)
+    h = fusion_layout_mix(h, e.safe_bottom)
+    h = fusion_layout_mix(h, e.safe_left)
+    h = fusion_layout_mix(h, e.safe_right)
+    h = fusion_layout_mix(h, e.rtl)
+    h = fusion_layout_mix(h, e.root)
+    h = fusion_layout_mix(h, e.tm_version)
+    h = fusion_layout_mix(h, e.live_count)
+    shadow oi = 0
+    while oi < e.overlay_stack.len() {
+        h = fusion_layout_mix(h, e.overlay_stack[oi])
+        oi += 1
+    }
+    shadow i = 0
+    while i < e.kind.len() {
+        if e.alive[i] == 1 {
+            h = fusion_layout_mix(h, e.kind[i])
+            h = fusion_layout_mix(h, e.parent[i])
+            h = fusion_layout_mix(h, e.first_child[i])
+            h = fusion_layout_mix(h, e.next_sibling[i])
+            h = fusion_layout_mix(h, e.pad_x[i])
+            h = fusion_layout_mix(h, e.pad_y[i])
+            h = fusion_layout_mix(h, e.gap[i])
+            h = fusion_layout_mix(h, e.fixed_w[i])
+            h = fusion_layout_mix(h, e.fixed_h[i])
+            h = fusion_layout_mix(h, e.weight[i])
+            h = fusion_layout_mix(h, e.fill_w[i])
+            h = fusion_layout_mix(h, e.fill_h[i])
+            h = fusion_layout_mix(h, e.align[i])
+            h = fusion_layout_mix(h, e.justify[i])
+            h = fusion_layout_mix(h, e.font_scale[i])
+            h = fusion_layout_mix(h, e.font_milli[i])
+            h = fusion_layout_mix(h, e.font_weight[i])
+            h = fusion_layout_mix(h, e.font_family[i])
+            h = fusion_layout_mix(h, e.letter_spacing[i])
+            h = fusion_layout_mix(h, e.text_overflow[i])
+            h = fusion_layout_mix(h, e.scroll_y[i])
+            h = fusion_layout_mix(h, e.overscroll[i])
+            if e.kind[i] == FUSION_SPLIT {
+                h = fusion_layout_mix(h, e.value_i[i])
+                h = fusion_layout_mix(h, e.min_i[i])
+                h = fusion_layout_mix(h, e.max_i[i])
+                h = fusion_layout_mix(h, e.step_i[i])
+            }
+            h = fusion_layout_mix(h, e.multiline[i])
+            h = fusion_layout_mix(h, e.editor_mode[i])
+            h = fusion_layout_mix(h, e.editor_gutter[i])
+            h = fusion_layout_mix(h, e.font_id[i])
+            h = fusion_layout_mix(h, e.min_w[i])
+            h = fusion_layout_mix(h, e.min_h[i])
+            h = fusion_layout_mix(h, e.max_w[i])
+            h = fusion_layout_mix(h, e.max_h[i])
+            if e.kind[i] == FUSION_LAZY_LIST {
+                h = fusion_layout_mix(h, e.step_i[i])
+            }
+            if e.kind[i] == FUSION_OVERLAY {
+                h = fusion_layout_mix(h, e.value_i[i])
+            }
+            shadow ti = 0
+            while ti < e.text[i].len() {
+                h = fusion_layout_mix(h, cast(e.text[i].byte_at(ti), int))
+                ti += 1
+            }
+            shadow pi = 0
+            while pi < e.placeholder[i].len() {
+                h = fusion_layout_mix(h, cast(e.placeholder[i].byte_at(pi), int))
+                pi += 1
+            }
+        }
+        i += 1
+    }
+    return h
+}
+
 pulse fusion_layout(e: mut_ref Fusion) {
+    e.perf_layout_last = 0
+    e.perf_layout_skip_last = 0
+    atom sig = fusion_layout_signature(e)
+    if e.layout_done == 1 {
+        if e.dirty_layout_count == 0 {
+            if sig == e.layout_sig {
+                // Whole-layout skip: nothing layout-relevant
+                // changed (paint-only frame: hover, theme,
+                // caret blink, toggle/slider value...).
+                e.perf_layout_skip_last = e.live_count
+                return
+            }
+            // Signature changed with no dirty marks: a direct
+            // field write bypassed fusion_touch. Trust nothing;
+            // re-layout the whole tree rather than paint stale
+            // geometry. Setter/touch mutations mark dirty and
+            // take the partial-skip path below instead.
+            if e.root >= 0 {
+                fusion_mark_subtree_dirty(e, e.root, 1, 0)
+            }
+            shadow oi = 0
+            while oi < e.overlay_stack.len() {
+                fusion_mark_subtree_dirty(e, e.overlay_stack[oi], 1, 0)
+                oi += 1
+            }
+        }
+    }
     if e.root >= 0 {
         // Safe-area insets (notch / gesture bar) shrink the root.
         fusion_layout_node(e, e.root, e.safe_left, e.safe_top,
@@ -286,13 +428,16 @@ pulse fusion_layout(e: mut_ref Fusion) {
         fusion_layout_overlay(e, e.overlay_stack[i])
         i += 1
     }
+    e.layout_sig = fusion_layout_signature(e)
+    e.layout_done = 1
 }
 
 pulse fusion_layout_overlay(e: mut_ref Fusion, id: int) {
+    if fusion_node_valid(e, id) == 0 { return }
     atom mode = e.value_i[id]
     if mode == FUSION_OVERLAY_SHEET {
-        fusion_layout_node(e, id, 0, 0, e.fb_w, -1, e.fb_w, e.fb_h)
-        fusion_layout_node(e, id, 0, e.fb_h - e.h[id], e.fb_w, e.h[id], e.fb_w, e.fb_h)
+        fusion_layout_node_m(e, id, 0, 0, e.fb_w, -1, e.fb_w, e.fb_h, 1)
+        fusion_layout_node(e, id, 0, e.fb_h - e.lay_nat_h[id], e.fb_w, e.lay_nat_h[id], e.fb_w, e.fb_h)
         return
     }
     if mode == FUSION_OVERLAY_MENU {
@@ -303,9 +448,9 @@ pulse fusion_layout_overlay(e: mut_ref Fusion, id: int) {
     }
     if mode == FUSION_OVERLAY_TOAST {
         atom toast_m = fusion_measure6(e, id, e.fb_w - 32, e.fb_h)
-        fusion_layout_node(e, id, 0, 0, -1, -1, e.fb_w - 32, e.fb_h)
-        atom w = fusion_min(fusion_max(e.w[id], toast_m[0]), e.fb_w - 32)
-        fusion_layout_node(e, id, (e.fb_w - w) / 2, e.fb_h - e.h[id] - 24, w, e.h[id], e.fb_w, e.fb_h)
+        fusion_layout_node_m(e, id, 0, 0, -1, -1, e.fb_w - 32, e.fb_h, 1)
+        atom w = fusion_min(fusion_max(e.lay_nat_w[id], toast_m[0]), e.fb_w - 32)
+        fusion_layout_node(e, id, (e.fb_w - w) / 2, e.fb_h - e.lay_nat_h[id] - 24, w, e.lay_nat_h[id], e.fb_w, e.fb_h)
         return
     }
     // Dialog: centred card sized by its measured preferred
@@ -313,8 +458,8 @@ pulse fusion_layout_overlay(e: mut_ref Fusion, id: int) {
     atom dlg_m = fusion_measure6(e, id, e.fb_w * 88 / 100, e.fb_h)
     atom dw = fusion_clamp(dlg_m[1], fusion_min(dlg_m[0], e.fb_w * 88 / 100),
         fusion_min(e.fb_w * 88 / 100, 420))
-    fusion_layout_node(e, id, 0, 0, dw, -1, dw, e.fb_h)
-    atom dh = fusion_min(e.h[id], e.fb_h * 88 / 100)
+    fusion_layout_node_m(e, id, 0, 0, dw, -1, dw, e.fb_h, 1)
+    atom dh = fusion_min(e.lay_nat_h[id], e.fb_h * 88 / 100)
     fusion_layout_node(e, id, (e.fb_w - dw) / 2, (e.fb_h - dh) / 2, dw, dh, e.fb_w, e.fb_h)
 }
 
@@ -349,7 +494,76 @@ pulse fusion_contains_scrollable(e: ref Fusion, id: int) -> int {
     return 0
 }
 
+// Cache wrapper: mode 1 = measure (natural size only, arranged
+// geometry untouched), mode 0 = arrange at a real position.
+// A clean subtree whose cache key (dirty_seq + offered space /
+// arranged args) still matches is skipped whole -- this is the
+// P0-5 layout skip; perf counters record visited vs skipped.
 pulse fusion_layout_node(e: mut_ref Fusion, id: int, x: int, y: int, force_w: int, force_h: int, avail_w: int, avail_h: int) {
+    fusion_layout_node_m(e, id, x, y, force_w, force_h, avail_w, avail_h, 0)
+}
+
+pulse fusion_layout_node_m(e: mut_ref Fusion, id: int, x: int, y: int, force_w: int, force_h: int, avail_w: int, avail_h: int, mode: int) {
+    if fusion_node_valid(e, id) == 0 { return }
+    if mode == 1 {
+        if e.lay_nat_seq[id] == e.dirty_seq[id] {
+            if e.lay_nat_aw[id] == avail_w {
+                if e.lay_nat_ah[id] == avail_h {
+                    // Natural size lives in lay_nat_*; arranged
+                    // x/y/w/h must stay untouched or a later
+                    // arrange-skip would keep the natural size
+                    // instead of the arranged size (golden bug).
+                    e.perf_layout_skip_last = e.perf_layout_skip_last + 1
+                    return
+                }
+            }
+        }
+        atom saved_w = e.w[id]
+        atom saved_h = e.h[id]
+        atom saved_content = e.content_h[id]
+        fusion_layout_node_impl(e, id, x, y, force_w, force_h, avail_w, avail_h, mode)
+        e.lay_nat_aw[id] = avail_w
+        e.lay_nat_ah[id] = avail_h
+        e.lay_nat_w[id] = e.w[id]
+        e.lay_nat_h[id] = e.h[id]
+        e.lay_nat_content[id] = e.content_h[id]
+        e.lay_nat_seq[id] = e.dirty_seq[id]
+        e.w[id] = saved_w
+        e.h[id] = saved_h
+        e.content_h[id] = saved_content
+        e.perf_layout_last = e.perf_layout_last + 1
+        return
+    }
+    if e.lay_arr_seq[id] == e.dirty_seq[id] {
+        if e.lay_arr_x[id] == x {
+            if e.lay_arr_y[id] == y {
+                if e.lay_arr_fw[id] == force_w {
+                    if e.lay_arr_fh[id] == force_h {
+                        if e.lay_arr_aw[id] == avail_w {
+                            if e.lay_arr_ah[id] == avail_h {
+                                fusion_clear_dirty_layout(e, id)
+                                e.perf_layout_skip_last = e.perf_layout_skip_last + 1
+                                return
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fusion_layout_node_impl(e, id, x, y, force_w, force_h, avail_w, avail_h, mode)
+    e.lay_arr_x[id] = x
+    e.lay_arr_y[id] = y
+    e.lay_arr_fw[id] = force_w
+    e.lay_arr_fh[id] = force_h
+    e.lay_arr_aw[id] = avail_w
+    e.lay_arr_ah[id] = avail_h
+    e.lay_arr_seq[id] = e.dirty_seq[id]
+    fusion_clear_dirty_layout(e, id)
+    e.perf_layout_last = e.perf_layout_last + 1
+}
+
+pulse fusion_layout_node_impl(e: mut_ref Fusion, id: int, x: int, y: int, force_w: int, force_h: int, avail_w: int, avail_h: int, mode: int) {
     atom kind = e.kind[id]
     if kind == FUSION_VISION {
         shadow text_avail = avail_w - e.pad_x[id] * 2
@@ -361,8 +575,10 @@ pulse fusion_layout_node(e: mut_ref Fusion, id: int, x: int, y: int, force_w: in
         if tw > text_avail { tw = text_avail }
         atom nw = tw + e.pad_x[id] * 2
         atom nh = lines * fusion_text_h(e, id) + e.pad_y[id] * 2
-        e.x[id] = x
-        e.y[id] = y
+        if mode == 0 {
+            e.x[id] = x
+            e.y[id] = y
+        }
         e.w[id] = fusion_pick(force_w, e.fixed_w[id], e.fill_w[id], avail_w, nw)
         e.h[id] = fusion_pick(force_h, e.fixed_h[id], e.fill_h[id], avail_h, nh)
         return
@@ -370,8 +586,10 @@ pulse fusion_layout_node(e: mut_ref Fusion, id: int, x: int, y: int, force_w: in
     if kind == FUSION_TRIGGER {
         atom nw = fusion_text_w(e, id) + e.pad_x[id] * 2
         atom nh = fusion_text_h(e, id) + e.pad_y[id] * 2
-        e.x[id] = x
-        e.y[id] = y
+        if mode == 0 {
+            e.x[id] = x
+            e.y[id] = y
+        }
         e.w[id] = fusion_pick(force_w, e.fixed_w[id], e.fill_w[id], avail_w, nw)
         e.h[id] = fusion_pick(force_h, e.fixed_h[id], e.fill_h[id], avail_h, nh)
         return
@@ -382,8 +600,10 @@ pulse fusion_layout_node(e: mut_ref Fusion, id: int, x: int, y: int, force_w: in
         shadow nw = fusion_text_width_node(e, id, e.placeholder[id]) + e.pad_x[id] * 2
         if nw < 140 { nw = 140 }
         atom nh = fusion_text_h(e, id) + e.pad_y[id] * 2
-        e.x[id] = x
-        e.y[id] = y
+        if mode == 0 {
+            e.x[id] = x
+            e.y[id] = y
+        }
         e.w[id] = fusion_pick(force_w, e.fixed_w[id], e.fill_w[id], avail_w, nw)
         e.h[id] = fusion_pick(force_h, e.fixed_h[id], e.fill_h[id], avail_h, nh)
         fusion_text_field_ensure_caret(e, id)
@@ -395,29 +615,37 @@ pulse fusion_layout_node(e: mut_ref Fusion, id: int, x: int, y: int, force_w: in
         shadow nh = fusion_text_h(e, id)
         if nh < 24 { nh = 24 }
         nh = nh + e.pad_y[id] * 2
-        e.x[id] = x
-        e.y[id] = y
+        if mode == 0 {
+            e.x[id] = x
+            e.y[id] = y
+        }
         e.w[id] = fusion_pick(force_w, e.fixed_w[id], e.fill_w[id], avail_w, nw)
         e.h[id] = fusion_pick(force_h, e.fixed_h[id], e.fill_h[id], avail_h, nh)
         return
     }
     if kind == FUSION_SLIDER {
-        e.x[id] = x
-        e.y[id] = y
+        if mode == 0 {
+            e.x[id] = x
+            e.y[id] = y
+        }
         e.w[id] = fusion_pick(force_w, e.fixed_w[id], e.fill_w[id], avail_w, 180)
         e.h[id] = fusion_pick(force_h, e.fixed_h[id], e.fill_h[id], avail_h, 28)
         return
     }
     if kind == FUSION_IMAGE {
-        e.x[id] = x
-        e.y[id] = y
+        if mode == 0 {
+            e.x[id] = x
+            e.y[id] = y
+        }
         e.w[id] = fusion_pick(force_w, e.fixed_w[id], e.fill_w[id], avail_w, 96)
         e.h[id] = fusion_pick(force_h, e.fixed_h[id], e.fill_h[id], avail_h, 64)
         return
     }
     if kind == FUSION_SPACER {
-        e.x[id] = x
-        e.y[id] = y
+        if mode == 0 {
+            e.x[id] = x
+            e.y[id] = y
+        }
         e.w[id] = fusion_pick(force_w, e.fixed_w[id], e.fill_w[id], avail_w, 0)
         e.h[id] = fusion_pick(force_h, e.fixed_h[id], e.fill_h[id], avail_h, 0)
         return
@@ -427,8 +655,10 @@ pulse fusion_layout_node(e: mut_ref Fusion, id: int, x: int, y: int, force_w: in
         shadow nh2 = fusion_text_h(e, id)
         if nh2 < 24 { nh2 = 24 }
         nh2 = nh2 + e.pad_y[id] * 2
-        e.x[id] = x
-        e.y[id] = y
+        if mode == 0 {
+            e.x[id] = x
+            e.y[id] = y
+        }
         e.w[id] = fusion_pick(force_w, e.fixed_w[id], e.fill_w[id], avail_w, nw2)
         e.h[id] = fusion_pick(force_h, e.fixed_h[id], e.fill_h[id], avail_h, nh2)
         return
@@ -438,22 +668,28 @@ pulse fusion_layout_node(e: mut_ref Fusion, id: int, x: int, y: int, force_w: in
         shadow nh3 = fusion_text_h(e, id)
         if nh3 < 24 { nh3 = 24 }
         nh3 = nh3 + e.pad_y[id] * 2
-        e.x[id] = x
-        e.y[id] = y
+        if mode == 0 {
+            e.x[id] = x
+            e.y[id] = y
+        }
         e.w[id] = fusion_pick(force_w, e.fixed_w[id], e.fill_w[id], avail_w, nw3)
         e.h[id] = fusion_pick(force_h, e.fixed_h[id], e.fill_h[id], avail_h, nh3)
         return
     }
     if kind == FUSION_PROGRESS {
-        e.x[id] = x
-        e.y[id] = y
+        if mode == 0 {
+            e.x[id] = x
+            e.y[id] = y
+        }
         e.w[id] = fusion_pick(force_w, e.fixed_w[id], e.fill_w[id], avail_w, 180)
         e.h[id] = fusion_pick(force_h, e.fixed_h[id], e.fill_h[id], avail_h, 8)
         return
     }
     if kind == FUSION_CHIP {
-        e.x[id] = x
-        e.y[id] = y
+        if mode == 0 {
+            e.x[id] = x
+            e.y[id] = y
+        }
         e.w[id] = fusion_pick(force_w, e.fixed_w[id], e.fill_w[id], avail_w,
             fusion_text_w(e, id) + e.pad_x[id] * 2)
         e.h[id] = fusion_pick(force_h, e.fixed_h[id], e.fill_h[id], avail_h,
@@ -461,15 +697,19 @@ pulse fusion_layout_node(e: mut_ref Fusion, id: int, x: int, y: int, force_w: in
         return
     }
     if kind == FUSION_AVATAR {
-        e.x[id] = x
-        e.y[id] = y
+        if mode == 0 {
+            e.x[id] = x
+            e.y[id] = y
+        }
         e.w[id] = fusion_pick(force_w, e.fixed_w[id], e.fill_w[id], avail_w, 48)
         e.h[id] = fusion_pick(force_h, e.fixed_h[id], e.fill_h[id], avail_h, 48)
         return
     }
     if kind == FUSION_BADGE {
-        e.x[id] = x
-        e.y[id] = y
+        if mode == 0 {
+            e.x[id] = x
+            e.y[id] = y
+        }
         if e.text[id].len() == 0 {
             e.w[id] = 0
             e.h[id] = 0
@@ -483,22 +723,28 @@ pulse fusion_layout_node(e: mut_ref Fusion, id: int, x: int, y: int, force_w: in
         return
     }
     if kind == FUSION_DIVIDER {
-        e.x[id] = x
-        e.y[id] = y
+        if mode == 0 {
+            e.x[id] = x
+            e.y[id] = y
+        }
         e.w[id] = fusion_pick(force_w, e.fixed_w[id], e.fill_w[id], avail_w, avail_w)
         e.h[id] = fusion_pick(force_h, e.fixed_h[id], e.fill_h[id], avail_h, 1)
         return
     }
     if kind == FUSION_ICON {
-        e.x[id] = x
-        e.y[id] = y
+        if mode == 0 {
+            e.x[id] = x
+            e.y[id] = y
+        }
         e.w[id] = fusion_pick(force_w, e.fixed_w[id], e.fill_w[id], avail_w, 24)
         e.h[id] = fusion_pick(force_h, e.fixed_h[id], e.fill_h[id], avail_h, 24)
         return
     }
     if kind == FUSION_LAZY_LIST {
-        e.x[id] = x
-        e.y[id] = y
+        if mode == 0 {
+            e.x[id] = x
+            e.y[id] = y
+        }
         e.w[id] = fusion_pick(force_w, e.fixed_w[id], e.fill_w[id], avail_w, avail_w)
         e.h[id] = fusion_pick(force_h, e.fixed_h[id], e.fill_h[id], avail_h, avail_h)
         e.content_h[id] = fusion_lazy_count(e, id) * e.step_i[id]
@@ -509,6 +755,74 @@ pulse fusion_layout_node(e: mut_ref Fusion, id: int, x: int, y: int, force_w: in
         // scroll then never sticks. Every writer of scroll_y
         // (drag, scroll_by/to, pull) already clamps to the real
         // arranged viewport; paint clamps the visible window.
+        return
+    }
+    if kind == FUSION_SPLIT {
+        // Two panes + divider (gap px). Fills the offered box;
+        // first pane gets ratio per-mille of the axis minus
+        // divider, clamped by both pane min floors.
+        if mode == 0 {
+            e.x[id] = x
+            e.y[id] = y
+        }
+        e.w[id] = fusion_pick(force_w, e.fixed_w[id], e.fill_w[id],
+            avail_w, avail_w)
+        e.h[id] = fusion_pick(force_h, e.fixed_h[id], e.fill_h[id],
+            avail_h, avail_h)
+        shadow horiz = 0
+        if e.step_i[id] == FUSION_SPLIT_HORIZONTAL { horiz = 1 }
+        atom divider = fusion_max(e.gap[id], 4)
+        shadow axis = e.h[id]
+        if horiz == 1 { axis = e.w[id] }
+        shadow usable = axis - divider
+        if usable < 0 { usable = 0 }
+        shadow first_size = usable * e.value_i[id] / 1000
+        shadow lo = e.min_i[id]
+        shadow hi = usable - e.max_i[id]
+        if hi < lo {
+            // Floors do not fit: scale them proportionally so
+            // neither pane vanishes entirely.
+            atom floors = fusion_max(e.min_i[id] + e.max_i[id], 1)
+            first_size = usable * e.min_i[id] / floors
+        } else {
+            if first_size < lo { first_size = lo }
+            if first_size > hi { first_size = hi }
+        }
+        shadow second_size = usable - first_size
+        shadow pane = e.first_child[id]
+        shadow pane_idx = 0
+        while pane != -1 {
+            if mode == 1 {
+                fusion_layout_node_m(e, pane, 0, 0, -1, -1,
+                    e.w[id], e.h[id], 1)
+            } elif pane_idx == 0 {
+                if horiz == 1 {
+                    fusion_layout_node(e, pane, x, y, first_size,
+                        e.h[id], e.w[id], e.h[id])
+                } else {
+                    fusion_layout_node(e, pane, x, y, e.w[id],
+                        first_size, e.w[id], e.h[id])
+                }
+            } elif pane_idx == 1 {
+                if horiz == 1 {
+                    fusion_layout_node(e, pane,
+                        x + first_size + divider, y, second_size,
+                        e.h[id], e.w[id], e.h[id])
+                } else {
+                    fusion_layout_node(e, pane, x,
+                        y + first_size + divider, e.w[id],
+                        second_size, e.w[id], e.h[id])
+                }
+            } else {
+                // Extra children are not panes: zero-size at
+                // the divider (documented two-pane contract).
+                fusion_layout_node(e, pane, x, y, 0, 0,
+                    e.w[id], e.h[id])
+            }
+            pane_idx = pane_idx + 1
+            pane = e.next_sibling[pane]
+        }
+        e.content_h[id] = e.h[id]
         return
     }
     // Containers: Orbit / OrbitH / Signal / Scroll / Overlay.
@@ -531,13 +845,13 @@ pulse fusion_layout_node(e: mut_ref Fusion, id: int, x: int, y: int, force_w: in
     shadow count = 0
     shadow child = e.first_child[id]
     while child != -1 {
-        fusion_layout_node(e, child, 0, 0, -1, -1, inner_bound_w, inner_bound_h)
+        fusion_layout_node_m(e, child, 0, 0, -1, -1, inner_bound_w, inner_bound_h, 1)
         if horizontal == 1 {
-            content_main = content_main + e.w[child]
-            content_cross = fusion_max(content_cross, e.h[child])
+            content_main = content_main + e.lay_nat_w[child]
+            content_cross = fusion_max(content_cross, e.lay_nat_h[child])
         } else {
-            content_main = content_main + e.h[child]
-            content_cross = fusion_max(content_cross, e.w[child])
+            content_main = content_main + e.lay_nat_h[child]
+            content_cross = fusion_max(content_cross, e.lay_nat_w[child])
         }
         total_weight = total_weight + e.weight[child]
         count = count + 1
@@ -554,14 +868,22 @@ pulse fusion_layout_node(e: mut_ref Fusion, id: int, x: int, y: int, force_w: in
     }
     atom own_w = fusion_pick(force_w, e.fixed_w[id], e.fill_w[id], avail_w, natural_w)
     atom own_h = fusion_pick(force_h, e.fixed_h[id], e.fill_h[id], avail_h, natural_h)
-    e.x[id] = x
-    e.y[id] = y
+    if mode == 0 {
+        e.x[id] = x
+        e.y[id] = y
+    }
     e.w[id] = own_w
     e.h[id] = own_h
     if kind == FUSION_SCROLL {
         e.content_h[id] = content_main + pad_y * 2
         // No scroll clamp here either (provisional measure pass,
         // see the lazy list above); writers clamp, paint clips.
+    }
+    if mode == 1 {
+        // Measure only: natural size + content height are set;
+        // arranging children at provisional positions would
+        // destroy their arranged geometry and cache entries.
+        return
     }
     atom inner_w = fusion_max(own_w - pad_x * 2, 0)
     atom inner_h = fusion_max(own_h - pad_y * 2, 0)
@@ -605,7 +927,11 @@ pulse fusion_layout_node(e: mut_ref Fusion, id: int, x: int, y: int, force_w: in
     }
     // Justify only moves children when no weight child consumes extra.
     shadow cursor = 0
-    if kind == FUSION_SCROLL { cursor = 0 - e.scroll_y[id] }
+    if kind == FUSION_SCROLL {
+        // Rubber-band: scroll_y stays clamped, the visual
+        // overscroll offset shifts content past the edge.
+        cursor = 0 - e.scroll_y[id] + e.overscroll[id]
+    }
     if total_weight == 0 {
         if extra > 0 {
             if e.justify[id] == FUSION_CENTER { cursor = extra / 2 }
@@ -638,8 +964,8 @@ pulse fusion_layout_node(e: mut_ref Fusion, id: int, x: int, y: int, force_w: in
         shadow child_force_main = -1
         if e.weight[child] > 0 {
             if total_weight > 0 {
-                shadow nat_main = e.h[child]
-                if horizontal == 1 { nat_main = e.w[child] }
+                shadow nat_main = e.lay_nat_h[child]
+                if horizontal == 1 { nat_main = e.lay_nat_w[child] }
                 child_force_main = nat_main + extra * e.weight[child] / total_weight
                 if extra < 0 {
                     // Shrink floor: a weight child never goes
@@ -661,7 +987,7 @@ pulse fusion_layout_node(e: mut_ref Fusion, id: int, x: int, y: int, force_w: in
             // instead of overflowing the bounded container.
             if horizontal == 0 {
                 if fusion_contains_scrollable(e, child) == 1 {
-                    shadow nat_main2 = e.h[child]
+                    shadow nat_main2 = e.lay_nat_h[child]
                     atom child_m2 = fusion_measure6(e, child, inner_w, inner_h)
                     shadow floor_main2 = child_m2[3]
                     if floor_main2 > inner_main { floor_main2 = inner_main }
@@ -676,8 +1002,8 @@ pulse fusion_layout_node(e: mut_ref Fusion, id: int, x: int, y: int, force_w: in
         }
         shadow child_force_cross = -1
         if e.align[id] == FUSION_STRETCH { child_force_cross = inner_cross }
-        shadow nat_cross = e.w[child]
-        if horizontal == 1 { nat_cross = e.h[child] }
+        shadow nat_cross = e.lay_nat_w[child]
+        if horizontal == 1 { nat_cross = e.lay_nat_h[child] }
         shadow cross_off = 0
         if e.align[id] == FUSION_CENTER {
             cross_off = (inner_cross - nat_cross) / 2
@@ -698,9 +1024,12 @@ pulse fusion_layout_node(e: mut_ref Fusion, id: int, x: int, y: int, force_w: in
 }
 
 pulse fusion_scroll_by(e: mut_ref Fusion, id: int, dy: int) -> int {
+    if fusion_node_valid(e, id) == 0 { return 0 }
     shadow max_scroll = e.content_h[id] - e.h[id]
     if max_scroll < 0 { max_scroll = 0 }
     e.scroll_y[id] = fusion_clamp(e.scroll_y[id] + dy, 0, max_scroll)
+    e.scroll_vel[id] = 0
+    fusion_touch(e, id, 1, 1)
     return e.scroll_y[id]
 }
 

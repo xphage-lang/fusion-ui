@@ -27,7 +27,7 @@ export TMPDIR=$WORK
 # tools/xui_compile.py in the same commit.
 set -- "$ROOT/src/aeoncorex/fusion/fusion.xp" "$ROOT/src/aeoncorex/fusion/font/font.xp" "$ROOT/src/aeoncorex/fusion/core/core.xp" \
     "$ROOT/src/aeoncorex/fusion/widgets/widgets.xp" "$ROOT/src/aeoncorex/fusion/text/text.xp" "$ROOT/src/aeoncorex/fusion/layout/layout.xp" \
-    "$ROOT/src/aeoncorex/fusion/input/input.xp" "$ROOT/src/aeoncorex/fusion/animation/animation.xp" "$ROOT/src/aeoncorex/fusion/render/render.xp"
+    "$ROOT/src/aeoncorex/fusion/input/input.xp" "$ROOT/src/aeoncorex/fusion/animation/animation.xp" "$ROOT/src/aeoncorex/fusion/render/render.xp" "$ROOT/src/aeoncorex/fusion/resource/resource.xp"
 
 echo "== unit tests =="
 (cd "$WORK" && "$BIN" build "$ROOT/tests/test_fusion.xp" "$@")
@@ -62,7 +62,7 @@ echo "== counter demo + golden screenshot =="
 "$WORK/a.out" "$WORK/out"
 
 fail=0
-for f in counter.ppm counter.png; do
+for f in counter.ppm counter.png golden-widgets-dark.ppm golden-widgets-light.ppm golden-split-editor.ppm; do
     if cmp -s "$WORK/out/$f" "$ROOT/tests/golden/$f"; then
         echo "golden ok   $f"
     else

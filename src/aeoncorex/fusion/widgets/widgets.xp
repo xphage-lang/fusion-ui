@@ -8,7 +8,9 @@
 // Depends on: src/aeoncorex/fusion/core/core.xp (arena, colours); fusion_set_text and
 // fusion_set_text_field_value also call fusion_text_field_ensure_caret
 // in src/aeoncorex/fusion/input/input.xp so the caret stays valid after a programmatic set.
-// Public API: fusion_orbit, fusion_orbit_h, fusion_signal,
+// Public API: weave_key / weave_on_mount / weave_on_dispose
+// (keyed identity + lifecycle hooks, core.xp reconciliation),
+// fusion_orbit, fusion_orbit_h, fusion_signal,
 // fusion_vision, fusion_trigger, fusion_spacer, fusion_spacer_weight,
 // fusion_scroll, fusion_text_field (+ value/placeholder/caret/scroll
 // accessors), fusion_toggle (+ value/set), fusion_slider (+ value/
@@ -71,6 +73,45 @@ pulse fusion_scroll(e: mut_ref Fusion) -> int {
     return fusion_node(e, FUSION_SCROLL, "")
 }
 
+// Resizable split panel (P1-1): exactly two pane children and a
+// draggable divider between them. orientation VERTICAL stacks
+// the panes (divider horizontal, editor over problems panel);
+// HORIZONTAL puts them side by side. ratio_milli is the first
+// pane's share of the split axis; min_first/min_second are px
+// floors the divider drag and layout both honour. The ratio is
+// node state: keyed reconciliation and fusion_state_save keep
+// it across rebuilds / process death. .xui-facing spelling is
+// the builder (compiler Split lowering is future vocabulary;
+// Capsid wires the builder in glue -- stated, not claimed).
+pulse fusion_split(e: mut_ref Fusion, orientation: int,
+        ratio_milli: int, min_first: int, min_second: int) -> int {
+    atom id = fusion_node(e, FUSION_SPLIT, "")
+    e.step_i[id] = FUSION_SPLIT_VERTICAL
+    if orientation == FUSION_SPLIT_HORIZONTAL {
+        e.step_i[id] = FUSION_SPLIT_HORIZONTAL
+    }
+    e.value_i[id] = fusion_clamp(ratio_milli, 50, 950)
+    e.min_i[id] = fusion_max(min_first, 0)
+    e.max_i[id] = fusion_max(min_second, 0)
+    e.gap[id] = 12
+    return id
+}
+
+pulse fusion_split_ratio(e: ref Fusion, id: int) -> int {
+    return e.value_i[id]
+}
+
+// Programmatic ratio set (clamped); user divider drags land
+// here too, so layout/min-floors share one path.
+pulse fusion_split_set_ratio(e: mut_ref Fusion, id: int,
+        ratio_milli: int) -> int {
+    if fusion_node_valid(e, id) == 0 { return 0 }
+    if e.kind[id] != FUSION_SPLIT { return 0 }
+    e.value_i[id] = fusion_clamp(ratio_milli, 50, 950)
+    fusion_touch(e, id, 1, 1)
+    return e.value_i[id]
+}
+
 // ---- widgets. Each takes an action id like fusion_trigger: user
 // interaction queues it for fusion_poll_event (toggle flip, slider
 // change, text-field Enter/submit). Programmatic setters never
@@ -96,10 +137,12 @@ pulse fusion_text_field_value(e: ref Fusion, id: int) -> str {
 }
 
 pulse fusion_set_text_field_value(e: mut_ref Fusion, id: int, value: str) {
+    if fusion_node_valid(e, id) == 0 { return }
     e.text[id] = value
     e.caret[id] = value.len()
     e.text_scroll[id] = 0
     fusion_text_field_ensure_caret(e, id)
+    fusion_touch(e, id, 1, 1)
 }
 
 pulse fusion_text_field_placeholder(e: ref Fusion, id: int) -> str {
@@ -107,7 +150,9 @@ pulse fusion_text_field_placeholder(e: ref Fusion, id: int) -> str {
 }
 
 pulse fusion_set_text_field_placeholder(e: mut_ref Fusion, id: int, placeholder: str) {
+    if fusion_node_valid(e, id) == 0 { return }
     e.placeholder[id] = placeholder
+    fusion_touch(e, id, 1, 1)
 }
 
 // Caret index (0..len) and horizontal scroll offset in pixels.
@@ -136,8 +181,10 @@ pulse fusion_toggle_value(e: ref Fusion, id: int) -> int {
 }
 
 pulse fusion_set_toggle(e: mut_ref Fusion, id: int, value: int) {
+    if fusion_node_valid(e, id) == 0 { return }
     e.value_i[id] = 0
     if value != 0 { e.value_i[id] = 1 }
+    fusion_touch(e, id, 0, 1)
 }
 
 // Slider over [min, max]: click or drag on the track, arrow keys
@@ -173,7 +220,9 @@ pulse fusion_slider_max(e: ref Fusion, id: int) -> int {
 
 // Clamped; does not queue the action event (user input does).
 pulse fusion_set_slider_value(e: mut_ref Fusion, id: int, value: int) -> int {
+    if fusion_node_valid(e, id) == 0 { return 0 }
     e.value_i[id] = fusion_clamp(value, e.min_i[id], e.max_i[id])
+    fusion_touch(e, id, 0, 1)
     return e.value_i[id]
 }
 
@@ -200,7 +249,9 @@ pulse fusion_image_seed(e: ref Fusion, id: int) -> int {
 }
 
 pulse fusion_set_image_seed(e: mut_ref Fusion, id: int, seed: int) {
+    if fusion_node_valid(e, id) == 0 { return }
     e.value_i[id] = seed
+    fusion_touch(e, id, 0, 1)
 }
 
 // Smooth hue for the procedural image: degrees 0..359 (wraps).
@@ -212,9 +263,11 @@ pulse fusion_set_image_hue(e: mut_ref Fusion, id: int, degrees: int) {
     if id >= e.kind.len() { return }
     if degrees < 0 {
         e.hue_i[id] = -1
+        fusion_touch(e, id, 0, 1)
         return
     }
     e.hue_i[id] = degrees % 360
+    fusion_touch(e, id, 0, 1)
 }
 
 pulse fusion_image_hue(e: ref Fusion, id: int) -> int {
@@ -223,16 +276,44 @@ pulse fusion_image_hue(e: ref Fusion, id: int) -> int {
 
 pulse weave_text_overflow(e: mut_ref Fusion, id: int, mode: int) -> int {
     e.text_overflow[id] = mode
+    fusion_touch(e, id, 1, 1)
+    return id
+}
+
+// Keyed identity for reconciliation (P0-2): probe/repeat/Stream
+// rows and Capsid rebuild branches tag children with a stable
+// key ("file:main.xp", "tab:editor"); fusion_reconcile_children
+// then keeps the live node (scroll/focus/caret/value survive)
+// instead of disposing and recreating it. XPhage-style spelling
+// for a future .xui .key(...) modifier; the compiler lowering
+// does not emit keys yet (honest limit, engine API is real).
+pulse weave_key(e: mut_ref Fusion, id: int, key: str) -> int {
+    if fusion_node_valid(e, id) == 1 { e.node_key[id] = key }
+    return id
+}
+
+// Lifecycle hooks: action ids queued on mount (becomes
+// reachable from root/overlay) and on dispose, absorbed through
+// the normal event drain. -1 clears.
+pulse weave_on_mount(e: mut_ref Fusion, id: int, action: int) -> int {
+    if fusion_node_valid(e, id) == 1 { e.mount_action[id] = action }
+    return id
+}
+
+pulse weave_on_dispose(e: mut_ref Fusion, id: int, action: int) -> int {
+    if fusion_node_valid(e, id) == 1 { e.dispose_action[id] = action }
     return id
 }
 
 pulse fusion_set_text(e: mut_ref Fusion, id: int, text: str) {
+    if fusion_node_valid(e, id) == 0 { return }
     e.text[id] = text
     if e.kind[id] == FUSION_TEXT_FIELD {
         // Keep the caret/scroll valid for the new value.
         e.caret[id] = fusion_clamp(e.caret[id], 0, text.len())
         fusion_text_field_ensure_caret(e, id)
     }
+    fusion_touch(e, id, 1, 1)
 }
 
 // weave() modifiers, Stage 1 spelling. Each returns the node id so
@@ -240,72 +321,86 @@ pulse fusion_set_text(e: mut_ref Fusion, id: int, text: str) {
 pulse weave_padding(e: mut_ref Fusion, id: int, px: int, py: int) -> int {
     e.pad_x[id] = px
     e.pad_y[id] = py
+    fusion_touch(e, id, 1, 1)
     return id
 }
 
 pulse weave_gap(e: mut_ref Fusion, id: int, gap: int) -> int {
     e.gap[id] = gap
+    fusion_touch(e, id, 1, 1)
     return id
 }
 
 pulse weave_background(e: mut_ref Fusion, id: int, hex: str) -> int {
     e.bg[id] = fusion_color(hex)
+    fusion_touch(e, id, 0, 1)
     return id
 }
 
 pulse weave_foreground(e: mut_ref Fusion, id: int, hex: str) -> int {
     e.fg[id] = fusion_color(hex)
+    fusion_touch(e, id, 0, 1)
     return id
 }
 
 pulse weave_corner_radius(e: mut_ref Fusion, id: int, r: int) -> int {
     e.radius[id] = r
+    fusion_touch(e, id, 0, 1)
     return id
 }
 
 pulse weave_size(e: mut_ref Fusion, id: int, w: int, h: int) -> int {
     e.fixed_w[id] = w
     e.fixed_h[id] = h
+    fusion_touch(e, id, 1, 1)
     return id
 }
 
 pulse weave_width(e: mut_ref Fusion, id: int, w: int) -> int {
     e.fixed_w[id] = w
+    fusion_touch(e, id, 1, 1)
     return id
 }
 
 pulse weave_height(e: mut_ref Fusion, id: int, h: int) -> int {
     e.fixed_h[id] = h
+    fusion_touch(e, id, 1, 1)
     return id
 }
 
 pulse weave_fill_width(e: mut_ref Fusion, id: int) -> int {
     e.fill_w[id] = 1
+    fusion_touch(e, id, 1, 1)
     return id
 }
 
 pulse weave_fill_height(e: mut_ref Fusion, id: int) -> int {
     e.fill_h[id] = 1
+    fusion_touch(e, id, 1, 1)
     return id
 }
 
 pulse weave_weight(e: mut_ref Fusion, id: int, weight: int) -> int {
     e.weight[id] = weight
+    fusion_touch(e, id, 1, 1)
     return id
 }
 
 pulse weave_font_scale(e: mut_ref Fusion, id: int, scale: int) -> int {
     e.font_scale[id] = fusion_max(scale, 1)
+    fusion_touch(e, id, 1, 1)
     return id
 }
 
 pulse weave_align(e: mut_ref Fusion, id: int, align: int) -> int {
     e.align[id] = align
+    fusion_touch(e, id, 1, 1)
     return id
 }
 
 pulse weave_justify(e: mut_ref Fusion, id: int, justify: int) -> int {
     e.justify[id] = justify
+    fusion_touch(e, id, 1, 1)
     return id
 }
 
@@ -319,6 +414,7 @@ pulse weave_shadow(e: mut_ref Fusion, id: int, dx: int, dy: int, blur: int, alph
     e.shadow_dy[id] = dy
     e.shadow_blur[id] = fusion_max(blur, 0)
     e.shadow_alpha[id] = fusion_clamp(alpha, 0, 255)
+    fusion_touch(e, id, 0, 1)
     return id
 }
 
@@ -329,6 +425,7 @@ pulse weave_shadow(e: mut_ref Fusion, id: int, dx: int, dy: int, blur: int, alph
 pulse weave_scale(e: mut_ref Fusion, id: int, milli: int) -> int {
     e.scale_milli[id] = fusion_max(milli, 1)
     e.scale_y_milli[id] = fusion_max(milli, 1)
+    fusion_touch(e, id, 0, 1)
     return id
 }
 
@@ -336,6 +433,7 @@ pulse weave_scale(e: mut_ref Fusion, id: int, milli: int) -> int {
 pulse weave_scale_xy(e: mut_ref Fusion, id: int, milli_x: int, milli_y: int) -> int {
     e.scale_milli[id] = fusion_max(milli_x, 1)
     e.scale_y_milli[id] = fusion_max(milli_y, 1)
+    fusion_touch(e, id, 0, 1)
     return id
 }
 
@@ -344,6 +442,7 @@ pulse weave_scale_xy(e: mut_ref Fusion, id: int, milli_x: int, milli_y: int) -> 
 // Whole-subtree paint + hit-testing, layout unchanged.
 pulse weave_rotate(e: mut_ref Fusion, id: int, centidegrees: int) -> int {
     e.rotate_cdeg[id] = centidegrees
+    fusion_touch(e, id, 0, 1)
     return id
 }
 
@@ -353,6 +452,7 @@ pulse weave_rotate(e: mut_ref Fusion, id: int, centidegrees: int) -> int {
 pulse weave_translate(e: mut_ref Fusion, id: int, dx: int, dy: int) -> int {
     e.translate_x[id] = dx
     e.translate_y[id] = dy
+    fusion_touch(e, id, 0, 1)
     return id
 }
 
@@ -360,6 +460,17 @@ pulse weave_translate(e: mut_ref Fusion, id: int, dx: int, dy: int) -> int {
 // fall back to the node text/placeholder.
 pulse weave_a11y_label(e: mut_ref Fusion, id: int, label: str) -> int {
     e.a11y_label[id] = label
+    fusion_touch(e, id, 0, 1)
+    return id
+}
+
+// Live region (P1-9): FUSION_A11Y_LIVE_POLITE for status /
+// toast text TalkBack should announce when it changes,
+// ASSERTIVE for errors. Serialised in the a11y tree; the
+// Android provider maps it to setLiveRegion + announcements.
+pulse weave_a11y_live(e: mut_ref Fusion, id: int, mode: int) -> int {
+    e.a11y_live[id] = fusion_clamp(mode, 0, 2)
+    fusion_touch(e, id, 0, 1)
     return id
 }
 
@@ -389,6 +500,7 @@ pulse weave_theme_role(e: mut_ref Fusion, id: int, role: int) -> int {
             e.fg[id] = e.th_text
         }
     }
+    fusion_touch(e, id, 0, 1)
     return id
 }
 
@@ -396,6 +508,7 @@ pulse weave_theme_role(e: mut_ref Fusion, id: int, role: int) -> int {
 pulse weave_disabled(e: mut_ref Fusion, id: int, disabled: int) -> int {
     e.disabled[id] = 0
     if disabled != 0 { e.disabled[id] = 1 }
+    fusion_touch(e, id, 0, 1)
     return id
 }
 
@@ -407,11 +520,13 @@ pulse weave_font_size(e: mut_ref Fusion, id: int, px: int) -> int {
     atom clamped = fusion_clamp(px, 8, 96)
     e.font_milli[id] = clamped * 1000 / 16
     e.font_scale[id] = fusion_max((clamped + 8) / 16, 1)
+    fusion_touch(e, id, 1, 1)
     return id
 }
 
 pulse weave_font_weight(e: mut_ref Fusion, id: int, weight: int) -> int {
     e.font_weight[id] = fusion_clamp(weight, 100, 900)
+    fusion_touch(e, id, 1, 1)
     return id
 }
 
@@ -420,6 +535,7 @@ pulse weave_font_weight(e: mut_ref Fusion, id: int, weight: int) -> int {
 pulse weave_font_family(e: mut_ref Fusion, id: int, family: int) -> int {
     e.font_family[id] = FUSION_FONT_UI
     if family == FUSION_FONT_MONO { e.font_family[id] = FUSION_FONT_MONO }
+    fusion_touch(e, id, 1, 1)
     return id
 }
 
@@ -428,17 +544,20 @@ pulse weave_font_family(e: mut_ref Fusion, id: int, family: int) -> int {
 pulse weave_min_size(e: mut_ref Fusion, id: int, w: int, h: int) -> int {
     e.min_w[id] = w
     e.min_h[id] = h
+    fusion_touch(e, id, 1, 1)
     return id
 }
 
 pulse weave_max_size(e: mut_ref Fusion, id: int, w: int, h: int) -> int {
     e.max_w[id] = w
     e.max_h[id] = h
+    fusion_touch(e, id, 1, 1)
     return id
 }
 
 pulse weave_letter_spacing(e: mut_ref Fusion, id: int, px: int) -> int {
     e.letter_spacing[id] = fusion_clamp(px, 0, 16)
+    fusion_touch(e, id, 1, 1)
     return id
 }
 
@@ -465,8 +584,10 @@ pulse fusion_checkbox(e: mut_ref Fusion, label: str, initial: int, action: int) 
 pulse fusion_checkbox_value(e: ref Fusion, id: int) -> int { return e.value_i[id] }
 
 pulse fusion_set_checkbox(e: mut_ref Fusion, id: int, value: int) {
+    if fusion_node_valid(e, id) == 0 { return }
     e.value_i[id] = 0
     if value != 0 { e.value_i[id] = 1 }
+    fusion_touch(e, id, 0, 1)
 }
 
 // Radio in a group: selecting one clears every other radio with
@@ -483,14 +604,21 @@ pulse fusion_radio(e: mut_ref Fusion, label: str, group: int, initial: int, acti
 }
 
 pulse fusion_radio_select(e: mut_ref Fusion, id: int) {
+    if fusion_node_valid(e, id) == 0 { return }
     shadow i = 0
     while i < e.kind.len() {
-        if e.kind[i] == FUSION_RADIO {
-            if e.min_i[i] == e.min_i[id] { e.value_i[i] = 0 }
+        if e.alive[i] == 1 {
+            if e.kind[i] == FUSION_RADIO {
+                if e.min_i[i] == e.min_i[id] {
+                    e.value_i[i] = 0
+                    fusion_touch(e, i, 0, 1)
+                }
+            }
         }
         i += 1
     }
     e.value_i[id] = 1
+    fusion_touch(e, id, 0, 1)
 }
 
 pulse fusion_radio_value(e: ref Fusion, id: int) -> int { return e.value_i[id] }
@@ -516,6 +644,7 @@ pulse fusion_set_progress(e: mut_ref Fusion, id: int, value: int) -> int {
     } else {
         e.value_i[id] = fusion_clamp(value, e.min_i[id], e.max_i[id])
     }
+    fusion_touch(e, id, 0, 1)
     return e.value_i[id]
 }
 
@@ -662,9 +791,11 @@ pulse fusion_tabs_select(e: mut_ref Fusion, bar: int, index: int) -> int {
             e.fg[child] = e.th_muted
             e.font_weight[child] = FUSION_WEIGHT_MEDIUM
         }
+        fusion_touch(e, child, 0, 1)
         i += 1
         child = e.next_sibling[child]
     }
+    fusion_touch(e, bar, 0, 1)
     return index
 }
 
@@ -691,9 +822,11 @@ pulse fusion_lazy_list(e: mut_ref Fusion, row_h: int, action: int) -> int {
 }
 
 pulse fusion_lazy_add(e: mut_ref Fusion, list: int, label: str, sub: str) -> int {
+    if fusion_node_valid(e, list) == 0 { return -1 }
     e.list_owner.push(list)
     e.list_label.push(label)
     e.list_sub.push(sub)
+    fusion_touch(e, list, 1, 1)
     return fusion_lazy_count(e, list) - 1
 }
 
@@ -758,6 +891,7 @@ pulse fusion_lazy_scroll_to(e: mut_ref Fusion, list: int, index: int) -> int {
     shadow max_scroll = total * e.step_i[list] - e.h[list]
     if max_scroll < 0 { max_scroll = 0 }
     e.scroll_y[list] = fusion_clamp(clamped * e.step_i[list], 0, max_scroll)
+    fusion_touch(e, list, 1, 1)
     return e.scroll_y[list]
 }
 
@@ -773,6 +907,7 @@ pulse fusion_lazy_select(e: mut_ref Fusion, list: int, index: int) -> int {
     if e.value_i[list] >= first + rows {
         fusion_lazy_scroll_to(e, list, e.value_i[list] - rows + 1)
     }
+    fusion_touch(e, list, 0, 1)
     return e.value_i[list]
 }
 
@@ -869,6 +1004,9 @@ pulse fusion_toast(e: mut_ref Fusion, text: str, duration_ms: int) -> int {
     e.theme_role[box] = FUSION_THEME_NONE
     e.bg[box] = fusion_color("#23233A")
     atom label = fusion_vision(e, text)
+    weave_a11y_live(e, label, FUSION_A11Y_LIVE_POLITE)
+    weave_a11y_live(e, box, FUSION_A11Y_LIVE_POLITE)
+    fusion_a11y_announce(e, text)
     weave_font_size(e, label, FUSION_FONT_BODY)
     e.fg[label] = fusion_color("#FFFFFF")
     fusion_add(e, box, label)
@@ -880,6 +1018,7 @@ pulse fusion_toast(e: mut_ref Fusion, text: str, duration_ms: int) -> int {
 // Alpha + elevation weaves (.xui .alpha()/.elevation()/.shadow()).
 pulse weave_alpha(e: mut_ref Fusion, id: int, alpha: int) -> int {
     e.alpha[id] = fusion_clamp(alpha, 0, 255)
+    fusion_touch(e, id, 0, 1)
     return id
 }
 
@@ -896,6 +1035,46 @@ pulse weave_elevation(e: mut_ref Fusion, id: int, level: int) -> int {
 
 pulse weave_keyboard_type(e: mut_ref Fusion, id: int, kb: int) -> int {
     e.kb_type[id] = fusion_clamp(kb, 0, 5)
+    fusion_touch(e, id, 0, 1)
+    return id
+}
+
+// Rich-text editor mode (P0-4) on a text field: span painting,
+// line-number gutter, virtualised visible-line rendering,
+// selection handles, undo stack. highlight=1 lexes XPhage
+// source per visible line; apps may instead add their own spans
+// (fusion_span_add). Stays a TEXT_FIELD node so IME/a11y/caret
+// contracts are unchanged.
+pulse weave_editor(e: mut_ref Fusion, id: int, highlight: int) -> int {
+    e.editor_mode[id] = FUSION_EDITOR_RICH
+    e.editor_highlight[id] = 0
+    if highlight != 0 { e.editor_highlight[id] = 1 }
+    e.multiline[id] = 1
+    if e.fixed_h[id] < 0 { e.fixed_h[id] = 230 }
+    fusion_touch(e, id, 1, 1)
+    return id
+}
+
+// Gutter width px: 0 = auto from line count, -1 = no gutter.
+pulse weave_editor_gutter(e: mut_ref Fusion, id: int, width: int) -> int {
+    e.editor_gutter[id] = width
+    fusion_touch(e, id, 1, 1)
+    return id
+}
+
+// Runtime font (P1-6): id from fusion_font_register, 0 = baked
+// faces + system per-script fallback.
+pulse weave_font_id(e: mut_ref Fusion, id: int, font_id: int) -> int {
+    e.font_id[id] = font_id
+    fusion_touch(e, id, 1, 1)
+    return id
+}
+
+// Ready-made rich editor node (Capsid's editor surface).
+pulse fusion_rich_editor(e: mut_ref Fusion, placeholder: str, action: int) -> int {
+    atom id = fusion_text_field(e, placeholder, action)
+    weave_editor(e, id, 1)
+    weave_font_family(e, id, FUSION_FONT_MONO)
     return id
 }
 
@@ -905,6 +1084,7 @@ pulse weave_multiline(e: mut_ref Fusion, id: int, multiline: int) -> int {
         e.multiline[id] = 1
         if e.fixed_h[id] < 0 { e.fixed_h[id] = 96 }
     }
+    fusion_touch(e, id, 1, 1)
     return id
 }
 
@@ -919,6 +1099,7 @@ pulse fusion_set_error(e: mut_ref Fusion, id: int, message: str) {
         e.err_text[id] = message
         e.a11y_label[id] = message
     }
+    fusion_touch(e, id, 0, 1)
 }
 
 pulse fusion_field_error(e: ref Fusion, id: int) -> str { return e.err_text[id] }
@@ -964,22 +1145,14 @@ pulse fusion_icon(e: mut_ref Fusion, name: str, size: int) -> int {
     return id
 }
 
-// Multiple decoded assets: decode once into the cache arena,
-// reference by asset id from any number of image nodes.
+// Multiple decoded assets: decode once into the resource
+// cache arena (resource.xp LRU byte budget), reference by
+// asset id from any number of image nodes. Evicted assets
+// paint the procedural fallback; ids stay stable.
 pulse fusion_image_asset_add(e: mut_ref Fusion, bytes: str) -> int {
     atom ok = fusion_image_decode(e, bytes)
     if ok == 0 { return -1 }
-    shadow asset = 0
-    while asset < e.asset_w.len() { asset += 1 }
-    e.asset_w.push(e.img_w)
-    e.asset_h.push(e.img_h)
-    e.asset_off.push(e.asset_pixels.len())
-    shadow i = 0
-    while i < e.img_pixels.len() {
-        e.asset_pixels.push(e.img_pixels[i])
-        i += 1
-    }
-    return asset
+    return fusion_resource_add_current(e)
 }
 
 pulse fusion_image_asset(e: mut_ref Fusion, asset: int) -> int {
@@ -988,13 +1161,13 @@ pulse fusion_image_asset(e: mut_ref Fusion, asset: int) -> int {
     e.fixed_w[id] = 96
     e.fixed_h[id] = 64
     e.radius[id] = 8
+    fusion_resource_touch(e, asset)
     return id
 }
 
+// Live (non-evicted) cached asset count.
 pulse fusion_asset_count(e: ref Fusion) -> int {
-    shadow n = 0
-    while n < e.asset_w.len() { n += 1 }
-    return n
+    return fusion_resource_count(e)
 }
 
 // Async data state container: loading (indeterminate PulseBar),
@@ -1015,17 +1188,32 @@ pulse fusion_async(e: mut_ref Fusion, retry_action: int) -> int {
 }
 
 pulse fusion_async_set(e: mut_ref Fusion, box: int, state: int, message: str) {
+    if fusion_node_valid(e, box) == 0 { return }
     e.value_i[box] = state
-    // Detach current children (nodes stay in the arena).
+    // Detach current children; kept loading/content nodes stay
+    // alive for re-attach, transient label/retry nodes dispose
+    // (P0-2: repeated error/empty switches must not append).
+    shadow detached: Vec<int> = spawn Vec<int> { }
     shadow child = e.first_child[box]
     while child != -1 {
         shadow next = e.next_sibling[child]
         e.parent[child] = -1
         e.next_sibling[child] = -1
+        detached.push(child)
         child = next
     }
     e.first_child[box] = -1
     e.last_child[box] = -1
+    shadow di = 0
+    while di < detached.len() {
+        if detached[di] != e.min_i[box] {
+            if detached[di] != e.max_i[box] {
+                fusion_dispose(e, detached[di])
+            }
+        }
+        di += 1
+    }
+    fusion_touch(e, box, 1, 1)
     if state == FUSION_ASYNC_LOADING {
         fusion_add(e, box, e.min_i[box])
         return
@@ -1260,6 +1448,7 @@ pulse fusion_lazy_move(e: mut_ref Fusion, list: int, from: int, to: int) -> int 
         k += 1
     }
     e.value_i[list] = target
+    fusion_touch(e, list, 0, 1)
     return 1
 }
 
