@@ -29,6 +29,13 @@ if [ ! -e /usr/include/X11/Xlib.h ]; then
     [ -n "$REQUIRE" ] && exit 2
     exit 0
 fi
+NDK="${ANDROID_NDK:-$HOME/workspace/tools/android/sdk/ndk/27.2.12479018}"
+if [ ! -e /usr/include/vulkan/vulkan.h ] && \
+   [ ! -e "$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/vulkan/vulkan.h" ]; then
+    echo "DESKTOP-SKIP no Vulkan headers (system or NDK sysroot) on this host"
+    [ -n "$REQUIRE" ] && exit 2
+    exit 0
+fi
 
 echo "== desktop shell build =="
 sh backends/desktop/linux/build.sh "$WORK/fusion-desktop" >/dev/null

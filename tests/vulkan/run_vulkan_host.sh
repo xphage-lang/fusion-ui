@@ -35,14 +35,23 @@ echo "== vulkan host offscreen =="
 # Vulkan headers: system if present, else the NDK sysroot copy
 # (headers only; the loader is dlopen()ed at runtime).
 VK_INC=""
+VK_HEADERS=1
 if [ ! -e /usr/include/vulkan/vulkan.h ]; then
-    # Isolate just the Vulkan headers: adding the whole NDK
-    # sysroot would shadow host libc headers with Android's.
-    mkdir -p "$WORK/vkinc"
-    ln -s "$SYSROOT/usr/include/vulkan" "$WORK/vkinc/vulkan"
-    ln -s "$SYSROOT/usr/include/vk_video" "$WORK/vkinc/vk_video"
-    VK_INC="-I$WORK/vkinc"
+    if [ -e "$SYSROOT/usr/include/vulkan/vulkan.h" ]; then
+        # Isolate just the Vulkan headers: adding the whole NDK
+        # sysroot would shadow host libc headers with Android's.
+        mkdir -p "$WORK/vkinc"
+        ln -s "$SYSROOT/usr/include/vulkan" "$WORK/vkinc/vulkan"
+        ln -s "$SYSROOT/usr/include/vk_video" "$WORK/vkinc/vk_video"
+        VK_INC="-I$WORK/vkinc"
+    else
+        VK_HEADERS=0
+    fi
 fi
+if [ "$VK_HEADERS" = "0" ]; then
+    echo "VK-SKIP no Vulkan headers (system or NDK sysroot) on this host"
+    [ -n "$REQUIRE" ] && exit 2
+else
 g++ -O2 -std=c++17 -Wall -Wextra $VK_INC \
     tests/vulkan/test_vulkan_host.cpp -o "$WORK/test_vulkan_host" -ldl
 # Software ICD if the host has no GPU driver: SwiftShader
@@ -60,6 +69,7 @@ if [ -z "${VK_ICD_FILENAMES:-}" ]; then
     done
 fi
 "$WORK/test_vulkan_host" $REQUIRE
+fi
 
 echo "== vulkan android cross-compile (full shell TU) =="
 XPHAGE_BIN="${XPHAGE:-$HOME/workspace/xphage_analysis/X-Phage/build/xphage}"
