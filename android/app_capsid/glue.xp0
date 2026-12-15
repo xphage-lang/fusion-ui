@@ -361,22 +361,44 @@ pulse capsid_wrap_split(e: mut_ref Fusion) {
     if tab != 1 { return }
     if show_panel == false { return }
     if editor_node < 0 { return }
+    atom parent = e.parent[editor_node]
+    if parent < 0 { return }
+    if capsid_in_tree(e, editor_node) == 0 { return }
     shadow panel_card = -1
     shadow i = 0
     while i < e.kind.len() {
         if e.alive[i] == 1 {
             if e.kind[i] == FUSION_VISION {
                 if e.text[i] == panel_text {
-                    atom orbit = e.parent[i]
-                    if orbit >= 0 { panel_card = e.parent[orbit] }
+                    // Walk up to the branch that is a direct
+                    // child of the editor's own column: only
+                    // that branch may become a pane. A
+                    // same-text Vision elsewhere (preview,
+                    // detached probe branch) never reaches
+                    // this column, so it cannot detach an
+                    // ancestor/foreign subtree into the split
+                    // and cycle the tree (which crashes
+                    // layout/render recursion).
+                    shadow card = i
+                    shadow hops = 0
+                    while hops < 8 {
+                        if card < 0 { hops = 8 }
+                        elif e.parent[card] == parent {
+                            if card != editor_node {
+                                panel_card = card
+                            }
+                            hops = 8
+                        } else {
+                            card = e.parent[card]
+                            hops = hops + 1
+                        }
+                    }
                 }
             }
         }
         i += 1
     }
     if panel_card < 0 { return }
-    atom parent = e.parent[editor_node]
-    if parent < 0 { return }
     atom after_editor = e.next_sibling[editor_node]
     fusion_detach(e, editor_node)
     fusion_detach(e, panel_card)
@@ -384,15 +406,14 @@ pulse capsid_wrap_split(e: mut_ref Fusion) {
         split_ratio, 120, 56)
     weave_key(e, split, "capsid-editor-split")
     weave_fill_width(e, split)
-    // No fixed height: a fixed 350 became the split's
-    // measure minimum, so weight shrink could not go below
-    // it and the bottom nav was pushed off-screen when the
-    // Outline panel opened (phone screenshot 2026-12-15).
-    // Weight alone sizes the split to the leftover column
-    // height. The editor pane's fixed 230 likewise must not
-    // become a shrink floor: the split force sizes the pane.
+    // No fixed height on the split and weight alone sizes
+    // it to the leftover column height. The editor pane
+    // KEEPS its fixed 230: that is the pane's natural size,
+    // from which the split's natural height is derived
+    // (the split force-sizes the pane when arranged, so
+    // the divider still moves it freely). Clearing it made
+    // the pane natural one line tall.
     weave_weight(e, split, 1)
-    e.fixed_h[editor_node] = -1
     weave_a11y_label(e, split, "Editor and panel divider")
     if after_editor >= 0 {
         capsid_insert_before(e, parent, split, after_editor)
@@ -971,6 +992,9 @@ pulse capsid_btn_key(e: mut_ref Fusion, i: int) {
 }
 
 pulse capsid_rebuild(e: mut_ref Fusion) {
+    // The old tree is disposed below and its slots recycle:
+    // never let a stale split id alias a recycled node.
+    split_node = -1
     capsid_init()
     show_palette = palette_on == 1
     show_files = tab == 0
@@ -1718,9 +1742,11 @@ pulse app_frame(e: mut_ref Fusion, now_ms: int) -> int {
     }
     if split_node >= 0 {
         if fusion_node_valid(e, split_node) == 1 {
+            if e.kind[split_node] == FUSION_SPLIT {
             if e.value_i[split_node] != split_ratio {
                 split_ratio = e.value_i[split_node]
                 persist_needed = 1
+            }
             }
         }
     }
