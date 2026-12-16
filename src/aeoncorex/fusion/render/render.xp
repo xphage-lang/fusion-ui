@@ -1734,6 +1734,103 @@ pulse fusion_paint_overlays(e: mut_ref Fusion) {
     }
 }
 
+// One DL command vs one previous-frame command, every field
+// the shell consumes (radius/gradient/alpha/clip/affine too:
+// a rotate-in-place or alpha fade must count as changed).
+pulse fusion_dl_cmd_same(e: ref Fusion, ci: int, pi: int) -> int {
+    if e.dl_kind[ci] != e.prev_dl_kind[pi] { return 0 }
+    if e.dl_x[ci] != e.prev_dl_x[pi] { return 0 }
+    if e.dl_y[ci] != e.prev_dl_y[pi] { return 0 }
+    if e.dl_w[ci] != e.prev_dl_w[pi] { return 0 }
+    if e.dl_h[ci] != e.prev_dl_h[pi] { return 0 }
+    if e.dl_radius[ci] != e.prev_dl_radius[pi] { return 0 }
+    if e.dl_color[ci] != e.prev_dl_color[pi] { return 0 }
+    if e.dl_color2[ci] != e.prev_dl_color2[pi] { return 0 }
+    if e.dl_alpha[ci] != e.prev_dl_alpha[pi] { return 0 }
+    if e.dl_seed[ci] != e.prev_dl_seed[pi] { return 0 }
+    if e.dl_text[ci] != e.prev_dl_text[pi] { return 0 }
+    if e.dl_clip_x[ci] != e.prev_dl_clip_x[pi] { return 0 }
+    if e.dl_clip_y[ci] != e.prev_dl_clip_y[pi] { return 0 }
+    if e.dl_clip_w[ci] != e.prev_dl_clip_w[pi] { return 0 }
+    if e.dl_clip_h[ci] != e.prev_dl_clip_h[pi] { return 0 }
+    if e.dl_ma[ci] != e.prev_dl_ma[pi] { return 0 }
+    if e.dl_mb[ci] != e.prev_dl_mb[pi] { return 0 }
+    if e.dl_mc[ci] != e.prev_dl_mc[pi] { return 0 }
+    if e.dl_md[ci] != e.prev_dl_md[pi] { return 0 }
+    if e.dl_mtx[ci] != e.prev_dl_mtx[pi] { return 0 }
+    if e.dl_mty[ci] != e.prev_dl_mty[pi] { return 0 }
+    return 1
+}
+
+// Changed-command count vs the previous frame, with resync:
+// inserting/removing commands (placeholder glyphs vanishing
+// on first keystroke, a toast appearing) shifts every later
+// command, and a purely positional diff then reports the
+// whole tail as changed (measured 15 for one typed char,
+// failing the typing budget). Two pointers walk both lists;
+// on a mismatch, look ahead up to 64 commands on either side
+// for the next identical command and count only the skipped
+// insert/delete run. No resync within the window = one
+// substituted command. Deterministic, no allocation.
+pulse fusion_dl_diff_count(e: ref Fusion) -> int {
+    shadow changed = 0
+    shadow ci = 0
+    shadow pi = 0
+    shadow cn = e.dl_kind.len()
+    shadow pn = e.prev_dl_kind.len()
+    while ci < cn {
+        if pi >= pn {
+            changed += cn - ci
+            ci = cn
+        } elif fusion_dl_cmd_same(e, ci, pi) == 1 {
+            ci += 1
+            pi += 1
+        } else {
+            shadow skip_cur = 0
+            shadow skip_prev = 0
+            shadow d = 1
+            while d <= 64 {
+                if skip_cur == 0 {
+                    if ci + d < cn {
+                        if fusion_dl_cmd_same(e, ci + d, pi) == 1 {
+                            skip_cur = d
+                        }
+                    }
+                }
+                if skip_prev == 0 {
+                    if pi + d < pn {
+                        if fusion_dl_cmd_same(e, ci, pi + d) == 1 {
+                            skip_prev = d
+                        }
+                    }
+                }
+                d += 1
+            }
+            if skip_cur > 0 {
+                if skip_prev == 0 {
+                    changed += skip_cur
+                    ci += skip_cur
+                } elif skip_cur <= skip_prev {
+                    changed += skip_cur
+                    ci += skip_cur
+                } else {
+                    changed += skip_prev
+                    pi += skip_prev
+                }
+            } elif skip_prev > 0 {
+                changed += skip_prev
+                pi += skip_prev
+            } else {
+                changed += 1
+                ci += 1
+                pi += 1
+            }
+        }
+    }
+    if pi < pn { changed += pn - pi }
+    return changed
+}
+
 // GPU backend frame: layout + paint into the display list
 // (dl_* arrays) instead of the framebuffer. Returns the command
 // count. The platform shell turns each command into GPU
@@ -1801,34 +1898,28 @@ pulse fusion_render_dl(e: mut_ref Fusion, background: int) -> int {
     // still walks the tree (the shell needs a complete list);
     // this proves the change is local, and layout/damage skips
     // above are where the work is actually saved.
-    shadow changed = 0
-    shadow common = e.dl_kind.len()
-    if e.prev_dl_kind.len() < common { common = e.prev_dl_kind.len() }
-    shadow di = 0
-    while di < common {
-        shadow same = 1
-        if e.dl_kind[di] != e.prev_dl_kind[di] { same = 0 }
-        if e.dl_x[di] != e.prev_dl_x[di] { same = 0 }
-        if e.dl_y[di] != e.prev_dl_y[di] { same = 0 }
-        if e.dl_w[di] != e.prev_dl_w[di] { same = 0 }
-        if e.dl_h[di] != e.prev_dl_h[di] { same = 0 }
-        if e.dl_color[di] != e.prev_dl_color[di] { same = 0 }
-        if e.dl_seed[di] != e.prev_dl_seed[di] { same = 0 }
-        if e.dl_text[di] != e.prev_dl_text[di] { same = 0 }
-        if same == 0 { changed += 1 }
-        di += 1
-    }
-    shadow len_delta = e.dl_kind.len() - e.prev_dl_kind.len()
-    if len_delta < 0 { len_delta = 0 - len_delta }
-    e.perf_dl_changed_last = changed + len_delta
+    e.perf_dl_changed_last = fusion_dl_diff_count(e)
     e.prev_dl_kind = spawn Vec<int> { }
     e.prev_dl_x = spawn Vec<int> { }
     e.prev_dl_y = spawn Vec<int> { }
     e.prev_dl_w = spawn Vec<int> { }
     e.prev_dl_h = spawn Vec<int> { }
+    e.prev_dl_radius = spawn Vec<int> { }
     e.prev_dl_color = spawn Vec<int> { }
+    e.prev_dl_color2 = spawn Vec<int> { }
+    e.prev_dl_alpha = spawn Vec<int> { }
     e.prev_dl_seed = spawn Vec<int> { }
     e.prev_dl_text = spawn Vec<str> { }
+    e.prev_dl_clip_x = spawn Vec<int> { }
+    e.prev_dl_clip_y = spawn Vec<int> { }
+    e.prev_dl_clip_w = spawn Vec<int> { }
+    e.prev_dl_clip_h = spawn Vec<int> { }
+    e.prev_dl_ma = spawn Vec<float> { }
+    e.prev_dl_mb = spawn Vec<float> { }
+    e.prev_dl_mc = spawn Vec<float> { }
+    e.prev_dl_md = spawn Vec<float> { }
+    e.prev_dl_mtx = spawn Vec<float> { }
+    e.prev_dl_mty = spawn Vec<float> { }
     shadow si = 0
     while si < e.dl_kind.len() {
         e.prev_dl_kind.push(e.dl_kind[si])
@@ -1836,9 +1927,22 @@ pulse fusion_render_dl(e: mut_ref Fusion, background: int) -> int {
         e.prev_dl_y.push(e.dl_y[si])
         e.prev_dl_w.push(e.dl_w[si])
         e.prev_dl_h.push(e.dl_h[si])
+        e.prev_dl_radius.push(e.dl_radius[si])
         e.prev_dl_color.push(e.dl_color[si])
+        e.prev_dl_color2.push(e.dl_color2[si])
+        e.prev_dl_alpha.push(e.dl_alpha[si])
         e.prev_dl_seed.push(e.dl_seed[si])
         e.prev_dl_text.push(e.dl_text[si])
+        e.prev_dl_clip_x.push(e.dl_clip_x[si])
+        e.prev_dl_clip_y.push(e.dl_clip_y[si])
+        e.prev_dl_clip_w.push(e.dl_clip_w[si])
+        e.prev_dl_clip_h.push(e.dl_clip_h[si])
+        e.prev_dl_ma.push(e.dl_ma[si])
+        e.prev_dl_mb.push(e.dl_mb[si])
+        e.prev_dl_mc.push(e.dl_mc[si])
+        e.prev_dl_md.push(e.dl_md[si])
+        e.prev_dl_mtx.push(e.dl_mtx[si])
+        e.prev_dl_mty.push(e.dl_mty[si])
         si += 1
     }
     e.frames_rendered = e.frames_rendered + 1
