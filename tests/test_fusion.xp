@@ -4187,6 +4187,70 @@ pulse main() -> int {
     fusion_render_dl(e84, e84.th_bg)
     check("editor box drags back up", e84.h[ed84] < tall84)
 
+    // ---- v32 audit regressions ----
+    // parse_int saturates instead of overflowing (corrupt blob).
+    check_eq("parse int saturates",
+        fusion_parse_int("99999999999999999999"), 1000000000)
+    check_eq("parse int saturates negative",
+        fusion_parse_int("-99999999999999999999"), 0 - 1000000000)
+    check_eq("parse int normal", fusion_parse_int("-42x"), 0 - 42)
+    // kv round-trip: Bangla + emoji + equals + newline + slash.
+    atom kv85 = "name.0=" + fusion_kv_escape("বাংলা 😀 a=b\\c\nd") + "\n"
+    check("kv bangla emoji roundtrip",
+        fusion_kv_get(kv85, "name.0") == "বাংলা 😀 a=b\\c\nd")
+    // DL diff resync: first keystroke removes placeholder
+    // glyphs and shifts the tail; changed must stay local.
+    shadow e85 = fusion_new(390, 700)
+    atom root85 = fusion_orbit(e85)
+    weave_padding(e85, root85, 16, 16)
+    weave_gap(e85, root85, 8)
+    fusion_add(e85, root85, fusion_vision(e85, "Header line"))
+    atom field85 = fusion_text_field(e85, "Search commands...", 9)
+    weave_fill_width(e85, field85)
+    fusion_add(e85, root85, field85)
+    fusion_add(e85, root85, fusion_trigger(e85, "Run", 10))
+    shadow fi85 = 0
+    while fi85 < 10 {
+        fusion_add(e85, root85,
+            fusion_vision(e85, f"Footer line {fi85}"))
+        fi85 += 1
+    }
+    fusion_set_root(e85, root85)
+    fusion_render_dl(e85, e85.th_bg)
+    e85.focus = field85
+    fusion_text_field_insert(e85, field85, 120)
+    fusion_render_dl(e85, e85.th_bg)
+    beam f"dl diff first keystroke changed={fusion_perf_dl_changed_last(e85)} dl={fusion_dl_count(e85)}"
+    check("dl diff resyncs placeholder removal",
+        fusion_perf_dl_changed_last(e85) <= 24)
+    check("dl diff resync not whole tail",
+        fusion_perf_dl_changed_last(e85) < fusion_dl_count(e85) / 2)
+    // Alpha-only change counts as changed (full-field diff).
+    atom vis85 = fusion_vision(e85, "Fade me")
+    fusion_add(e85, root85, vis85)
+    fusion_render_dl(e85, e85.th_bg)
+    weave_alpha(e85, vis85, 90)
+    fusion_render_dl(e85, e85.th_bg)
+    check("dl diff counts alpha change",
+        fusion_perf_dl_changed_last(e85) > 0)
+    // A11y: placeholder is hint, not label; gen present.
+    atom tree85 = fusion_a11y_tree(e85)
+    check("a11y hint carries placeholder",
+        contains_str(tree85, "hint=\"Search commands...\""))
+    check("a11y gen present", contains_str(tree85, "gen="))
+    check("a11y placeholder not content label",
+        contains_str(tree85, "textfield \"Search") == 0)
+    // Disposed node: stale a11y action rejected, recycled id
+    // carries a bumped generation in the snapshot.
+    atom gen85 = e85.generation[vis85]
+    fusion_dispose(e85, vis85)
+    check_eq("a11y disposed action rejected",
+        fusion_a11y_action(e85, vis85, FUSION_A11Y_CLICK), 0)
+    atom vis85b = fusion_vision(e85, "Recycled")
+    fusion_add(e85, root85, vis85b)
+    check("recycled id generation bumped",
+        e85.generation[vis85b] > gen85)
+
     beam f"{checks - failures}/{checks} checks passed"
     return failures
 }
