@@ -319,9 +319,11 @@ adjustable actions are wired; no phone TalkBack proof claimed),
 persistence/fling/pinch/split phone-feel verification on the
 next APK, haptics/share/notify hook implementations (clipboard
 + font registration + store hooks are performed by the Android
-shell), compiler `.xui` Split/`.key` lowering (split panels and
-keyed identity are builder/glue API until the compiler emits
-them), and `probe`/`repeat` evaluate at
+shell), compiler keyed `probe`/`repeat` reconciliation emission
+(`.key(...)` and `Split(...)` lower natively since the v32
+audit round; Capsid's editor split is still wired in glue
+because the panel is conditional), and `probe`/`repeat`
+evaluate at
 build time (bound Vision templates still re-render reactively;
 keyed reconciliation is an engine/builder API -- the compiler
 `.xui` lowering does not emit keys yet, and DL emission still
