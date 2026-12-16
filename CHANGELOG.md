@@ -7,6 +7,23 @@ and web apps.
 
 ## [Unreleased]
 
+### Fixed (Capsid mobile v32 audit round, 2026-12-16)
+
+- DL-diff counter resyncs on insert/delete runs and compares
+  every command field (radius/gradient/alpha/clip/affine);
+  typing budget green at measured 9 (was a false 15).
+- Accessibility: snapshot carries node generation + text-field
+  hint; shell keys TalkBack virtual ids on (id, generation),
+  advertises ACTION_SET_TEXT, reports off-screen nodes as not
+  visible; disposed-node actions rejected.
+- Session persistence: atomic store write (tmp+fsync+rename),
+  read-to-EOF, restored scalars clamped, parse-int saturation.
+- IME pan follows the keyboard animation per frame
+  (WindowInsetsAnimation, API 30+).
+- `.xui` `.key(...)` and `Split(...)` lower natively in the
+  compiler (XPhage [Unreleased]); Capsid keys its fields.
+  See docs/audit-2026-12-16.md. No Fusion release (hold).
+
 ### Added
 
 - Professional widget set: checkbox, radio groups, linear/
