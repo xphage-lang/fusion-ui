@@ -633,9 +633,22 @@ forge Fusion {
     prev_dl_y: Vec<int>
     prev_dl_w: Vec<int>
     prev_dl_h: Vec<int>
+    prev_dl_radius: Vec<int>
     prev_dl_color: Vec<int>
+    prev_dl_color2: Vec<int>
+    prev_dl_alpha: Vec<int>
     prev_dl_seed: Vec<int>
     prev_dl_text: Vec<str>
+    prev_dl_clip_x: Vec<int>
+    prev_dl_clip_y: Vec<int>
+    prev_dl_clip_w: Vec<int>
+    prev_dl_clip_h: Vec<int>
+    prev_dl_ma: Vec<float>
+    prev_dl_mb: Vec<float>
+    prev_dl_mc: Vec<float>
+    prev_dl_md: Vec<float>
+    prev_dl_mtx: Vec<float>
+    prev_dl_mty: Vec<float>
     // ---- Stage B (P0-3/P0-4/P1-4/P1-6) ----
     // Text-run metrics cache: shell-measured shaped advances
     // keyed (cluster, milli, weight, family, font_id); advance /
@@ -862,8 +875,15 @@ pulse fusion_new(fb_w: int, fb_h: int) -> Fusion {
         layout_sig: 0, layout_done: 0, damage_paint_active: 0,
         prev_dl_kind: spawn Vec<int> { }, prev_dl_x: spawn Vec<int> { },
         prev_dl_y: spawn Vec<int> { }, prev_dl_w: spawn Vec<int> { },
-        prev_dl_h: spawn Vec<int> { }, prev_dl_color: spawn Vec<int> { },
+        prev_dl_h: spawn Vec<int> { }, prev_dl_radius: spawn Vec<int> { },
+        prev_dl_color: spawn Vec<int> { }, prev_dl_color2: spawn Vec<int> { },
+        prev_dl_alpha: spawn Vec<int> { },
         prev_dl_seed: spawn Vec<int> { }, prev_dl_text: spawn Vec<str> { },
+        prev_dl_clip_x: spawn Vec<int> { }, prev_dl_clip_y: spawn Vec<int> { },
+        prev_dl_clip_w: spawn Vec<int> { }, prev_dl_clip_h: spawn Vec<int> { },
+        prev_dl_ma: spawn Vec<float> { }, prev_dl_mb: spawn Vec<float> { },
+        prev_dl_mc: spawn Vec<float> { }, prev_dl_md: spawn Vec<float> { },
+        prev_dl_mtx: spawn Vec<float> { }, prev_dl_mty: spawn Vec<float> { },
         tm_text: spawn Vec<str> { }, tm_milli: spawn Vec<int> { },
         tm_weight: spawn Vec<int> { }, tm_family: spawn Vec<int> { },
         tm_font: spawn Vec<int> { }, tm_adv: spawn Vec<int> { },
@@ -2738,7 +2758,10 @@ pulse fusion_kv_has(blob: str, key: str) -> int {
     return 0
 }
 
-// Parse a signed decimal int (0 on garbage/empty).
+// Parse a signed decimal int (0 on garbage/empty). Saturates
+// at +-1_000_000_000 instead of overflowing: persisted blobs
+// are untrusted input (truncated/corrupt store), and a wrapped
+// caret/ratio must never alias a small valid value.
 pulse fusion_parse_int(text: str) -> int {
     shadow i = 0
     shadow sign = 1
@@ -2753,7 +2776,8 @@ pulse fusion_parse_int(text: str) -> int {
         atom c = cast(text.byte_at(i), int)
         if c < 48 { return value * sign }
         if c > 57 { return value * sign }
-        value = value * 10 + (c - 48)
+        if value > 100000000 { value = 1000000000 }
+        else { value = value * 10 + (c - 48) }
         i += 1
     }
     return value * sign
