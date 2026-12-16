@@ -24,6 +24,7 @@ import android.view.SurfaceView;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.WindowInsets;
+import android.view.WindowInsetsAnimation;
 import android.view.WindowManager;
 import android.view.View;
 import android.view.accessibility.AccessibilityEvent;
@@ -41,6 +42,7 @@ import javax.microedition.khronos.opengles.GL10;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -309,7 +311,18 @@ public class FusionActivity extends Activity {
         int min, max;
         int live;
         boolean adjust;
+        int gen;
+        String hint = "";
+        int virtualId;
     }
+
+    // Stable TalkBack virtual ids keyed on (engine id, node
+    // generation): engine ids recycle through the free list,
+    // so id+1 alone would let TalkBack focus/actions land on
+    // a different widget after a rebuild. A recycled slot is
+    // a new virtual node; ids are never reused in-session.
+    private final Map<Long, Integer> virtualIds = new HashMap<>();
+    private int nextVirtualId = 1;
 
     private float snapshotScale = 1f;
     private List<Node> snapshotNodes = new ArrayList<>();
@@ -318,7 +331,8 @@ public class FusionActivity extends Activity {
             "^(\\S+) \"(.*)\" (-?\\d+) (-?\\d+) (-?\\d+) (-?\\d+) " +
             "focusable=(\\d) focused=(\\d) id=(\\d+) value=(-?\\d+) " +
             "checked=(\\d) min=(-?\\d+) max=(-?\\d+)" +
-            "(?: live=(\\d) adjust=(\\d))?$");
+            "(?: live=(\\d) adjust=(\\d))?" +
+            "(?: gen=(\\d+) hint=\"(.*)\")?$");
     private static final Pattern ANNOUNCE_LINE = Pattern.compile(
             "^announce (\\d+) \"(.*)\"$");
     private int lastAnnounceSeq = 0;
@@ -577,25 +591,47 @@ public class FusionActivity extends Activity {
     }
 
     private void storeWrite(String key, String value) {
-        try (FileOutputStream out = new FileOutputStream(storeFile(key))) {
+        // Atomic replace: write tmp + fsync + rename, so
+        // process death mid-write can never leave a truncated
+        // session blob for the next launch to restore.
+        File target = storeFile(key);
+        File tmp = new File(target.getParentFile(),
+                target.getName() + ".tmp");
+        try (FileOutputStream out = new FileOutputStream(tmp)) {
             out.write(value.getBytes(StandardCharsets.UTF_8));
-            Log.i("FusionUI", "store write " + key + " "
-                    + value.length() + " chars");
+            out.flush();
+            out.getFD().sync();
         } catch (Exception ex) {
             Log.e("FusionUI", "store write failed " + key, ex);
+            tmp.delete();
+            return;
         }
+        if (!tmp.renameTo(target)) {
+            Log.e("FusionUI", "store rename failed " + key);
+            tmp.delete();
+            return;
+        }
+        Log.i("FusionUI", "store write " + key + " "
+                + value.length() + " chars");
     }
 
     private String storeRead(String key) {
         try {
             File f = storeFile(key);
             if (!f.exists()) return null;
-            byte[] buf = new byte[(int) f.length()];
+            // Read to EOF: a single read() may short-read and
+            // silently truncate the session blob.
+            ByteArrayOutputStream buf = new ByteArrayOutputStream();
             try (FileInputStream in = new FileInputStream(f)) {
-                int read = in.read(buf);
-                if (read < 0) return null;
+                byte[] chunk = new byte[8192];
+                int read;
+                while ((read = in.read(chunk)) >= 0) {
+                    buf.write(chunk, 0, read);
+                }
             }
-            return new String(buf, StandardCharsets.UTF_8);
+            if (buf.size() == 0) return null;
+            return new String(buf.toByteArray(),
+                    StandardCharsets.UTF_8);
         } catch (Exception ex) {
             Log.e("FusionUI", "store read failed " + key, ex);
             return null;
@@ -820,6 +856,31 @@ public class FusionActivity extends Activity {
             updatePan();
             return insets;
         });
+        // Follow the IME animation frame by frame (API 30+
+        // WindowInsetsAnimation): the pan tracks the keyboard
+        // as it slides instead of jumping at the end, so the
+        // header/field never clip mid-animation. The insets
+        // listener above remains the source of final state.
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            decor.setWindowInsetsAnimationCallback(
+                    new WindowInsetsAnimation.Callback(
+                            WindowInsetsAnimation.Callback
+                                    .DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+                        @Override
+                        public WindowInsets onProgress(
+                                WindowInsets insets,
+                                java.util.List<WindowInsetsAnimation>
+                                        running) {
+                            int bottom = insets.getInsets(
+                                    WindowInsets.Type.ime()).bottom;
+                            if (bottom != imeBottomPx) {
+                                imeBottomPx = bottom;
+                                updatePan();
+                            }
+                            return insets;
+                        }
+                    });
+        }
         decor.requestApplyInsets();
     }
 
@@ -1284,6 +1345,16 @@ public class FusionActivity extends Activity {
             n.live = m.group(14) != null
                     ? Integer.parseInt(m.group(14)) : 0;
             n.adjust = "1".equals(m.group(15));
+            n.gen = m.group(16) != null
+                    ? Integer.parseInt(m.group(16)) : 0;
+            n.hint = m.group(17) != null ? m.group(17) : "";
+            long key = ((long) n.gen << 32) | (n.id & 0xffffffffL);
+            Integer vid = virtualIds.get(key);
+            if (vid == null) {
+                vid = nextVirtualId++;
+                virtualIds.put(key, vid);
+            }
+            n.virtualId = vid;
             // Containers are structure, not screen-reader stops.
             // Live regions stay even when container-shaped
             // (toast/status announcements, P1-9).
@@ -1293,12 +1364,20 @@ public class FusionActivity extends Activity {
             continue;
         }
         snapshotNodes = nodes;
+        // TalkBack focus must not survive onto a recycled id.
+        boolean focusAlive = false;
+        for (Node n : nodes) {
+            if (n.virtualId == a11yFocusedVirtualId) {
+                focusAlive = true;
+                break;
+            }
+        }
+        if (!focusAlive) a11yFocusedVirtualId = View.NO_ID;
     }
 
     private Node nodeByVirtualId(int virtualId) {
-        int id = virtualId - 1;
         for (Node n : snapshotNodes) {
-            if (n.id == id) return n;
+            if (n.virtualId == virtualId) return n;
         }
         return null;
     }
@@ -1352,7 +1431,7 @@ public class FusionActivity extends Activity {
                             decor.getGlobalVisibleRect(bounds);
                             info.setBoundsInScreen(bounds);
                             for (Node n : snapshotNodes) {
-                                info.addChild(decor, n.id + 1);
+                                info.addChild(decor, n.virtualId);
                             }
                             return info;
                         }
@@ -1363,9 +1442,20 @@ public class FusionActivity extends Activity {
                         info.setClassName(classNameFor(n.role));
                         info.setContentDescription(n.label);
                         info.setText(n.label);
-                        info.setBoundsInScreen(screenBounds(decor, n));
+                        if (n.hint != null && !n.hint.isEmpty()) {
+                            info.setHintText(n.hint);
+                        }
+                        Rect bounds = screenBounds(decor, n);
+                        Rect visible = new Rect();
+                        decor.getGlobalVisibleRect(visible);
+                        // Nodes scrolled off / under the IME are
+                        // not visible to the user; TalkBack must
+                        // not offer them as on-screen stops.
+                        boolean onScreen = Rect.intersects(
+                                bounds, visible);
+                        info.setBoundsInScreen(bounds);
                         info.setParent(decor, HOST_VIEW_ID);
-                        info.setVisibleToUser(true);
+                        info.setVisibleToUser(onScreen);
                         info.setEnabled(true);
                         info.setFocusable(n.focusable);
                         info.setFocused(n.focused);
@@ -1433,6 +1523,12 @@ public class FusionActivity extends Activity {
                         }
                         if ("textfield".equals(n.role)) {
                             info.setEditable(true);
+                            info.addAction(AccessibilityNodeInfo
+                                    .AccessibilityAction
+                                    .ACTION_SET_TEXT);
+                            info.addAction(AccessibilityNodeInfo
+                                    .AccessibilityAction
+                                    .ACTION_FOCUS);
                         }
                         return info;
                     }
@@ -1486,6 +1582,29 @@ public class FusionActivity extends Activity {
                             nativeA11yAction(n.id, A11Y_FOCUS);
                             return true;
                         }
+                        if (action == AccessibilityNodeInfo
+                                .ACTION_SET_TEXT) {
+                            // TalkBack text entry routes through
+                            // the same whole-text IME sync the
+                            // keyboard uses (caret at end).
+                            CharSequence text = arguments != null
+                                    ? arguments.getCharSequence(
+                                            AccessibilityNodeInfo
+                                            .ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE)
+                                    : null;
+                            if (text == null) return false;
+                            nativeA11yAction(n.id, A11Y_FOCUS);
+                            String value = text.toString();
+                            try {
+                                nativeImeSetText(value,
+                                        value.getBytes(
+                                                StandardCharsets.UTF_8)
+                                                .length);
+                            } catch (UnsatisfiedLinkError ignored) {
+                                return false;
+                            }
+                            return true;
+                        }
                         return false;
                     }
 
@@ -1502,7 +1621,7 @@ public class FusionActivity extends Activity {
                                     .contains(needle)) {
                                 AccessibilityNodeInfo info =
                                         createAccessibilityNodeInfo(
-                                                n.id + 1);
+                                                n.virtualId);
                                 if (info != null) out.add(info);
                             }
                         }
