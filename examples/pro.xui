@@ -28,7 +28,7 @@ fusion App {
         }
         content: Orbit(weave().padding(16, 20).gap(12).theme(background)) {
             ProfileCard("Nahid Hasan", "AeonCoreX")
-            Probe("Search apps...") { absorb "on_search" }.fill_width()
+            Probe("Search apps...") { absorb "on_search" }.fill_width().key("pro-search")
             OrbitH {
                 Tag("Bangla", true) { absorb "tag_bn" }
                 Spacer(8)
@@ -52,6 +52,10 @@ fusion App {
                 Vision("Gamma")
                 Vision("Delta")
             }.weight(1)
+            Split(ratio: 600, min_first: 48, min_second: 48) {
+                Vision("Editor pane").key("pro-pane-editor")
+                Vision("Panel pane").key("pro-pane-panel")
+            }.fill_width().height(120)
             Trigger("+") { emit "increment" }
         }
         bottom_bar: NavOrbit {
