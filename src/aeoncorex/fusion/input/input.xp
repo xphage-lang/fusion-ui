@@ -2450,7 +2450,12 @@ pulse fusion_a11y_role(e: ref Fusion, id: int) -> str {
 pulse fusion_a11y_label_of(e: ref Fusion, id: int) -> str {
     if e.a11y_label[id].len() > 0 { return e.a11y_label[id] }
     if e.text[id].len() > 0 { return e.text[id] }
-    if e.placeholder[id].len() > 0 { return e.placeholder[id] }
+    // A text field's placeholder is its HINT, not its content:
+    // reporting it as the label made TalkBack read the
+    // placeholder as entered text. It travels in hint= below.
+    if e.kind[id] != FUSION_TEXT_FIELD {
+        if e.placeholder[id].len() > 0 { return e.placeholder[id] }
+    }
     if e.kind[id] == FUSION_SPLIT { return "Resize divider" }
     if e.kind[id] == FUSION_SLIDER { return "Slider" }
     if e.kind[id] == FUSION_SCROLL { return "Scrollable" }
@@ -2618,7 +2623,14 @@ pulse fusion_a11y_walk(e: ref Fusion, id: int, acc: str) -> str {
     if e.kind[id] == FUSION_CHIP {
         if e.value_i[id] != 0 { checked = 1 }
     }
-    out += f"{fusion_a11y_role(e, id)} \"{fusion_a11y_escape(fusion_a11y_label_of(e, id))}\" {sx} {sy} {sw} {sh} focusable={fusion_is_focusable(e, id)} focused={focused} id={id} value={e.value_i[id]} checked={checked} min={e.min_i[id]} max={e.max_i[id]} live={e.a11y_live[id]} adjust={fusion_a11y_adjustable(e, id)}\n"
+    // gen= is the node generation: ids recycle through the
+    // free list, so the bridge keys virtual-view identity on
+    // (id, gen) -- a recycled id is a NEW TalkBack node, never
+    // the previous occupant. hint= carries a text field's
+    // placeholder separately from its content label.
+    shadow hint = ""
+    if e.kind[id] == FUSION_TEXT_FIELD { hint = e.placeholder[id] }
+    out += f"{fusion_a11y_role(e, id)} \"{fusion_a11y_escape(fusion_a11y_label_of(e, id))}\" {sx} {sy} {sw} {sh} focusable={fusion_is_focusable(e, id)} focused={focused} id={id} value={e.value_i[id]} checked={checked} min={e.min_i[id]} max={e.max_i[id]} live={e.a11y_live[id]} adjust={fusion_a11y_adjustable(e, id)} gen={e.generation[id]} hint=\"{fusion_a11y_escape(hint)}\"\n"
     shadow child = e.first_child[id]
     while child != -1 {
         out = fusion_a11y_walk(e, child, out)
@@ -2648,8 +2660,9 @@ pulse fusion_a11y_tree(e: ref Fusion) -> str {
 // INCREMENT/DECREMENT step a slider by its step. SCROLL_* move a
 // Scroll node by half its height.
 pulse fusion_a11y_action(e: mut_ref Fusion, id: int, action: int) -> int {
-    if id < 0 { return 0 }
-    if id >= e.kind.len() { return 0 }
+    // Disposed/recycled ids are dead: a stale TalkBack action
+    // must not activate whatever node reused the slot.
+    if fusion_node_valid(e, id) == 0 { return 0 }
     if action == FUSION_A11Y_FOCUS {
         if fusion_is_focusable(e, id) == 0 { return 0 }
         e.focus = id
