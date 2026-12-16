@@ -312,13 +312,20 @@ pulse capsid_restore(blob: str) -> int {
         fusion_kv_get(blob, "autosave")), 0, 1)
     font_px = fusion_clamp(fusion_parse_int(
         fusion_kv_get(blob, "font")), 10, 24)
-    untitled = fusion_parse_int(fusion_kv_get(blob, "untitled"))
+    // Every restored scalar is clamped: the blob is untrusted
+    // (truncated write, older version), and an out-of-range
+    // caret/first-line must not reach the editor as-is.
+    untitled = fusion_clamp(fusion_parse_int(
+        fusion_kv_get(blob, "untitled")), 0, 9999)
     dirty = fusion_clamp(fusion_parse_int(
         fusion_kv_get(blob, "dirty")), 0, 1)
     split_ratio = fusion_clamp(fusion_parse_int(
         fusion_kv_get(blob, "split")), 50, 950)
-    editor_caret = fusion_parse_int(fusion_kv_get(blob, "caret"))
-    editor_first = fusion_parse_int(fusion_kv_get(blob, "first"))
+    editor_caret = fusion_clamp(fusion_parse_int(
+        fusion_kv_get(blob, "caret")), 0,
+        capsid_content(file_idx).len())
+    editor_first = fusion_clamp(fusion_parse_int(
+        fusion_kv_get(blob, "first")), 0, 100000)
     initialized = 1
     store_restored = 1
     status = "Restored session"
