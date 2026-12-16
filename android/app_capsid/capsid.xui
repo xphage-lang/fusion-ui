@@ -47,7 +47,7 @@ fusion CapsidMobile {
             probe show_palette {
                 Orbit(weave().gap(14)) {
                     Vision("Command Palette").type(subtitle, semibold)
-                    Probe("Search commands...") { absorb "on_palette" }.fill_width()
+                    Probe("Search commands...") { absorb "on_palette" }.fill_width().key("capsid-palette-search")
                     Stream(row_h: 54) {
                         Vision("Run")
                     }.weight(1)
@@ -62,7 +62,7 @@ fusion CapsidMobile {
             }
             probe show_files {
                 Orbit(weave().gap(14)) {
-                    Probe("Search files...") { absorb "on_search" }.fill_width()
+                    Probe("Search files...") { absorb "on_search" }.fill_width().key("capsid-file-search")
                     Signal(card) {
                         Orbit {
                             Vision(f"{current_file}").type(subtitle, semibold)
@@ -107,7 +107,7 @@ fusion CapsidMobile {
                         Trigger("Find") { emit "find" }
                     }.align(center)
                     Input("Code...") { absorb "editor_changed" }
-                        .fill_width().multiline(true).height(230)
+                        .fill_width().multiline(true).height(230).key("capsid-editor")
                     OrbitH {
                         Trigger("Copy") { emit "copy" }
                         Spacer(8)
