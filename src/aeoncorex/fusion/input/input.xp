@@ -171,6 +171,129 @@ pulse fusion_hit(e: ref Fusion, id: int, px: int, py: int, dx: int, dy: int, xf:
     return -1
 }
 
+// Touch-target size a control presents to fingers/TalkBack:
+// painted size expanded (centred) to FUSION_MIN_TOUCH_TARGET.
+// Large surfaces (lazy list, split) are excluded: they are
+// already big, and expanding them would steal neighbour taps.
+pulse fusion_touch_target_w(e: ref Fusion, id: int) -> int {
+    if fusion_is_focusable(e, id) == 0 { return e.w[id] }
+    if e.kind[id] == FUSION_LAZY_LIST { return e.w[id] }
+    if e.kind[id] == FUSION_SPLIT { return e.w[id] }
+    return fusion_max(e.w[id], FUSION_MIN_TOUCH_TARGET)
+}
+
+pulse fusion_touch_target_h(e: ref Fusion, id: int) -> int {
+    if fusion_is_focusable(e, id) == 0 { return e.h[id] }
+    if e.kind[id] == FUSION_LAZY_LIST { return e.h[id] }
+    if e.kind[id] == FUSION_SPLIT { return e.h[id] }
+    return fusion_max(e.h[id], FUSION_MIN_TOUCH_TARGET)
+}
+
+// Count of live focusable controls painted below the 48px
+// touch target (audit counter: these rely on hit expansion).
+pulse fusion_touch_target_undersized(e: ref Fusion) -> int {
+    shadow n = 0
+    shadow i = 0
+    while i < e.kind.len() {
+        if fusion_is_focusable(e, i) == 1 {
+            if e.kind[i] != FUSION_LAZY_LIST {
+                if e.kind[i] != FUSION_SPLIT {
+                    if e.w[i] < FUSION_MIN_TOUCH_TARGET { n += 1 }
+                    elif e.h[i] < FUSION_MIN_TOUCH_TARGET { n += 1 }
+                }
+            }
+        }
+        i += 1
+    }
+    return n
+}
+
+// Second hit pass, only when the exact pass missed: nearest
+// undersized control whose centred 48px target contains the
+// point. best = [id, outside-distance]; later siblings are
+// visited first so they win ties (paint order). Scroll/lazy/
+// overlay ancestors clip: a row scrolled out of its list can
+// never be hit through the expansion.
+pulse fusion_hit_expanded(e: ref Fusion, id: int, px: int,
+        py: int, dx: int, dy: int, xf: Vec<float>,
+        best: mut_ref Vec<int>) {
+    if fusion_node_valid(e, id) == 0 { return }
+    atom nx = e.x[id] + dx + e.offset_x[id]
+    atom ny = e.y[id] + dy + e.offset_y[id]
+    atom total = fusion_xf_compose(xf,
+        fusion_node_xf(e, id, nx, ny))
+    shadow pt: Vec<float> = spawn Vec<float> { }
+    pt.push(0.0)
+    pt.push(0.0)
+    if fusion_xf_inverse_apply(total, cast(px, float),
+            cast(py, float), pt) == 0 { return }
+    shadow inside = 1
+    if pt[0] < cast(nx, float) { inside = 0 }
+    if pt[1] < cast(ny, float) { inside = 0 }
+    if pt[0] >= cast(nx + e.w[id], float) { inside = 0 }
+    if pt[1] >= cast(ny + e.h[id], float) { inside = 0 }
+    if inside == 0 {
+        if e.kind[id] == FUSION_SCROLL { return }
+        if e.kind[id] == FUSION_LAZY_LIST { return }
+        if e.kind[id] == FUSION_OVERLAY { return }
+        if id == e.root { return }
+    }
+    shadow kids: Vec<int> = spawn Vec<int> { }
+    shadow child = e.first_child[id]
+    while child != -1 {
+        kids.push(child)
+        child = e.next_sibling[child]
+    }
+    shadow i = kids.len()
+    while i > 0 {
+        i = i - 1
+        fusion_hit_expanded(e, kids[i], px, py,
+            dx + e.offset_x[id], dy + e.offset_y[id],
+            total, best)
+    }
+    if fusion_is_focusable(e, id) == 0 { return }
+    atom tw = fusion_touch_target_w(e, id)
+    atom th = fusion_touch_target_h(e, id)
+    if tw == e.w[id] {
+        if th == e.h[id] { return }
+    }
+    atom tx = nx - (tw - e.w[id]) / 2
+    atom ty = ny - (th - e.h[id]) / 2
+    if pt[0] < cast(tx, float) { return }
+    if pt[1] < cast(ty, float) { return }
+    if pt[0] >= cast(tx + tw, float) { return }
+    if pt[1] >= cast(ty + th, float) { return }
+    shadow dist = 0
+    if pt[0] < cast(nx, float) {
+        dist = dist + cast(cast(nx, float) - pt[0], int)
+    }
+    if pt[0] >= cast(nx + e.w[id], float) {
+        dist = dist + cast(pt[0] - cast(nx + e.w[id], float),
+            int) + 1
+    }
+    if pt[1] < cast(ny, float) {
+        dist = dist + cast(cast(ny, float) - pt[1], int)
+    }
+    if pt[1] >= cast(ny + e.h[id], float) {
+        dist = dist + cast(pt[1] - cast(ny + e.h[id], float),
+            int) + 1
+    }
+    if dist < best[1] {
+        best[0] = id
+        best[1] = dist
+    }
+}
+
+pulse fusion_hit_expanded_root(e: ref Fusion, top: int,
+        px: int, py: int) -> int {
+    shadow best: Vec<int> = spawn Vec<int> { }
+    best.push(-1)
+    best.push(1000000)
+    fusion_hit_expanded(e, top, px, py, 0, 0,
+        fusion_xf_identity(), best)
+    return best[0]
+}
+
 pulse fusion_hit_root(e: ref Fusion, px: int, py: int) -> int {
     // Modal overlay traps the pointer: only its subtree can be
     // hit. A toast is non-modal: it wins its own rect, taps
@@ -179,10 +302,15 @@ pulse fusion_hit_root(e: ref Fusion, px: int, py: int) -> int {
     if top >= 0 {
         atom hit = fusion_hit(e, top, px, py, 0, 0, fusion_xf_identity())
         if hit != -1 { return hit }
+        atom xhit = fusion_hit_expanded_root(e, top, px, py)
+        if xhit != -1 { return xhit }
         if e.value_i[top] != FUSION_OVERLAY_TOAST { return -1 }
     }
     if e.root < 0 { return -1 }
-    return fusion_hit(e, e.root, px, py, 0, 0, fusion_xf_identity())
+    atom rhit = fusion_hit(e, e.root, px, py, 0, 0,
+        fusion_xf_identity())
+    if rhit != -1 { return rhit }
+    return fusion_hit_expanded_root(e, e.root, px, py)
 }
 
 // 1 when the point is on the modal scrim (outside the panel).
@@ -786,6 +914,37 @@ pulse fusion_text_field_delete(e: mut_ref Fusion, id: int, index: int) {
         i += 1
     }
     e.text[id] = out
+    fusion_text_field_ensure_caret(e, id)
+    fusion_touch(e, id, 1, 1)
+}
+
+// Delete byte range [from, upto) in one rebuild. Per-byte
+// deletion would leave truncated UTF-8 mid-cluster between
+// steps (caret geometry then reads past the broken cluster);
+// a range delete never exposes a broken intermediate text.
+pulse fusion_text_field_delete_range(e: mut_ref Fusion,
+        id: int, from: int, upto: int) {
+    if from < 0 { from = 0 }
+    if upto > e.text[id].len() { upto = e.text[id].len() }
+    if upto <= from { return }
+    e.editor_follow[id] = 1
+    fusion_undo_group_begin(e, id)
+    shadow out = ""
+    shadow i = 0
+    while i < e.text[id].len() {
+        if i < from {
+            out += fusion_byte_str(
+                cast(e.text[id].byte_at(i), int))
+        }
+        if i >= upto {
+            out += fusion_byte_str(
+                cast(e.text[id].byte_at(i), int))
+        }
+        i += 1
+    }
+    e.text[id] = out
+    e.caret[id] = from
+    fusion_undo_group_end(e)
     fusion_text_field_ensure_caret(e, id)
     fusion_touch(e, id, 1, 1)
 }
@@ -2071,6 +2230,52 @@ pulse fusion_text_field_key(e: mut_ref Fusion, id: int, code: int) -> int {
         fusion_text_field_ensure_caret(e, id)
         return 1
     }
+    if code == FUSION_KEY_CTRL_BACKSPACE {
+        if fusion_delete_selection(e, id) == 1 { return 1 }
+        shadow wp = e.caret[id]
+        while wp > 0 {
+            if fusion_is_ident_byte(
+                    cast(e.text[id].byte_at(wp - 1), int)) == 1 {
+                break
+            }
+            wp = wp - 1
+        }
+        while wp > 0 {
+            if fusion_is_ident_byte(
+                    cast(e.text[id].byte_at(wp - 1), int)) == 0 {
+                break
+            }
+            wp = wp - 1
+        }
+        if wp < e.caret[id] {
+            fusion_text_field_delete_range(e, id, wp,
+                e.caret[id])
+        }
+        return 1
+    }
+    if code == FUSION_KEY_CTRL_DELETE {
+        if fusion_delete_selection(e, id) == 1 { return 1 }
+        shadow wq = e.caret[id]
+        while wq < e.text[id].len() {
+            if fusion_is_ident_byte(
+                    cast(e.text[id].byte_at(wq), int)) == 0 {
+                break
+            }
+            wq += 1
+        }
+        while wq < e.text[id].len() {
+            if fusion_is_ident_byte(
+                    cast(e.text[id].byte_at(wq), int)) == 1 {
+                break
+            }
+            wq += 1
+        }
+        if wq > e.caret[id] {
+            fusion_text_field_delete_range(e, id,
+                e.caret[id], wq)
+        }
+        return 1
+    }
     if code == FUSION_KEY_CTRL_LEFT {
         e.sel_anchor[id] = -1
         shadow p = e.caret[id]
@@ -2606,10 +2811,26 @@ pulse fusion_a11y_walk(e: ref Fusion, id: int, acc: str) -> str {
         }
         ci += 1
     }
-    atom sx = fusion_floor_int(bx0)
-    atom sy = fusion_floor_int(by0)
-    atom sw = fusion_ceil_int(bx1) - sx
-    atom sh = fusion_ceil_int(by1) - sy
+    shadow sx = fusion_floor_int(bx0)
+    shadow sy = fusion_floor_int(by0)
+    shadow sw = fusion_ceil_int(bx1) - sx
+    shadow sh = fusion_ceil_int(by1) - sy
+    // TalkBack bounds match the expanded touch target so the
+    // highlighted rect is what a finger can actually hit.
+    // Text fields keep painted bounds: the shell positions
+    // the transparent IME overlay from this snapshot exactly.
+    if e.kind[id] != FUSION_TEXT_FIELD {
+        atom tw2 = fusion_touch_target_w(e, id)
+        atom th2 = fusion_touch_target_h(e, id)
+        if tw2 > sw {
+            sx = sx - (tw2 - sw) / 2
+            sw = tw2
+        }
+        if th2 > sh {
+            sy = sy - (th2 - sh) / 2
+            sh = th2
+        }
+    }
     shadow checked = 0
     if e.kind[id] == FUSION_TOGGLE {
         if e.value_i[id] != 0 { checked = 1 }

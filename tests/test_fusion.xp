@@ -4251,6 +4251,82 @@ pulse main() -> int {
     check("recycled id generation bumped",
         e85.generation[vis85b] > gen85)
 
+    // ---- v33: 48px touch targets + word delete ----
+    shadow e86 = fusion_new(390, 700)
+    atom root86 = fusion_orbit(e86)
+    weave_padding(e86, root86, 16, 16)
+    weave_gap(e86, root86, 20)
+    atom row86 = fusion_orbit_h(e86)
+    weave_gap(e86, row86, 6)
+    atom sym_a86 = fusion_trigger(e86, "{", 41)
+    atom sym_b86 = fusion_trigger(e86, "}", 42)
+    fusion_add(e86, row86, sym_a86)
+    fusion_add(e86, row86, sym_b86)
+    fusion_add(e86, root86, row86)
+    atom slider86 = fusion_slider(e86, 0, 100, 50, 43)
+    fusion_add(e86, root86, slider86)
+    fusion_set_root(e86, root86)
+    fusion_render_dl(e86, e86.th_bg)
+    beam f"touch target sym w={e86.w[sym_a86]} h={e86.h[sym_a86]} slider h={e86.h[slider86]} undersized={fusion_touch_target_undersized(e86)}"
+    check("symbol trigger painted under 48",
+        e86.w[sym_a86] < FUSION_MIN_TOUCH_TARGET)
+    check_eq("touch target width expands to 48",
+        fusion_touch_target_w(e86, sym_a86), 48)
+    check_eq("touch target height expands to 48",
+        fusion_touch_target_h(e86, sym_a86), 48)
+    check("undersized audit counts controls",
+        fusion_touch_target_undersized(e86) >= 3)
+    // Tap 3px above the symbol row (exact miss, inside the
+    // centred 48px target) still hits the trigger.
+    atom above86 = e86.y[sym_a86] - 3
+    check_eq("expanded hit above trigger",
+        fusion_hit_root(e86, e86.x[sym_a86] + 4, above86),
+        sym_a86)
+    // Gap between symbols resolves to the nearer control.
+    atom gapx86 = e86.x[sym_a86] + e86.w[sym_a86] + 1
+    check_eq("gap tap nearer left symbol",
+        fusion_hit_root(e86, gapx86,
+            e86.y[sym_a86] + e86.h[sym_a86] / 2), sym_a86)
+    atom gapx2_86 = e86.x[sym_b86] - 2
+    check_eq("gap tap nearer right symbol",
+        fusion_hit_root(e86, gapx2_86,
+            e86.y[sym_b86] + e86.h[sym_b86] / 2), sym_b86)
+    // Far outside every expanded target: no hit.
+    check_eq("far tap misses",
+        fusion_hit_root(e86, 380, 690), -1)
+    // Slider (28px painted) grabs from 8px above its track.
+    check_eq("expanded hit above slider",
+        fusion_hit_root(e86, e86.x[slider86] + 20,
+            e86.y[slider86] - 8), slider86)
+    // A11y bounds carry the expanded height.
+    atom tree86 = fusion_a11y_tree(e86)
+    check("a11y bounds expanded to 48",
+        contains_str(tree86, " 48 focusable=1"))
+    // Word delete: Ctrl+Backspace / Ctrl+Delete, Bangla-safe.
+    shadow e87 = fusion_new(390, 700)
+    atom root87 = fusion_orbit(e87)
+    atom field87 = fusion_text_field(e87, "Code", 44)
+    weave_fill_width(e87, field87)
+    fusion_add(e87, root87, field87)
+    fusion_set_root(e87, root87)
+    fusion_render_dl(e87, e87.th_bg)
+    e87.focus = field87
+    fusion_set_text_field_value(e87, field87, "pulse main বাংলা x")
+    e87.caret[field87] = e87.text[field87].len()
+    fusion_key(e87, FUSION_KEY_CTRL_BACKSPACE)
+    check("ctrl-backspace deletes last word",
+        e87.text[field87] == "pulse main বাংলা ")
+    fusion_key(e87, FUSION_KEY_CTRL_BACKSPACE)
+    check("ctrl-backspace deletes bangla word whole",
+        e87.text[field87] == "pulse main ")
+    e87.caret[field87] = 0
+    fusion_key(e87, FUSION_KEY_CTRL_DELETE)
+    check("ctrl-delete deletes word forward",
+        e87.text[field87] == "main ")
+    fusion_key(e87, FUSION_KEY_CTRL_Z)
+    check("word delete is one undo step",
+        e87.text[field87] == "pulse main ")
+
     beam f"{checks - failures}/{checks} checks passed"
     return failures
 }

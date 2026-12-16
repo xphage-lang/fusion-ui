@@ -7,6 +7,20 @@ and web apps.
 
 ## [Unreleased]
 
+### Added (Capsid mobile v33, 2026-12-16)
+
+- 48px minimum touch targets: undersized controls (symbol-row
+  triggers painted 43x40, slider 28 high) keep their painted
+  size but gain a centred 48x48 hit area + TalkBack bounds;
+  exact hits win, expanded overlaps resolve to the nearest
+  control, scroll/lazy/overlay ancestors clip. Audit counter
+  `fusion_touch_target_undersized`. Golden byte-exact.
+- Ctrl+Backspace / Ctrl+Delete word deletion (hardware
+  keyboard), Bangla-word-safe via one range rebuild (no
+  truncated-UTF-8 intermediate), single undo step.
+- Tests 700 -> 714, flux 57/57. See
+  docs/audit-2026-12-16-v33.md. No Fusion release (hold).
+
 ### Fixed (Capsid mobile v32 audit round, 2026-12-16)
 
 - DL-diff counter resyncs on insert/delete runs and compares

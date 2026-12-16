@@ -134,6 +134,14 @@ atom FUSION_FONT_MONO: int = 1
 // on release (Android's scaledTouchSlop is 8dp; 12 logical px is
 // a slightly more forgiving tap on high-density phones).
 atom FUSION_TOUCH_SLOP: int = 12
+// Minimum touch target (logical px = dp): Android/Compose
+// accessibility guidance is 48x48dp for anything tappable.
+// Fusion keeps the painted size (golden/layout unchanged) and
+// expands only the hit area + a11y bounds of undersized
+// controls, centred, as Compose does for small clickables
+// (input.xp fusion_hit_expanded). Exact hits always win;
+// expanded overlaps resolve to the nearest control.
+atom FUSION_MIN_TOUCH_TARGET: int = 48
 
 // Key codes for fusion_key. Printable ASCII (32..126) is the code
 // itself; Tab/Enter/Space/Backspace keep their ASCII values. Keys
@@ -177,6 +185,8 @@ atom FUSION_KEY_CTRL_HOME: int = 1020
 atom FUSION_KEY_CTRL_END: int = 1021
 atom FUSION_KEY_CTRL_LEFT: int = 1022
 atom FUSION_KEY_CTRL_RIGHT: int = 1023
+atom FUSION_KEY_CTRL_BACKSPACE: int = 1024
+atom FUSION_KEY_CTRL_DELETE: int = 1025
 // Rich-text editor mode (P0-4): a TEXT_FIELD node with
 // editor_mode=1 gains span painting, a line-number gutter and
 // virtualised line rendering. It stays a text field so the IME,

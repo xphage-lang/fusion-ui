@@ -680,6 +680,11 @@ public class FusionActivity extends Activity {
                 key = 1022;
             } else if (ctrl && code == KeyEvent.KEYCODE_DPAD_RIGHT) {
                 key = 1023;
+            } else if (ctrl && code == KeyEvent.KEYCODE_DEL) {
+                key = 1024; // Ctrl+Backspace: delete word back
+            } else if (ctrl
+                    && code == KeyEvent.KEYCODE_FORWARD_DEL) {
+                key = 1025; // Ctrl+Delete: delete word forward
             } else if (shift && code == KeyEvent.KEYCODE_DPAD_LEFT) {
                 key = 1014;
             } else if (shift && code == KeyEvent.KEYCODE_DPAD_RIGHT) {
