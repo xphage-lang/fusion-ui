@@ -56,6 +56,27 @@ for name in ("renderRunRgba", "measureRun"):
         print(f"jni ok    {name} {sig}")
     else:
         print(f"JNI FAIL {name}: shell must declare {sig}"); fail = 1
+# Shell contract guards (v32 audit): a11y snapshot gen/hint
+# parsing, stable virtual ids, SET_TEXT, atomic store, IME
+# animation pan. Each marker is a behaviour the phone proof
+# depends on; losing one silently regresses TalkBack /
+# persistence / keyboard handling with no host test failure.
+engine = (root / "src/aeoncorex/fusion/input/input.xp").read_text()
+for marker, where in [
+        ('gen={e.generation[id]}', engine),
+        ('hint=\\"', engine),
+        ("gen=(\\\\d+) hint=", java),
+        ("virtualIds", java),
+        ("ACTION_SET_TEXT", java),
+        ("setHintText", java),
+        ("setVisibleToUser(onScreen)", java),
+        ("renameTo(target)", java),
+        ("getFD().sync()", java),
+        ("WindowInsetsAnimation.Callback", java)]:
+    if marker in where:
+        print(f"shell ok  {marker}")
+    else:
+        print(f"SHELL FAIL missing {marker}"); fail = 1
 sys.exit(fail)
 PYEOF
 
